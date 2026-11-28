@@ -540,7 +540,7 @@ function MarkdownRendererInner({
                 target="_blank"
                 rel="noopener noreferrer"
                 referrerPolicy="no-referrer"
-                className="inline-flex items-center gap-1.5 px-2 py-0.5 my-0.5 rounded-md bg-muted/60 hover:bg-muted text-primary hover:underline font-mono text-[10px] font-medium transition-all border border-border/50 align-baseline max-w-full"
+                className="inline-flex items-center gap-1.5 px-2 py-0.5 my-0.5 rounded-sm bg-muted hover:bg-muted text-black hover:underline font-mono text-[10px] font-medium transition-all border border-border/50 align-baseline max-w-full"
                 title={href}
                 {...props}
               >

@@ -61,9 +61,21 @@
 
 "use client";
 
-import React, { useEffect, useRef, useState, useId, useMemo } from "react";
+import React, { useEffect, useRef, useState, useId, useMemo, useCallback } from "react";
+import { createPortal } from "react-dom";
 import mermaid from "mermaid";
-import { GitFork, AlertCircle, Copy, Check, Code2 } from "lucide-react";
+import {
+  GitFork,
+  AlertCircle,
+  Copy,
+  Check,
+  Code2,
+  Maximize2,
+  X,
+  ZoomIn,
+  ZoomOut,
+  RotateCcw,
+} from "lucide-react";
 
 import { useGenerativeUIStore } from "../store";
 
@@ -448,6 +460,29 @@ export function PeldrunDiagram({
   const [copied, setCopied] = useState(false);
   const [showSource, setShowSource] = useState(false);
 
+  // Fullscreen viewer state. The overlay is rendered through a portal so it
+  // escapes any parent stacking/transform context. Zoom is expressed as a
+  // multiplier and pan as pixel offsets applied to a CSS transform on the
+  // SVG wrapper.
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [isDragging, setIsDragging] = useState(false);
+
+  // Tracks the in-flight drag so window-level mousemove/mouseup handlers
+  // always operate on the values captured at mousedown time.
+  const dragStateRef = useRef<{
+    startX: number;
+    startY: number;
+    panX: number;
+    panY: number;
+    moved: boolean;
+  } | null>(null);
+
+  // Guards click-to-close: a drag that ends outside the SVG must not be
+  // interpreted as a backdrop click.
+  const suppressClickRef = useRef(false);
+
   // Tracks the app color scheme so diagrams are re-rendered with the matching
   // Mermaid theme when the user switches between light and dark mode. It starts
   // as false to match server-rendered markup and is synced from the DOM in an
@@ -706,6 +741,147 @@ export function PeldrunDiagram({
     };
   }, [normalizedSource, maxRetries, reactId, telemetry, isDark]);
 
+  // -------------------------------------------------------------------------
+  // Fullscreen viewer: open/close, keyboard, body scroll lock, drag, wheel
+  // -------------------------------------------------------------------------
+
+  /**
+   * Opens the fullscreen viewer at default zoom (1x) and centered pan.
+   */
+  const handleOpenFullscreen = useCallback(() => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    setIsDragging(false);
+    dragStateRef.current = null;
+    suppressClickRef.current = false;
+    setIsFullscreen(true);
+  }, []);
+
+  const handleCloseFullscreen = useCallback(() => {
+    setIsFullscreen(false);
+    setIsDragging(false);
+    dragStateRef.current = null;
+  }, []);
+
+  // Close on Escape, and lock body scroll while the viewer is open.
+  useEffect(() => {
+    if (!isFullscreen) return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        handleCloseFullscreen();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      document.body.style.overflow = previousOverflow;
+    };
+  }, [isFullscreen, handleCloseFullscreen]);
+
+  // Window-level drag handlers: mousemove/mouseup are registered on `window`
+  // so dragging continues even when the cursor leaves the overlay.
+  useEffect(() => {
+    if (!isDragging) return;
+
+    const onMouseMove = (e: MouseEvent) => {
+      const state = dragStateRef.current;
+      if (!state) return;
+
+      const dx = e.clientX - state.startX;
+      const dy = e.clientY - state.startY;
+
+      if (!state.moved && (Math.abs(dx) > 3 || Math.abs(dy) > 3)) {
+        state.moved = true;
+        suppressClickRef.current = true;
+      }
+
+      setPan({ x: state.panX + dx, y: state.panY + dy });
+    };
+
+    const onMouseUp = () => {
+      setIsDragging(false);
+      dragStateRef.current = null;
+      // Defer the suppress reset so the synthetic click that follows mouseup
+      // is still swallowed and does not close the overlay.
+      window.setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 0);
+    };
+
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+
+    return () => {
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+    };
+  }, [isDragging]);
+
+  // Wheel-to-zoom inside the fullscreen viewer. Attached via a native
+  // listener with `{ passive: false }` so preventDefault actually runs and
+  // the page underneath does not scroll.
+  useEffect(() => {
+    if (!isFullscreen) return;
+
+    const onWheel = (e: WheelEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest("[data-peldrun-fullscreen-root]")) return;
+
+      e.preventDefault();
+      const step = e.deltaY > 0 ? -0.15 : 0.15;
+      setZoom((z) => {
+        const next = Math.min(5, Math.max(0.2, z + step));
+        return Math.round(next * 100) / 100;
+      });
+    };
+
+    window.addEventListener("wheel", onWheel, { passive: false });
+    return () => window.removeEventListener("wheel", onWheel);
+  }, [isFullscreen]);
+
+  const handleFullscreenMouseDown = (e: React.MouseEvent) => {
+    // Left-click only. The toolbar stops propagation, so this only fires on
+    // the canvas surface.
+    if (e.button !== 0) return;
+
+    dragStateRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      panX: pan.x,
+      panY: pan.y,
+      moved: false,
+    };
+    suppressClickRef.current = false;
+    setIsDragging(true);
+  };
+
+  /**
+   * Closes the viewer when the user clicks the backdrop area. Clicks that
+   * land on the SVG (or any of its descendants) are ignored so the diagram
+   * itself stays interactive.
+   */
+  const handleFullscreenBackdropClick = (e: React.MouseEvent) => {
+    if (suppressClickRef.current) return;
+    const target = e.target as Element | null;
+    if (target && target.closest("svg")) return;
+    handleCloseFullscreen();
+  };
+
+  const handleZoomIn = () =>
+    setZoom((z) => Math.min(5, Math.round((z + 0.25) * 100) / 100));
+  const handleZoomOut = () =>
+    setZoom((z) => Math.max(0.2, Math.round((z - 0.25) * 100) / 100));
+  const handleZoomReset = () => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  };
+
   // Marks the component as mounted and cancels any pending feedback timer on
   // unmount. isMountedRef is set to true again in the effect body so the guard
   // stays correct when React StrictMode mounts, unmounts, and remounts.
@@ -754,6 +930,17 @@ export function PeldrunDiagram({
           </span>
         </div>
         <div className="flex items-center gap-1">
+          {svgHtml && !error && (
+            <button
+              type="button"
+              onClick={handleOpenFullscreen}
+              title="Open fullscreen"
+              aria-label="Open fullscreen"
+              className="p-1 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors"
+            >
+              <Maximize2 size={13} />
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setShowSource((v) => !v)}
@@ -817,6 +1004,93 @@ export function PeldrunDiagram({
           </div>
         )}
       </div>
+
+      {isFullscreen &&
+        svgHtml &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            data-peldrun-fullscreen-root
+            role="dialog"
+            aria-modal="true"
+            aria-label={title || "Diagram fullscreen viewer"}
+            className="fixed inset-0 z-[100] bg-background/95 backdrop-blur-md"
+          >
+            {/* Toolbar — pinned above the canvas, isolates its own clicks. */}
+            <div
+              className="absolute top-4 right-4 z-10 flex items-center gap-1 rounded-lg border border-border/60 bg-card/90 px-1.5 py-1 shadow-lg"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                onClick={handleZoomOut}
+                title="Zoom out"
+                aria-label="Zoom out"
+                className="p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors"
+              >
+                <ZoomOut size={15} />
+              </button>
+              <span className="min-w-[3.25rem] text-center text-[11px] font-mono tabular-nums text-foreground">
+                {Math.round(zoom * 100)}%
+              </span>
+              <button
+                type="button"
+                onClick={handleZoomIn}
+                title="Zoom in"
+                aria-label="Zoom in"
+                className="p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors"
+              >
+                <ZoomIn size={15} />
+              </button>
+              <button
+                type="button"
+                onClick={handleZoomReset}
+                title="Reset zoom and pan"
+                aria-label="Reset zoom and pan"
+                className="p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors"
+              >
+                <RotateCcw size={14} />
+              </button>
+              <div className="mx-0.5 h-5 w-px bg-border/60" />
+              <button
+                type="button"
+                onClick={handleCloseFullscreen}
+                title="Close (Esc)"
+                aria-label="Close fullscreen"
+                className="p-1.5 rounded-md text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            {/* Draggable canvas. The transform wrapper is pointer-events-none
+                so that clicks on empty space pass through to this handler
+                (which then closes the viewer), while clicks on the SVG itself
+                still reach the rendered diagram. */}
+            <div
+              className="absolute inset-0 flex items-center justify-center overflow-hidden select-none"
+              style={{
+                cursor: isDragging ? "grabbing" : "grab",
+                touchAction: "none",
+              }}
+              onMouseDown={handleFullscreenMouseDown}
+              onClick={handleFullscreenBackdropClick}
+            >
+              <div
+                className="relative w-[90vw] h-[85vh] pointer-events-none [&_svg]:pointer-events-auto [&_svg]:!max-w-full [&_svg]:!max-h-full [&_svg]:w-auto [&_svg]:h-auto"
+                style={{
+                  transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                  transformOrigin: "center center",
+                  transition: isDragging ? "none" : "transform 120ms ease-out",
+                  willChange: "transform",
+                }}
+                dangerouslySetInnerHTML={{ __html: svgHtml }}
+              />
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }
