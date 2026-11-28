@@ -10,6 +10,7 @@ import {
   MessageSquare,
   CheckSquare,
   Folder,
+  SquareSparkles,
   Settings,
   GitBranch,
   FileText,
@@ -452,17 +453,7 @@ export default function ProjectDashboardPage() {
       color:
         "text-amber-500 group-hover:bg-amber-500/20",
     },
-    // NEW: Prompts & Knowledge is a sibling of Settings, not a
-    // section inside it. Kept in Quick Actions so it is reachable
-    // from the dashboard without opening the settings page first.
-    {
-      icon: ScrollText,
-      title: "Prompts & Knowledge",
-      desc: "Instructions and reference files",
-      href: `/projects/${projectId}/prompts`,
-      color:
-        "text-rose-500 group-hover:bg-rose-500/20",
-    },
+
   ];
 
   const infoRows = [
@@ -628,6 +619,21 @@ export default function ProjectDashboardPage() {
                   <Trash2 size={15} className="mr-1.5" />
                   Delete
                 </Button>
+
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  title="Prompts & Knowledge"
+                  onClick={() =>
+                    router.push(`/projects/${projectId}/prompts`)
+                  }
+                >
+                  <SquareSparkles size={15} className="mr-1.5" />
+                 Knowledge Base
+
+                </Button>
+
+
                 <Button
                   variant="ghost"
                   size="sm"

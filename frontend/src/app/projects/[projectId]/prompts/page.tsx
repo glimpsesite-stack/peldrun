@@ -26,7 +26,7 @@
  * values in sync when changing the limit.
  */
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { motion, AnimatePresence } from "motion/react";
 import {
@@ -36,6 +36,7 @@ import {
   ArrowLeft,
   Save,
   AlertCircle,
+  Info,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -98,6 +99,10 @@ export default function ProjectPromptsPage() {
   const [isSaving, setIsSaving] = useState(false);
   const [hasChanges, setHasChanges] = useState(false);
 
+  /* ── Guidance hint dropdown state ── */
+  const [showHint, setShowHint] = useState(false);
+  const hintRef = useRef<HTMLDivElement>(null);
+
   /* ── Load ── */
   useEffect(() => {
     const load = async () => {
@@ -128,6 +133,19 @@ export default function ProjectPromptsPage() {
         (project.project_instructions_enabled === true);
     setHasChanges(changed);
   }, [instructions, instructionsEnabled, project]);
+
+  /* ── Hint dropdown: close when clicking outside ── */
+  useEffect(() => {
+    if (!showHint) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (hintRef.current && !hintRef.current.contains(e.target as Node)) {
+        setShowHint(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    return () =>
+      document.removeEventListener("mousedown", onPointerDown);
+  }, [showHint]);
 
   /* ── Save ── */
   const handleSave = async () => {
@@ -281,6 +299,48 @@ export default function ProjectPromptsPage() {
                 <h2 className="text-sm font-semibold uppercase tracking-wider text-black">
                   Project Instructions
                 </h2>
+                <div className="relative" ref={hintRef}>
+                  <button
+                    type="button"
+                    aria-label="Project instructions guidance"
+                    aria-expanded={showHint}
+                    aria-haspopup="dialog"
+                    onClick={() => setShowHint((v) => !v)}
+                    className={[
+                      "flex h-5 w-5 items-center justify-center rounded-full",
+                      "transition-colors focus:outline-none",
+                      "focus-visible:ring-2 focus-visible:ring-accent/40",
+                      showHint
+                        ? "bg-accent/15 text-accent"
+                        : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                    ].join(" ")}
+                  >
+                    <Info size={13} />
+                  </button>
+                  <AnimatePresence>
+                    {showHint && (
+                      <motion.div
+                        key="instructions-hint"
+                        initial={{ opacity: 0, y: -4, scale: 0.96 }}
+                        animate={{ opacity: 1, y: 0, scale: 1 }}
+                        exit={{ opacity: 0, y: -4, scale: 0.96 }}
+                        transition={{ duration: 0.15, ease: EASE_OUT }}
+                        role="dialog"
+                        className="absolute left-0 top-full z-30 mt-2 w-96 rounded-md border border-card bg-card p-5 text-xs text-muted-foreground shadow-lg"
+                      >
+                        <p className="mb-1 text-sm font-semibold text-foreground">
+                          Instructions guidance
+                        </p>
+                        <p className="leading-relaxed">
+                          Describe the key objectives and capabilities of
+                          this project, and specify the style of responses
+                          you expect. This text is added to every reply
+                          in the project when the switch is on.
+                        </p>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+                </div>
               </div>
               <Switch
                 checked={instructionsEnabled}
