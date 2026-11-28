@@ -1,0 +1,57 @@
+{
+  "_cache_meta": {
+    "schema_version": 1,
+    "fetched_at": 1795903732.1871035,
+    "source_url": "https://peldrunai.github.io/peldrun-agents-catalog/catalog.json",
+    "item_count": 1
+  },
+  "_items": {
+    "api_designer": {
+      "id": "api_designer",
+      "name": "API Designer",
+      "display_name": "API Designer",
+      "description": "Designs and reviews REST and GraphQL API contracts before implementation.",
+      "version": "1.0.0",
+      "download_url": "https://github.com/peldrun-agent/api-designer/releases/download/v1.0.0/api_designer-1.0.0.json",
+      "checksum_sha256": "05dc61a46cea96f77db33aa9914629815512502a746f6aa3fca1093096397dfe",
+      "brand_color": "#0F766E",
+      "icon": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"\n     stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n  <rect x=\"4\" y=\"3\" width=\"16\" height=\"18\" rx=\"2\"/>\n  <path d=\"M9 8h6\"/>\n  <path d=\"M9 12h6\"/>\n  <path d=\"M9 16h4\"/>\n  <circle cx=\"6\" cy=\"8\"  r=\"0.5\" fill=\"currentColor\" stroke=\"none\"/>\n  <circle cx=\"6\" cy=\"12\" r=\"0.5\" fill=\"currentColor\" stroke=\"none\"/>\n  <circle cx=\"6\" cy=\"16\" r=\"0.5\" fill=\"currentColor\" stroke=\"none\"/>\n</svg>",
+      "icon_type": "svg",
+      "author": "PELDRUN Team",
+      "author_url": "https://peldrun.ai",
+      "homepage": "https://github.com/peldrun-agents/api_designer",
+      "developer": {
+        "name": "PELDRUN Team",
+        "url": "https://peldrun.ai",
+        "email": "support@peldrun.ai",
+        "avatar_url": null,
+        "github_username": "peldrun-agent",
+        "verified": true
+      },
+      "repository_url": "https://github.com/peldrun-agent/api-designer",
+      "license": "MIT",
+      "docs_url": "https://github.com/peldrun-agents/api_designer#readme",
+      "tags": [
+        "api",
+        "openapi",
+        "graphql",
+        "design",
+        "review",
+        "architecture"
+      ],
+      "trust": "verified",
+      "stability": "stable",
+      "release_date": "2026-11-29",
+      "deprecation_message": null,
+      "install_warnings": [
+        "Grants filesystem read and write access.",
+        "Grants filesystem write access.",
+        "Grants Python code execution.",
+        "Grants outbound HTTP requests to arbitrary URLs.",
+        "Grants Git operations; remote changes still require UI approval."
+      ],
+      "installable": true,
+      "installability_reason": "Installable -- click to download and install."
+    }
+  }
+}
