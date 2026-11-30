@@ -140,6 +140,35 @@ _DEFAULT_PROVIDER_ID: str = "sqlite_fts"
 """The P1.3 provider that ships as the default backend."""
 
 
+_ATOMIC_KEYS: frozenset = frozenset({"extraction_extra_body"})
+"""Dict-valued settings that are REPLACED as a whole when patched.
+
+``extraction_extra_body`` is a provider-specific payload: merging
+``{"reasoning": ...}`` into ``{"chat_template_kwargs": ...}`` would send
+both spellings to the provider and make it impossible to remove a key.
+"""
+
+
+def deep_merge(base: Dict[str, Any], delta: Dict[str, Any]) -> Dict[str, Any]:
+    """Return ``base`` with ``delta`` overlaid, recursing into dicts.
+
+    Dicts merge key by key; scalars, lists and ``_ATOMIC_KEYS`` values
+    are replaced. Neither input is mutated.
+    """
+    out = dict(base)
+    for key, value in delta.items():
+        current = out.get(key)
+        if (
+            isinstance(value, dict)
+            and isinstance(current, dict)
+            and key not in _ATOMIC_KEYS
+        ):
+            out[key] = deep_merge(current, value)
+        else:
+            out[key] = value
+    return out
+
+
 # ---------------------------------------------------------------------------
 # MemoryTokenBudget
 # ---------------------------------------------------------------------------
@@ -1522,7 +1551,10 @@ class MemorySettings(BaseModel):
             exclude_unset=True,
             exclude={"project_overrides"},
         )
-        merged_data = {**base_data, **override_delta}
+        # Recursive: an override that sets ONE nested field (e.g.
+        # ``retrieval.mode``) must inherit every other nested field from
+        # the global settings, not reset them to Pydantic defaults.
+        merged_data = deep_merge(base_data, override_delta)
         # Force an empty overrides map to prevent any accidental
         # propagation of the original overrides into the resolved
         # instance.
@@ -1617,5 +1649,6 @@ __all__ = [
     "MemoryRetrievalSettings",
     "MemorySettings",
     "MemoryTokenBudget",
+    "deep_merge",
     "default_settings",
 ]

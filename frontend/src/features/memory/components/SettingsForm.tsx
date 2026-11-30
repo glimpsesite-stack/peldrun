@@ -1,12 +1,16 @@
 // src/features/memory/components/SettingsForm.tsx
 
 /**
- * The global memory settings form.
+ * The global memory settings form (General tab).
+ *
+ * Owns: mode, provider_id, default_limit, min_relevance_score,
+ * boost_pinned, token_budget. It does NOT edit `ai`, `retrieval` or
+ * `embedding` -- each of those has exactly one owning form.
  *
  * Design aligned with the app's SearchTab:
  *
- *   * Each logical group (mode, provider, retrieval, budget,
- *     extraction) is its own `<MemorySection>` with a distinct
+ *   * Each logical group (mode, provider, retrieval tuning,
+ *     budget) is its own `<MemorySection>` with a distinct
  *     accent color and entry animation delay. The staggered
  *     reveal matches SearchTab's sections.
  *
@@ -71,9 +75,32 @@ import {
   MemoryField,
   MEMORY_FIELD_INPUT_CLASS,
 } from './MemoryField';
-import { MemoryAISettingsSection } from './MemoryAISettingsSection';
-import { DEFAULT_MEMORY_AI_SETTINGS } from '../types/ai';
 import type { MemorySectionAccent } from './MemorySection';
+
+// ---------------------------------------------------------------------------
+// Ownership
+// ---------------------------------------------------------------------------
+
+/** Top-level settings this form is the single owner of. */
+const OWNED_KEYS = [
+  'mode',
+  'provider_id',
+  'default_limit',
+  'min_relevance_score',
+  'boost_pinned',
+  'token_budget',
+] as const satisfies readonly (keyof MemorySettings)[];
+
+/** `current` with the owned keys taken from `form`; everything else is
+ *  `current`, so it can never appear in the diff. */
+function ownedOnly(
+  current: MemorySettings,
+  form: MemorySettings,
+): MemorySettings {
+  const out: Record<string, unknown> = { ...current };
+  for (const key of OWNED_KEYS) out[key] = form[key];
+  return out as unknown as MemorySettings;
+}
 
 // ---------------------------------------------------------------------------
 // Component
@@ -110,9 +137,17 @@ export function SettingsForm({ className }: { className?: string }) {
 
   const current = settingsQuery.data ?? null;
 
+  // Only the keys THIS form edits take part in the diff. `form` is a clone
+  // of the whole settings object taken once at load; diffing all of it
+  // would (a) report "unsaved changes" as soon as another tab saved
+  // `ai` / `retrieval` / `embedding`, and (b) revert those saves on the
+  // next General save.
   const patch = useMemo<MemorySettingsPatch>(() => {
     if (!current || !form) return {};
-    return computeEffectiveOverride(current, form) as MemorySettingsPatch;
+    return computeEffectiveOverride(
+      current,
+      ownedOnly(current, form),
+    ) as MemorySettingsPatch;
   }, [current, form]);
 
   const isDirty = !current ? false : !isNoOpPatch(current, patch);
@@ -263,7 +298,7 @@ export function SettingsForm({ className }: { className?: string }) {
         <MemoryField
           label={t('settings.fields.provider')}
           htmlFor={`${formId}-provider`}
-          help="Storage backend used by the memory subsystem."
+          help={t('settings.help.provider', 'Storage backend used by the memory subsystem.')}
         >
           <select
             id={`${formId}-provider`}
@@ -427,22 +462,10 @@ export function SettingsForm({ className }: { className?: string }) {
         </div>
       </MemorySection>
 
-      {/* ============ Automatic memory (Phase 3) ============ */}
-      {/*
-        Replaces the pre-Phase-1 "Auto extraction" block. The
-        legacy fields (``auto_extraction_enabled``,
-        ``auto_extraction_min_turns``) remain on ``MemorySettings``
-        for backward compatibility with older settings files, but
-        are no longer surfaced in the UI. The AI extraction
-        pipeline is now governed entirely by ``settings.ai``,
-        which this section edits.
-      */}
-      <MemoryAISettingsSection
-        value={form.ai ?? DEFAULT_MEMORY_AI_SETTINGS}
-        onChange={(ai) => updateField('ai', ai)}
-        disabled={isPending}
-        errors={errors}
-      />
+      {/* The AI / automatic-memory settings are NOT edited here. They are
+          owned by <AISettingsForm> (Automation tab) and
+          <AgenticSettingsForm>. Rendering them here as well created a
+          second draft of the same `ai` object with its own save path. */}
 
       {/* ============ Footer ============ */}
       <div className="flex items-center justify-end gap-3 pt-2">
