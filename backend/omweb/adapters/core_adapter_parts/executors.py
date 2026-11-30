@@ -144,22 +144,6 @@ _discover_adapters()
 # RealToolExecutionFactory — dynamic facade
 # ---------------------------------------------------------------------------
 
-class RealToolExecutionFactory:
-    """
-    Facade exposing every registered adapter factory as
-    ``create_<tool>_executor`` attributes.
-
-    Attribute access is resolved dynamically via ``__getattr__`` against
-    the process-wide ``AdapterRegistry``. This preserves backward
-    compatibility with existing call sites
-    (``RealToolExecutionFactory.create_bash_executor(...)``) while
-    eliminating the need to hand-write one staticmethod per adapter.
-    """
-
-    def __getattr__(self, name: str) -> Any:  # pragma: no cover — class-level
-        raise AttributeError(name)
-
-
 def _factory_lookup(name: str) -> Callable[..., Any]:
     """
     Resolve a ``create_<tool>_executor`` attribute name to the underlying
@@ -181,14 +165,46 @@ def _factory_lookup(name: str) -> Callable[..., Any]:
     return spec.factory
 
 
-# Install a class-level ``__getattr__`` so that any unbound attribute
-# access on the *class object* (e.g. ``RealToolExecutionFactory.create_...``)
-# resolves through the registry.
-def _class_getattr(cls: type, name: str) -> Any:
-    return _factory_lookup(name)
+class _FactoryMeta(type):
+    """
+    Metaclass enabling CLASS-LEVEL ``create_<tool>_executor`` lookup.
+
+    A ``__getattr__`` defined in a normal class body only fires on
+    INSTANCES of that class. Attribute access on the class object
+    itself (``RealToolExecutionFactory.create_bash_executor``) is
+    resolved by ``type.__getattribute__`` on the class, which
+    consults the METACLASS -- not the class -- for ``__getattr__``.
+
+    Overriding ``__getattr__`` here is therefore the only way to make
+    the class-level facade documented in this module's docstring
+    actually work. Instance-level access continues to resolve through
+    the class body's own ``__getattr__`` (see below) for callers that
+    instantiate the factory.
+    """
+
+    def __getattr__(cls, name: str) -> Any:
+        return _factory_lookup(name)
 
 
-RealToolExecutionFactory.__getattr__ = classmethod(_class_getattr)  # type: ignore[attr-defined]
+class RealToolExecutionFactory(metaclass=_FactoryMeta):
+    """
+    Facade exposing every registered adapter factory as
+    ``create_<tool>_executor`` attributes.
+
+    Attribute access is resolved dynamically via the process-wide
+    ``AdapterRegistry``. Both class-level access
+    (``RealToolExecutionFactory.create_bash_executor(...)``) and
+    instance-level access
+    (``RealToolExecutionFactory().create_bash_executor(...)``)
+    resolve through the same ``_factory_lookup`` path.
+    """
+
+    def __getattr__(self, name: str) -> Any:
+        # Instance-level fallback for callers that instantiate the
+        # factory instead of using it as a namespace. Class-level
+        # access is intercepted by ``_FactoryMeta.__getattr__``
+        # BEFORE reaching this method.
+        return _factory_lookup(name)
 
 
 # ---------------------------------------------------------------------------

@@ -1,0 +1,147 @@
+{
+  "id": "memory_save",
+  "name": "Memory Save",
+  "display_name": "Memory Save",
+  "description": "Persist a durable fact, preference, or decision to long-term memory for future retrieval. The runtime automatically selects the target scope from the active context: when a project is active, the entry is saved to the project's memory (shared across all chats in that project); otherwise it is saved to the user's memory (persistent across projects). Call this tool when: (a) the user explicitly asks to remember something, (b) you learn a stable fact about the user (name, role, preferences, constraints, goals), (c) you and the user reach a durable project decision (architecture choice, convention, deadline, API contract), or (d) the user confirms a preference that should persist beyond this conversation. Do NOT save: transient chatter, greetings, one-off observations, or information already present in the current conversation without a durable value.",
+  "category": "memory",
+  "subcategory": "write",
+  "tags": ["memory", "save", "persist", "remember", "knowledge", "long-term", "fact", "preference", "decision"],
+  "capabilities": ["memory_write", "scoped", "stateless", "deduplicating"],
+  "safety_level": "safe",
+  "is_builtin": true,
+  "is_enabled": true,
+
+  "author": {
+    "name": "PELDRUN Team",
+    "url": "https://peldrun.ai",
+    "email": "support@peldrun.ai"
+  },
+  "publisher_id": "org.peldrun.official",
+  "trust": "verified",
+  "signature": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+
+  "license": "proprietary",
+  "license_url": "https://peldrun.ai/license",
+
+  "version": "1.0.0",
+  "release_date": "2026-11-30",
+  "stability": "stable",
+  "min_app_version": "2.4.0",
+  "changelog_url": "https://peldrun.ai/tools/memory_save/changelog",
+
+  "short_description": "Persist durable facts, preferences, and decisions to the appropriate memory scope (user or active project) for future retrieval.",
+  "store_description": "Built-in memory write tool that persists a single memory entry to the active memory backend (SQLite FTS or compatible MemoryPort implementation). The runtime resolves the target scope from the active chat or project context; explicit scope_type and scope_id override the contextual resolution. The tool performs automatic duplicate detection and conflict resolution: identical content is skipped, and contradicting facts are superseded rather than duplicated. Every failure mode is returned as a structured error payload, never as a raised exception, so the agent run is never aborted by a memory subsystem failure.",
+  "homepage": "https://peldrun.ai/tools/memory_save",
+  "docs_url": "https://docs.peldrun.ai/tools/memory_save",
+  "demo_url": null,
+  "screenshots": [],
+  "icon": "icons/memory_save.svg",
+
+  "pricing": "free",
+  "supported_languages": ["en"],
+  "i18n": {},
+
+  "settings": {
+    "enabled": true,
+    "schema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "defaults": {},
+    "required": []
+  },
+
+  "permissions": ["memory:write"],
+  "network_access": false,
+  "allowed_schemes": [],
+  "requires_api_key": false,
+  "required_env_vars": [],
+  "sandbox": true,
+  "filesystem_access": "none",
+  "rate_limit": {
+    "requests": 120,
+    "window_seconds": 60
+  },
+
+  "timeout_seconds": 15,
+  "concurrency": 1,
+  "runtime": "builtin",
+  "entry_point": "memory_save.handler",
+  "dependencies": [],
+
+  "examples": [
+    {
+      "input": {
+        "content": "User prefers dark mode",
+        "memory_type": "preference",
+        "importance": 70,
+        "tags": ["ui", "preferences"]
+      },
+      "output_preview": "{\"status\": \"created\", \"memory_id\": \"mem_01H...\", \"scope\": \"user:default\", \"memory_type\": \"preference\"}"
+    },
+    {
+      "input": {
+        "content": "Q3 deadline is October 15",
+        "memory_type": "semantic",
+        "importance": 90
+      },
+      "output_preview": "{\"status\": \"created\", \"memory_id\": \"mem_01H...\", \"scope\": \"project:proj_xyz\", \"memory_type\": \"semantic\"}"
+    },
+    {
+      "input": {
+        "content": "Q3 deadline is October 15",
+        "memory_type": "semantic",
+        "importance": 90
+      },
+      "output_preview": "{\"status\": \"skipped\", \"existing_id\": \"mem_01H...\", \"reason\": \"duplicate_of_active:mem_01H...:content_hash=...\"}"
+    }
+  ],
+  "usage_notes": "The runtime automatically resolves the target scope from the active chat/project context: when a project is active, the entry goes to project:<id> (visible to every chat in that project); otherwise it goes to user:default (visible across all projects for this user). Use scope_type and scope_id ONLY when performing an explicit user-initiated save that must override the contextual scope (e.g. the UI 'Save to user memory' action that forces user scope from inside a project). Duplicate content in the same scope is silently skipped; contradicting facts are superseded with the previous entry archived. Content is trimmed and capped at 10,000 characters. Tags are lowercased, deduplicated, and capped at 32 items.",
+
+  "deprecated": false,
+  "deprecation_message": null,
+  "replaces": [],
+  "replaced_by": null,
+
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "content": {
+        "type": "string",
+        "description": "The information to remember. Trimmed before storage; maximum 10,000 characters.",
+        "minLength": 1,
+        "maxLength": 10000
+      },
+      "memory_type": {
+        "type": "string",
+        "enum": ["semantic", "episodic", "procedural", "preference", "decision"],
+        "default": "semantic",
+        "description": "Category of the memory. 'semantic' for facts, 'preference' for user likes/dislikes, 'decision' for recorded choices, 'episodic' for events, 'procedural' for how-to knowledge."
+      },
+      "importance": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 100,
+        "default": 50,
+        "description": "Importance score (0-100). Higher values rank first in future retrievals."
+      },
+      "tags": {
+        "type": "array",
+        "items": { "type": "string" },
+        "maxItems": 32,
+        "description": "Optional topic markers. Lowercased and deduplicated automatically."
+      },
+      "scope_type": {
+        "type": "string",
+        "enum": ["user", "project", "chat", "agent"],
+        "description": "Optional explicit scope kind. When provided, MUST be paired with scope_id. Use only for UI-driven explicit saves; normally omit and let the runtime resolve from context."
+      },
+      "scope_id": {
+        "type": "string",
+        "description": "Optional explicit scope owner (e.g. a project id). Must be paired with scope_type."
+      }
+    },
+    "required": ["content"]
+  }
+}
