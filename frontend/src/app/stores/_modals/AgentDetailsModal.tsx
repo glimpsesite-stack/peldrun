@@ -669,21 +669,19 @@ export function AgentDetailsModal({
         onClick={(e) => e.stopPropagation()}
       >
         {/* ── Header ────────────────────────────────────────────── */}
-        <div className="flex items-start justify-between gap-4 px-6 py-4 border-b border-border">
-          <div className="flex items-start gap-3 min-w-0">
+        <div className="flex items-start justify-between gap-4 px-6 py-4 text-black bg-muted border-b border-border">
+          <div className="flex items-cnter gap-3 min-w-0">
             <div
-              className="p-2.5 shrink-0 flex items-center justify-center rounded-lg"
+              className="p-0 shrink-0 flex items-center justify-center"
               style={{
-                backgroundColor: a.core_color
-                  ? `${a.core_color}20`
-                  : "rgba(16, 185, 129, 0.1)",
+
                 color: a.core_color || "#10b981",
               }}
             >
               <AgentIcon
                 agentId={a.id}
                 iconName={a.icon}
-                size={20}
+                size={55}
               />
             </div>
             <div className="min-w-0">
@@ -708,7 +706,7 @@ export function AgentDetailsModal({
               )}
               <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
                 {a.role && (
-                  <span className="px-1.5 py-0.5 rounded-sm text-[10px] font-mono uppercase bg-muted text-muted-foreground border border-border">
+                  <span className="px-1.5 py-0.5 rounded-sm text-[10px] font-mono uppercase bg-card text-muted-foreground border border-card shadow-sm">
                     {a.role}
                   </span>
                 )}
@@ -755,7 +753,7 @@ export function AgentDetailsModal({
         </div>
 
         {/* ── Tab bar ───────────────────────────────────────────── */}
-        <div className="border-b border-border bg-card px-6">
+        <div className="border-b border-border px-6 bg-custom">
           <div className="flex items-center gap-1">
             {(
               [
@@ -795,7 +793,7 @@ export function AgentDetailsModal({
           <button
             type="button"
             onClick={onClose}
-            className="text-xs px-3 py-1.5 rounded-lg bg-muted hover:bg-muted/70 text-foreground border border-border transition cursor-pointer"
+            className="text-xs px-3 py-1 rounded-md bg-muted hover:bg-muted/70 text-foreground border border-border transition cursor-pointer"
           >
             Close
           </button>

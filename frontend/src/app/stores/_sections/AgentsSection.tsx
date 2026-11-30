@@ -22,10 +22,16 @@ import { AgentSettingsModal } from "../_modals/AgentSettingsModal";
 import { AgentToolsModal } from "../_modals/AgentToolsModal";
 import { AgentMcpModal } from "../_modals/AgentMcpModal";
 import { AgentSkillsModal } from "../_modals/AgentSkillsModal";
+import { CatalogAgentDetailsModal } from "../_modals/CatalogAgentDetailsModal";
+import { CatalogAgentInstallModal } from "../_modals/CatalogAgentInstallModal";
 import { getApiUrl } from "../_hooks/useStoreData";
 import { useAgentCatalog } from "../_hooks/useAgentCatalog";
 import type { SectionHeaderConfig } from "../_config/sections";
-import type { AgentFilter } from "../_types/store";
+import type {
+  AgentCatalogItem,
+  AgentCatalogInstallState,
+  AgentFilter,
+} from "../_types/store";
 
 /**
  * Active tab within the Agents section.
@@ -33,6 +39,18 @@ import type { AgentFilter } from "../_types/store";
  * "catalog"   — remote catalog items available for one-click install
  */
 type AgentsTab = "installed" | "catalog";
+
+/**
+ * Neutral install state used when no catalog item is selected.
+ * CatalogAgentDetailsModal requires a non-null installState prop but
+ * renders nothing while item is null, so this value is never displayed.
+ */
+const EMPTY_AGENT_INSTALL_STATE: AgentCatalogInstallState = {
+  isInstalled: false,
+  isEnabled: false,
+  installedVersion: null,
+  installedAgent: null,
+};
 
 export interface AgentsSectionProps {
   agents: AgentManifest[];
@@ -132,7 +150,6 @@ export function AgentsSection({
     closeInstallModal,
     installModalItem,
     installResult,
-    clearInstallResult,
   } = useAgentCatalog(onReloadAgents);
 
   // Track whether catalog has been loaded at least once
@@ -145,6 +162,21 @@ export function AgentsSection({
       fetchCatalog();
     }
   }, [activeTab, catalogLoaded, fetchCatalog]);
+
+  /**
+   * Start a catalog install: open the progress modal AND fire the
+   * install request. useAgentCatalog deliberately separates the two
+   * (openInstallModal only sets state), so the section composes them.
+   * Mirrors the skill catalog flow where handleInstallFromCatalog
+   * opens the modal and starts the fetch in one step.
+   */
+  const startCatalogInstall = useCallback(
+    (item: AgentCatalogItem) => {
+      openInstallModal(item);
+      void installFromCatalog(item);
+    },
+    [openInstallModal, installFromCatalog]
+  );
 
   // ── Installed agents modals ────────────────────────────────────
   const [detailsAgent, setDetailsAgent] = useState<AgentWithMeta | null>(null);
@@ -320,7 +352,7 @@ export function AgentsSection({
               item={item}
               installState={installState}
               isInstalling={installingCatalogId === item.id}
-              onInstall={() => openInstallModal(item)}
+              onInstall={() => startCatalogInstall(item)}
               onOpenDetails={() => openCatalogDetails(item)}
               onOpenInstalled={() => {
                 // Find the installed agent and open its details
@@ -451,9 +483,54 @@ export function AgentsSection({
         onSaved={onReloadAgents}
       />
 
-      {/* ── Catalog modals (placeholders until created) ─────────── */}
-      {/* TODO: CatalogAgentDetailsModal */}
-      {/* TODO: CatalogAgentInstallModal */}
+      {/* ── Catalog modals ──────────────────────────────────────── */}
+
+      {/* Catalog agent details modal.
+          Opened by the "Details" button on CatalogAgentCard. The
+          install action closes THIS modal FIRST, then starts the
+          install flow -- same close-first rule as the skill catalog
+          in page.tsx, so the two backdrops never overlap. */}
+      <CatalogAgentDetailsModal
+        open={catalogDetailsItem !== null}
+        item={catalogDetailsItem}
+        installState={
+          catalogDetailsItem
+            ? computeInstallState(catalogDetailsItem, agents)
+            : EMPTY_AGENT_INSTALL_STATE
+        }
+        isInstalling={installingCatalogId === catalogDetailsItem?.id}
+        onInstall={() => {
+          const item = catalogDetailsItem;
+          if (!item) return;
+          closeCatalogDetails();
+          startCatalogInstall(item);
+        }}
+        onClose={closeCatalogDetails}
+        onOpenInstalled={() => {
+          const item = catalogDetailsItem;
+          if (!item) return;
+          const installed = agents.find(
+            (a) => a.id.toLowerCase() === item.id.toLowerCase()
+          );
+          if (installed) {
+            closeCatalogDetails();
+            void openDetails(installed);
+          }
+        }}
+      />
+
+      {/* Catalog agent install modal.
+          Opened by startCatalogInstall. Renders simulated phase
+          progress while the synchronous install runs on the backend,
+          then swaps to a REAL success/error banner drawn from
+          installResult. closeInstallModal also clears installResult,
+          so no separate reset is needed here. */}
+      <CatalogAgentInstallModal
+        open={installModalItem !== null}
+        item={installModalItem}
+        result={installResult}
+        onClose={closeInstallModal}
+      />
     </div>
   );
 }
