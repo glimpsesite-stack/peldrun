@@ -216,7 +216,7 @@ export const GlobalTooltip: React.FC = () => {
         left: `${tooltip.x}px`,
         top: `${tooltip.y}px`,
         transform: getTransformOriginAndOffset(tooltip.placement),
-        maxWidth: "min(320px, calc(100vw - 16px))",
+        maxWidth: "min(350px, calc(100vw - 16px))",
       }}
       className="
         fixed z-[9999] pointer-events-none select-none

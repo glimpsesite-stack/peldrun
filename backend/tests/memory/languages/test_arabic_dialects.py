@@ -272,6 +272,32 @@ class TestDialectGreetingPatterns:
             f"``greeting_patterns`` list."
         )
 
+    @pytest.mark.parametrize(
+        "greeting",
+        [
+            "\u0627\u0632\u064a\u0643\u0645",                   # ازيكم (Egyptian plural)
+            "\u0635\u0628\u0627\u062d \u0627\u0644\u0641\u0644", # صباح الفل (Egyptian)
+            "\u0645\u0633\u0627\u0621 \u0627\u0644\u0641\u0644", # مساء الفل (Egyptian)
+            "\u0647\u0644\u0627",                                # هلا (Gulf short)
+            "\u064a\u0627 \u0647\u0644\u0627",                   # يا هلا (Gulf emphatic)
+            "\u0643\u064a\u0641\u0643\u0645",                    # كيفكم (Levantine plural)
+        ],
+    )
+    def test_reconciliation_greetings(self, greeting: str) -> None:
+        """Greetings added during the omweb<->peldrun reconciliation.
+
+        These mirror entries already present in
+        ``omweb/memory/storage/languages/arabic.py``'s
+        ``_ARABIC_SOCIAL_PATTERNS`` so both layers agree on what
+        counts as a greeting. Removing any of these without a
+        corresponding omweb change breaks parity.
+        """
+        assert GREETING_PATTERN.match(greeting) is not None, (
+            f"Reconciliation greeting {greeting!r} did not match "
+            f"GREETING_PATTERN. It must stay in sync with the omweb "
+            f"social_patterns -- see test_normalizer_dialects.py."
+        )
+
 
 # ---------------------------------------------------------------------------
 # SAFETY AUDIT -- the load-bearing class

@@ -104,13 +104,19 @@ PACK = LanguagePack(
         # ---- Egyptian ----
         r"ازيك",
         r"إزيك",
+        r"ازيكم",                  # "izzayakum" (plural)
+        r"صباح\s+الفل",            # "sabah al-fol" (Egyptian "flower morning")
+        r"مساء\s+الفل",            # "masa al-fol" (Egyptian evening variant)
         # ---- Gulf ----
         r"شلونك",
         r"شلونج",
         r"شخبارك",
+        r"هلا",                    # "hala" (short Gulf greeting)
+        r"يا\s+هلا",               # "ya hala" (Gulf, emphatic)
         # ---- Levantine ----
         r"كيفك",
         r"كيف\s+حالك",
+        r"كيفكم",                  # "kifkum" (plural)
         # ---- Maghrebi ----
         r"لاباس",
         r"كيداير",

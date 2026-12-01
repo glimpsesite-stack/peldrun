@@ -282,6 +282,26 @@ _ARABIC_STOPWORDS: Final[frozenset[str]] = frozenset(
         "\u0644\u0646",                     # lan
         "\u0644\u064a\u0633",               # laysa
         "\u0644\u0643\u0646",               # lakin (but)
+        # --- Additional structural function words (MSA) ---
+        "\u0643\u0644",                     # kull    (all / every)
+        "\u0628\u0639\u0636",               # ba'd    (some)
+        "\u0628\u0639\u062f",               # ba'd    (after)
+        "\u0642\u0628\u0644",               # qabl    (before)
+        "\u0628\u064a\u0646",               # bayn    (between)
+        "\u062e\u0644\u0627\u0644",         # khilal  (during)
+        "\u062d\u062a\u064a",               # hatta   (until / even; after alef-maqsura fold)
+        "\u0639\u0646\u062f\u0645\u0627",    # indama  (when)
+        "\u0643\u0645\u0627",               # kama    (as / like)
+        "\u062d\u064a\u062b",               # haythu  (where)
+        "\u0644\u0627\u0646",               # li'anna (because; after hamza fold)
+        "\u0644\u0630\u0644\u0643",         # lidhalik (therefore)
+        "\u0627\u064a",                     # ayy     (which; after hamza fold)
+        # --- Dialect function words ---
+        "\u0645\u0634",                     # mish    (Egyptian "not")
+        "\u0628\u0633",                     # bass    (Gulf/Levantine "but/only")
+        "\u0647\u064a\u0643",               # hayk    (Levantine "like this")
+        "\u0643\u062f\u0647",               # kida    (Egyptian "like this")
+        "\u0643\u064a",                     # ki      (Maghrebi "like this")
     }
 )
 
@@ -295,6 +315,7 @@ _ARABIC_STOPWORDS: Final[frozenset[str]] = frozenset(
 #: matches many entries and should not dominate the score.
 _ARABIC_GENERIC_TERMS: Final[frozenset[str]] = frozenset(
     {
+        # --- memory-context words (present at original migration) ---
         "\u0627\u0633\u0645",                # ism     (name)
         "\u0627\u062d\u0628",                # uhibb   (I love)
         "\u0644\u062f\u064a",                # ladayya (I have)
@@ -303,6 +324,23 @@ _ARABIC_GENERIC_TERMS: Final[frozenset[str]] = frozenset(
         "\u0627\u062e\u062a\u0631\u0646",    # ikhtar-na  (pick/choose + feminine plural)
         "\u0627\u062e\u062a\u0631",          # ikhtar     (choose)
         "\u0642\u0631\u0631\u0646",          # qarrar-na  (decide + feminine plural)
+        # --- generic nouns (low retrieval signal) ---
+        # These appear in nearly every sentence and cannot distinguish
+        # a topic on their own. The 0.3 coverage weight prevents a
+        # query like "the thing I said today about the subject" from
+        # scoring high on an unrelated entry that merely shares
+        # "thing" / "subject" / "today".
+        "\u0634\u064a",                      # shay    (thing)
+        "\u062d\u0627\u062c\u0629",          # haja    (thing / need)
+        "\u0627\u0645\u0631",                # amr     (matter)
+        "\u0645\u0648\u0636\u0648\u0639",    # mawdu'  (subject / topic)
+        "\u0643\u0644\u0627\u0645",          # kalam   (talk / words)
+        "\u062d\u0627\u0644",                # hal     (state / situation)
+        "\u0648\u0642\u062a",                # waqt    (time)
+        "\u064a\u0648\u0645",                # yawm    (day)
+        "\u0646\u0627\u0633",                # nas     (people)
+        "\u0634\u062e\u0635",                # shakhs  (person)
+        "\u0627\u0646\u0633\u0627\u0646",    # insan   (human being)
     }
 )
 
@@ -314,12 +352,46 @@ _ARABIC_GENERIC_TERMS: Final[frozenset[str]] = frozenset(
 #: text: lowercase (no-op for Arabic), single-space internal
 #: whitespace, no tatweel, no diacritics.
 _ARABIC_SOCIAL_PATTERNS: Final[tuple[str, ...]] = (
+    # --- original patterns (byte-for-byte preserved) ---
     r"\u0643\u064a\u0641\s+\u062d\u0627\u0644\u0643",           # kayfa haluk
     r"\u0643\u064a\u0641\s+\u0627\u0644\u062d\u0627\u0644",     # kayfa al-hal
     r"\u0645\u0627\s+\u0627\u0644\u0627\u062e\u0628\u0627\u0631",  # ma al-akhbar
     r"\u0635\u0628\u0627\u062d\s+\u0627\u0644\u062e\u064a\u0631",  # sabah al-khayr
     r"\u0645\u0633\u0627\u0621\s+\u0627\u0644\u062e\u064a\u0631",  # masa al-khayr
     r"\u0645\u0646\s+\u0641\u0636\u0644\u0643",                 # min fadlik
+    # --- Islamic greeting (the most common greeting in the Arab world) ---
+    r"\u0627\u0644\u0633\u0644\u0627\u0645\s+\u0639\u0644\u064a\u0643\u0645",          # al-salam alaykum
+    r"\u0648\u0639\u0644\u064a\u0643\u0645\s+\u0627\u0644\u0633\u0644\u0627\u0645",    # wa-alaykum al-salam
+    r"\u0633\u0644\u0627\u0645",                                                        # salam (short)
+    # --- Greeting responses ---
+    r"\u0635\u0628\u0627\u062d\s+\u0627\u0644\u0646\u0648\u0631",   # sabah al-nur
+    r"\u0645\u0633\u0627\u0621\s+\u0627\u0644\u0646\u0648\u0631",   # masa al-nur
+    r"\u0635\u0628\u0627\u062d\s+\u0627\u0644\u0641\u0644",         # sabah al-fol (Egyptian)
+    r"\u0645\u0633\u0627\u0621\s+\u0627\u0644\u0641\u0644",         # masa al-fol  (Egyptian)
+    # --- Egyptian dialect ---
+    r"\u0627\u0632\u064a\u0643",                                    # izzayak
+    r"\u0627\u0632\u064a\u0643\u0645",                              # izzayakum
+    # --- Gulf dialect ---
+    r"\u0634\u0644\u0648\u0646\u0643",                              # shlonak
+    r"\u0634\u0644\u0648\u0646\u062c",                              # shlonik (fem.)
+    r"\u0647\u0644\u0627",                                          # hala
+    r"\u064a\u0627\s+\u0647\u0644\u0627",                           # ya hala
+    # --- Levantine dialect ---
+    r"\u0643\u064a\u0641\u0643",                                    # kifak
+    r"\u0643\u064a\u0641\u0643\u0645",                              # kifkum
+    # --- Maghrebi dialect ---
+    r"\u0644\u0627\u0628\u0627\u0633",                              # labas
+    r"\u0643\u064a\u062f\u0627\u064a\u0631",                        # kidayr
+    # --- Good-night (note: علي is post-normalization form of على) ---
+    r"\u062a\u0635\u0628\u062d\s+\u0639\u0644\u064a\s+\u062e\u064a\u0631",      # tusbih ala khayr
+    r"\u062a\u0635\u0628\u062d\u0648\u0646\s+\u0639\u0644\u064a\s+\u062e\u064a\u0631",  # tusbihun ala khayr
+    # --- Well-wishing (optional "الله" prefix; taa-marbuta OR folded haa) ---
+    # The optional non-capturing group covers both "يعطيك العافية"
+    # and the more common full form "الله يعطيك العافية" without
+    # duplicating the pattern. classify_query anchors with ^...$
+    # so the optional prefix MUST be inside the pattern -- a bare
+    # "يعطيك العافية" pattern would fail on the full form.
+    r"(?:\u0627\u0644\u0644\u0647\s+)?\u064a\u0639\u0637\u064a\u0643\s+\u0627\u0644\u0639\u0627\u0641\u064a[\u0629\u0647]",  # (allah) ya'tik al-afya
 )
 
 

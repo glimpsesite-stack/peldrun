@@ -87,9 +87,18 @@ fix):
     DIRECTED decision fell through and the agent had to rely
     solely on the tool description.
 
-  * ``greeting_patterns`` -- added time-of-day greetings
-    (``صباح الخير``, ``صباح النور``, ``مساء الخير``,
-    ``مساء النور``).
+  * ``greeting_patterns`` -- added:
+      - time-of-day greetings (``صباح الخير``, ``صباح النور``,
+        ``مساء الخير``, ``مساء النور``),
+      - Islamic greeting response (``وعليكم السلام``),
+      - short standalone form (``سلام``),
+      - MSA "how are you" variant (``كيف الحال``),
+      - good-night forms (``تصبح على خير``, ``تصبحون على خير``),
+      - well-wishing (``(الله) يعطيك العافية``).
+    Mirrors the ``omweb`` social_patterns so both layers agree on
+    what counts as a greeting -- a user typing "السلام عليكم"
+    must be classified NO_NEED by BOTH the storage layer AND
+    the router, not just one of them.
 
 Dialect coverage (Egyptian, Gulf, Levantine, Maghrebi) is
 deliberately OUT OF SCOPE for this file. It will be added as
@@ -250,10 +259,24 @@ PACK = LanguagePack(
         r"أهلا",                   # "welcome" (hamza form)
         r"اهلا",                   # "welcome" (non-hamza)
         r"السلام\s*عليكم",         # "peace be upon you"
+        r"وعليكم\s+السلام",        # "and peace be upon you" (response)
+        r"سلام",                   # "peace" (short standalone form)
         r"صباح\s+الخير",           # "good morning"
         r"صباح\s+النور",           # "good morning" (reply form)
         r"مساء\s+الخير",           # "good evening"
         r"مساء\s+النور",           # "good evening" (reply form)
+        r"كيف\s+الحال",            # "how is the state" (MSA variant)
+        # Good-night forms: matched against RAW, so both "على" (alef
+        # maqsura) and "علي" (yaa) spellings are tolerated via the
+        # character class. Arabic speakers routinely drop the final
+        # dots of alef-maqsura in mobile keyboards.
+        r"تصبح\s+عل[ىي]\s+خير",    # "good night" (masc. sing.)
+        r"تصبحون\s+عل[ىي]\s+خير",  # "good night" (masc. plural)
+        # Well-wishing: optional "الله" prefix covers both the short
+        # "يعطيك العافية" and the more common full form
+        # "الله يعطيك العافية". The trailing [ةه] covers taa-marbuta
+        # vs folded-haa spelling variants.
+        r"(?:الله\s+)?يعطيك\s+العافي[ةه]",  # "may God give you health"
         r"salam",
         r"assalam",
         r"salaam",
