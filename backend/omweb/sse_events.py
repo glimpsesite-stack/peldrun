@@ -100,6 +100,41 @@ class SSEEventType(str, Enum):
     ARTIFACT_DELETED = "artifact_deleted"
     ARTIFACT_MOVED = "artifact_moved"
 
+    # Generated Image Output Event (Phase 4)
+    #
+    # Emitted ONCE PER image when a model produces generated images
+    # during a response. Mirrors the payload shape of the core
+    # ``EventType.IMAGE_OUTPUT`` event (see
+    # ``peldrun/events/schema.py::ImageOutputPayload``), plus the
+    # SSE envelope's own ``seq`` and ``model`` attribution.
+    #
+    # Do NOT confuse with IMAGE_RESULTS below: that event carries
+    # SEARCH results (external URLs) that the frontend renders via
+    # the image proxy. IMAGE_OUTPUT carries MODEL-GENERATED images
+    # (internal artifacts) that the frontend fetches via
+    # ``/api/generated-media/{file_id}``.
+    #
+    # Payload shape (data):
+    #   {
+    #     "image_id":   str,            # stable frontend id
+    #     "file_id":    str,            # disk lookup key
+    #     "artifact_id": str | None,    # artifact system id
+    #     "mime_type":  str,            # e.g. "image/png"
+    #     "width":      int | None,
+    #     "height":     int | None,
+    #     "size_bytes": int | None,
+    #     "sha256":     str | None,
+    #     "position":   int | None,     # 1-based ordinal
+    #     "url":        str | None,     # /api/generated-media/{file_id}
+    #     "provider":   str | None,
+    #     "model":      str | None,
+    #     "inline":     bool,           # True → data_base64 is set
+    #     "data_base64": str | None,    # only when inline=True
+    #     "metadata":   dict,
+    #     # + envelope fields: seq, model, chat_id, job_id
+    #   }
+    IMAGE_OUTPUT = "image_output"
+
     # Image Search Results Event
     #
     # Emitted after a successful image_search invocation so the frontend

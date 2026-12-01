@@ -71,6 +71,7 @@ from .chat_accounting import (
 from .chat_llm_call import (
     invoke_chat_llm,
     make_chunk_handler,
+    make_image_output_handler,
     make_thought_chunk_handler,
 )
 from .chat_media import append_image_gallery_block, inject_image_attachments
@@ -394,6 +395,70 @@ async def run_direct_chat(
             connection=connection,
         )
 
+        # --------------------------------------------------------------
+        # Phase 5 — Generated Media Storage (chat mode).
+        #
+        # Build a per-run storage backend so inline images are
+        # persisted to ``{chat_workspace}/generated_images/`` and
+        # registered with the artifact system BEFORE any downstream
+        # consumer (SSE, session.json) sees them. Mirrors the agent
+        # mode wiring in ``executor.py`` (Phase 3/4).
+        #
+        # Design choices (identical to executor.py):
+        #   * Lazy imports so a broken module cannot prevent this
+        #     dispatcher from loading.
+        #   * No ``snapshot_baseline()`` — ``ArtifactManager.__init__``
+        #     already restores state from SQLite; baseline scanning is
+        #     expensive and unnecessary for ``arecord_mutation``.
+        #   * Degradation: if storage init fails, ``on_image_persist``
+        #     stays ``None`` and images remain inline (Phase 2
+        #     behavior). The run completes normally; only the
+        #     post-refresh retrieval is lost.
+        # --------------------------------------------------------------
+        _on_image_persist = None
+        try:
+            from pathlib import Path as _Path
+
+            from peldrun.artifacts.manager import (
+                ArtifactManager as _ArtifactManager,
+            )
+            from peldrun.llm.generated_media_storage import (
+                build_media_storage as _build_media_storage,
+            )
+
+            _media_workspace_id = chat_id or job_id
+            _media_artifact_mgr = _ArtifactManager(
+                workspace_root=str(_chat_ws_dir),
+                workspace_id=_media_workspace_id,
+                chat_id=chat_id,
+            )
+            _media_storage = _build_media_storage(
+                workspace_root=_Path(str(_chat_ws_dir)),
+                workspace_id=_media_workspace_id,
+                chat_id=chat_id,
+                project_id=project_id,
+                run_id=job_id,
+                job_id=job_id,
+                provider=provider_name,
+                model=model_name,
+                artifact_manager=_media_artifact_mgr,
+            )
+            _on_image_persist = _media_storage.persist_image
+        except Exception as _media_init_err:
+            logger.warning(
+                "[BRIDGE DIRECT CHAT] Generated media storage init "
+                "failed for job %s: %s. Generated images will stay "
+                "inline (not persisted); they will NOT be "
+                "retrievable after a restart.",
+                job_id,
+                _media_init_err,
+            )
+            _on_image_persist = None
+
+        _on_image_output = make_image_output_handler(
+            job_id, model_name, chat_id=chat_id
+        )
+
         response = await invoke_chat_llm(
             adapter_provider_id=adapter_provider_id,
             connection=connection,
@@ -401,13 +466,39 @@ async def run_direct_chat(
             model_name=model_name,
             on_chunk=make_chunk_handler(job_id, model_name),
             on_thought_chunk=make_thought_chunk_handler(job_id, model_name),
+            on_image_persist=_on_image_persist,
+            on_image_output=_on_image_output,
         )
 
         completed_time = time.time()  # vestigial; retained verbatim
 
         result_text = response.content or ""
         if not result_text:
-            result_text = _EMPTY_RESULT_TEXT
+            # Phase 6: an image-only response (the model produced an
+            # image but no accompanying text) is a COMPLETE answer, not
+            # an empty one. The frontend renders every entry in
+            # ``response.output_parts`` via the dedicated
+            # ``<GeneratedImages>`` grid, so overriding ``finalResult``
+            # with "I received your message..." would clutter the UI
+            # with a misleading placeholder next to a perfectly good
+            # image.
+            #
+            # This branch has two distinct cases:
+            #
+            #   * At least one image part → leave ``result_text`` as
+            #     empty string. ``ChatDeliverable`` will render
+            #     nothing; ``GeneratedImages`` renders the image.
+            #
+            #   * No image parts → the fallback text is still useful.
+            #     This preserves the historical behavior for genuinely
+            #     empty responses (provider timeout mid-stream,
+            #     filter block, etc.).
+            _has_image_part = any(
+                getattr(p, "type", None) == "image"
+                for p in (getattr(response, "output_parts", None) or [])
+            )
+            if not _has_image_part:
+                result_text = _EMPTY_RESULT_TEXT
 
         reasoning_thought = getattr(response, "reasoning_content", None)
         if reasoning_thought and str(reasoning_thought).strip():
@@ -468,6 +559,77 @@ async def run_direct_chat(
             )
 
         enrich_last_turn(chat_id, prompt, result_text, job_id)
+
+        # --------------------------------------------------------------
+        # Phase 5 — Persist generated images into session.json.
+        #
+        # The streaming callbacks already emitted IMAGE_OUTPUT SSE
+        # events for the current turn (the user sees the images as
+        # they arrive). But SSE is ephemeral: after a page refresh,
+        # the frontend reconstructs the turn from session.json and
+        # needs the image references to re-render them. Without this
+        # step, generated images would appear live and then vanish
+        # on refresh — the exact failure mode Phase 7 of the plan
+        # is written to prevent.
+        #
+        # We save only IMAGE parts (text is already in `result_text`
+        # and saved via enrich_last_turn). Reference parts have
+        # `data=None` and `file_id` set — inline fallback parts are
+        # intentionally skipped because they have no durable
+        # reference and would bloat session.json with base64 bytes.
+        #
+        # Failure is logged at WARNING and swallowed: the current
+        # turn still works (SSE already delivered the images); only
+        # post-refresh display of those images is lost.
+        # --------------------------------------------------------------
+        if response.output_parts:
+            _saved_image_parts = [
+                p for p in response.output_parts
+                if p.is_image() and p.file_id
+            ]
+            if _saved_image_parts:
+                try:
+                    _image_refs = []
+                    for _p in _saved_image_parts:
+                        _meta = (
+                            _p.metadata
+                            if isinstance(_p.metadata, dict)
+                            else {}
+                        )
+                        _image_refs.append(
+                            {
+                                "image_id": _p.file_id,
+                                "file_id": _p.file_id,
+                                "artifact_id": _p.artifact_id,
+                                "mime_type": _p.mime_type,
+                                "width": _p.width,
+                                "height": _p.height,
+                                "size_bytes": _p.size_bytes,
+                                "sha256": _p.sha256,
+                                "position": _p.position,
+                                "url": _p.url,
+                                "provider": _meta.get("provider"),
+                                "model": _meta.get("model"),
+                            }
+                        )
+                    chat_storage_engine.append_generated_images_to_last_turn(
+                        chat_id=chat_id,
+                        images=_image_refs,
+                    )
+                    logger.info(
+                        "[BRIDGE DIRECT CHAT] Persisted %d generated "
+                        "image reference(s) to session.json for job %s.",
+                        len(_image_refs),
+                        job_id,
+                    )
+                except Exception as _persist_session_err:
+                    logger.warning(
+                        "[BRIDGE DIRECT CHAT] Failed to persist generated "
+                        "image references to session.json for job %s: %s. "
+                        "Images will render live but disappear on refresh.",
+                        job_id,
+                        _persist_session_err,
+                    )
 
         # AFTER complete_job + sync_sidecar, BEFORE FINAL.
         await notify_after_turn_chat(job_id, chat_id, project_id)

@@ -34,8 +34,9 @@ so the UI appends rather than replaces.
 from __future__ import annotations
 
 import asyncio
+import base64 as _b64
 import logging
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Optional
 
 from omweb.sse_events import SSEEvent, SSEEventType, dispatch_event
 from peldrun.llm.client import _is_oom_error
@@ -94,6 +95,120 @@ def make_thought_chunk_handler(
     return _handle_thought_chunk
 
 
+def make_image_output_handler(
+    job_id: str,
+    model_name: str,
+    chat_id: Optional[str] = None,
+) -> Callable[[Any], Awaitable[None]]:
+    """Build the image-output handler bound to a job/model/chat.
+
+    [Phase 5 — Direct Chat Image Output]
+
+    Fires ONCE PER generated image that the StreamNormalizer surfaces
+    during ``collect_response``. Receives an ``LLMOutputPart`` that
+    was ALREADY passed through the persist callback (when one is
+    supplied to ``invoke_chat_llm``), so it either:
+
+      * carries a durable reference (``file_id`` set, ``data`` cleared)
+        — the normal happy path, or
+      * carries inline bytes (persistence failed) — degradation path.
+
+    The handler translates the part into the wire-safe
+    ``IMAGE_OUTPUT`` SSE payload (mirrors
+    ``peldrun.events.schema.ImageOutputPayload``), preserving the
+    exact same shape the agent mode emits via
+    ``ToolCallAgent._on_image_output``. Frontend Phase 6 consumes
+    both modes identically.
+
+    Failure handling: any exception during emission is logged at
+    DEBUG and swallowed. A broken SSE subscriber must never abort
+    the streaming loop — the image was already persisted or (in the
+    degradation case) captured in the response's output_parts.
+
+    Args
+    ----
+    job_id
+        Run identifier — required for SSE routing.
+    model_name
+        Model that produced the image — included in the payload for
+        diagnostics and per-provider UI hints.
+    chat_id
+        Optional chat identifier, included in the payload for
+        client-side session correlation. Passed as ``None`` when
+        the caller does not know it yet (rare in direct chat).
+    """
+
+    async def _handle_image_output(image_part: Any) -> None:
+        try:
+            file_id = getattr(image_part, "file_id", None) or ""
+            is_inline = (
+                getattr(image_part, "data", None) is not None
+                and not file_id
+            )
+            data_base64: Optional[str] = None
+            if is_inline:
+                try:
+                    data_base64 = _b64.b64encode(
+                        image_part.data
+                    ).decode("ascii")
+                except Exception as b64_err:
+                    logger.warning(
+                        "[BRIDGE DIRECT CHAT] Failed to base64-encode "
+                        "inline image (file_id=%r): %s",
+                        file_id,
+                        b64_err,
+                    )
+                    return
+
+            meta = (
+                image_part.metadata
+                if isinstance(getattr(image_part, "metadata", None), dict)
+                else {}
+            )
+
+            payload = {
+                "image_id": file_id or f"inline_{job_id[-8:]}",
+                "file_id": file_id,
+                "artifact_id": getattr(image_part, "artifact_id", None),
+                "mime_type": (
+                    getattr(image_part, "mime_type", None)
+                    or "application/octet-stream"
+                ),
+                "width": getattr(image_part, "width", None),
+                "height": getattr(image_part, "height", None),
+                "size_bytes": getattr(image_part, "size_bytes", None),
+                "sha256": getattr(image_part, "sha256", None),
+                "position": getattr(image_part, "position", None),
+                "url": getattr(image_part, "url", None),
+                "provider": meta.get("provider"),
+                "model": meta.get("model") or model_name,
+                "inline": is_inline,
+                "data_base64": data_base64,
+                "metadata": meta,
+                "job_id": job_id,
+            }
+            if chat_id:
+                payload["chat_id"] = chat_id
+
+            await dispatch_event(
+                job_id,
+                SSEEvent(
+                    type=SSEEventType.IMAGE_OUTPUT,
+                    step=1,
+                    data=payload,
+                ),
+            )
+        except Exception as emit_err:
+            logger.debug(
+                "[BRIDGE DIRECT CHAT] Failed to emit IMAGE_OUTPUT "
+                "for file_id=%r: %s",
+                getattr(image_part, "file_id", None),
+                emit_err,
+            )
+
+    return _handle_image_output
+
+
 async def invoke_chat_llm(
     *,
     adapter_provider_id: str,
@@ -102,6 +217,8 @@ async def invoke_chat_llm(
     model_name: str,
     on_chunk: Callable[[str], Awaitable[None]],
     on_thought_chunk: Callable[[str], Awaitable[None]],
+    on_image_persist: Optional[Callable[[Any], Awaitable[Any]]] = None,
+    on_image_output: Optional[Callable[[Any], Awaitable[None]]] = None,
 ) -> Any:
     """
     Execute the chat completion and return the normalized response.
@@ -119,6 +236,12 @@ async def invoke_chat_llm(
                 model=model_name,
                 on_chunk=on_chunk,
                 on_thought_chunk=on_thought_chunk,
+                # Phase 5: forward image callbacks so the streaming
+                # path persists inline images and emits IMAGE_OUTPUT
+                # SSE events per image, exactly like agent mode
+                # (via ToolCallAgent).
+                on_image_persist=on_image_persist,
+                on_image_output=on_image_output,
             )
         except asyncio.CancelledError:
             raise
@@ -137,6 +260,85 @@ async def invoke_chat_llm(
                 stream_err,
             )
             response = await adapter.generate(llm_request)
+
+            # ----------------------------------------------------------
+            # Phase 5: Non-streaming fallback image post-processing.
+            #
+            # ``adapter.generate()`` returns a fully-assembled
+            # ``LLMResponse`` — it does not invoke the streaming
+            # callbacks. When the caller supplied image callbacks, we
+            # must apply them here so the non-streaming path produces
+            # the same observable behavior as the streaming one
+            # (persistence + SSE emission per image).
+            #
+            # Mirrors ``_ToolCallAgentBridge.generate``'s non-streaming
+            # branch in ``executor.py`` (Phase 4). The invariants and
+            # failure semantics are identical:
+            #
+            #   * A persist callback that fails → log WARNING, keep
+            #     inline bytes (image works for this turn only).
+            #   * A persist callback that returns an invalid part
+            #     (data still set, file_id missing) → log WARNING,
+            #     keep original part.
+            #   * An output callback that fails → log DEBUG, keep
+            #     going. The response's output_parts are unaffected.
+            #
+            # ``response.output_parts`` is mutated in place so the
+            # caller (chat_dispatch) later saves reference parts to
+            # session.json — never inline bytes.
+            # ----------------------------------------------------------
+            if response.output_parts and (
+                on_image_persist is not None
+                or on_image_output is not None
+            ):
+                for _idx, _part in enumerate(response.output_parts):
+                    if not _part.is_image():
+                        continue
+
+                    if (
+                        on_image_persist is not None
+                        and _part.data is not None
+                    ):
+                        try:
+                            _persisted = on_image_persist(_part)
+                            if asyncio.iscoroutine(_persisted):
+                                _persisted = await _persisted
+                            if (
+                                _persisted is not None
+                                and _persisted.data is None
+                                and _persisted.file_id
+                            ):
+                                response.output_parts[_idx] = _persisted
+                                _part = _persisted
+                            else:
+                                logger.warning(
+                                    "[BRIDGE DIRECT CHAT] Non-streaming "
+                                    "persist returned an invalid part "
+                                    "for index %d; keeping inline bytes.",
+                                    _idx,
+                                )
+                        except Exception as _persist_err:
+                            logger.warning(
+                                "[BRIDGE DIRECT CHAT] Non-streaming "
+                                "image persistence failed for index %d: "
+                                "%s",
+                                _idx,
+                                _persist_err,
+                            )
+
+                    if on_image_output is not None:
+                        try:
+                            _emit_res = on_image_output(_part)
+                            if asyncio.iscoroutine(_emit_res):
+                                await _emit_res
+                        except Exception as _emit_err:
+                            logger.debug(
+                                "[BRIDGE DIRECT CHAT] Non-streaming "
+                                "on_image_output callback error for "
+                                "index %d: %s",
+                                _idx,
+                                _emit_err,
+                            )
     finally:
         if adapter is not None:
             try:
@@ -152,5 +354,6 @@ async def invoke_chat_llm(
 __all__ = [
     "make_chunk_handler",
     "make_thought_chunk_handler",
+    "make_image_output_handler",
     "invoke_chat_llm",
 ]

@@ -113,6 +113,7 @@ See also
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import os
 import signal
@@ -1325,6 +1326,21 @@ class WorkerSupervisor:
                     )
 
                 # Regular event — rehydrate the dict into LLMStreamEvent.
+                # Binary image payloads cross the pipe as base64 text under
+                # ``image_data_b64`` (see worker). Restore the raw bytes
+                # before validation so ``image_data`` holds real bytes.
+                _image_b64 = item.pop("image_data_b64", None)
+                if _image_b64:
+                    try:
+                        item["image_data"] = base64.b64decode(_image_b64)
+                    except (ValueError, TypeError) as decode_err:
+                        logger.warning(
+                            "Undecodable image payload from worker for "
+                            "provider=%r: %s",
+                            self._provider_id,
+                            decode_err,
+                        )
+                        continue
                 try:
                     event = LLMStreamEvent.model_validate(item)
                 except Exception as exc:

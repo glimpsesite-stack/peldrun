@@ -68,6 +68,13 @@ export function ArtifactsTab({ jobId, activeJobId, chatId, selectedFile }: Artif
     setLoading(true);
     try {
       let jobFilesList: ArtifactFile[] = [];
+
+      // ------------------------------------------------------------------
+      // Source 1: Workspace files (existing behavior).
+      //
+      // Walks the chat-scoped files directory for any media files the
+      // agent wrote via file_saver / bash / image_search.
+      // ------------------------------------------------------------------
       let res = await fetch(`/api/chats/${encodeURIComponent(effectiveTarget)}/files?t=${Date.now()}`, { cache: "no-store" });
 
       if (!res.ok) {
@@ -77,7 +84,6 @@ export function ArtifactsTab({ jobId, activeJobId, chatId, selectedFile }: Artif
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.files)) {
-          // Strictly exclude code/html/css/scripts and only retain media deliverables
           jobFilesList = data.files
             .filter((f: any) => {
               const ext = (f.name || "").toLowerCase().split(".").pop() || "";
@@ -99,26 +105,122 @@ export function ArtifactsTab({ jobId, activeJobId, chatId, selectedFile }: Artif
         }
       }
 
+      // ------------------------------------------------------------------
+      // Source 2: MODEL-GENERATED images (Phase 6).
+      //
+      // Served from the artifact ledger in SQLite — the SAME source
+      // of truth that IMAGE_OUTPUT SSE events come from. This is the
+      // only lossless way to surface images the model produced as
+      // part of its reasoning: they do NOT live in the chat-scoped
+      // files directory (they are persisted under
+      // `{workspace_root}/generated_images/` by Phase 3), so the
+      // file-walk above cannot find them.
+      //
+      // Image files ARE workspace deliverables in every meaningful
+      // sense — they are written to disk, registered as artifacts,
+      // and referenced in the manifest — so showing them here is the
+      // correct UX. The URL they use (`/api/generated-media/{id}`)
+      // is different from regular files (which use `/api/run/jobs/
+      // {id}/raw/{path}`) because the artifact ledger has its own
+      // canonical retrieval route. Both URLs are correct for their
+      // respective sources.
+      //
+      // Prepend: generated images appear at the top of the grid,
+      // matching "newest first" intuition. The chat_id is what the
+      // backend keyed the artifact rows by, so we use the same chat
+      // identifier here (falls back to effectiveTarget when chatId
+      // is not separately provided, matching how the backend stores
+      // `workspace_id`).
+      // ------------------------------------------------------------------
+      const generatedLookupId = chatId || effectiveTarget;
+      if (generatedLookupId) {
+        try {
+          const genRes = await fetch(
+            `/api/generated-media?chat_id=${encodeURIComponent(generatedLookupId)}`,
+            { cache: "no-store" },
+          );
+          if (genRes.ok) {
+            const genData = await genRes.json();
+            if (Array.isArray(genData.images)) {
+              const generatedFiles: ArtifactFile[] = genData.images
+                .filter((gi: any) => {
+                  if (!gi || typeof gi !== "object") return false;
+                  if (typeof gi.image_id !== "string" || !gi.image_id) return false;
+                  if (typeof gi.url !== "string" || !gi.url) return false;
+                  return true;
+                })
+                .map((gi: any) => ({
+                  name: String(gi.name || `${gi.image_id}.png`),
+                  path: String(gi.relative_path || `generated_images/${gi.name}`),
+                  size: typeof gi.size_bytes === "number" ? gi.size_bytes : 0,
+                  modified:
+                    typeof gi.created_at === "number" ? gi.created_at : 0,
+                  type: "image" as const,
+                  rawUrl: String(gi.url),
+                  downloadUrl: String(
+                    gi.download_url || `${gi.url}?download=1`,
+                  ),
+                }));
+              // The same physical file is also returned by the workspace
+              // file walk above. Generated-media entries are authoritative
+              // (canonical retrieval route), so drop duplicates by file
+              // name to keep React keys unique. Prepend so generated
+              // images lead the grid.
+              const uniqueGenerated = Array.from(
+                new Map(
+                  generatedFiles.map((f) => [f.name, f] as const),
+                ).values(),
+              );
+              const generatedNames = new Set(
+                uniqueGenerated.map((f) => f.name),
+              );
+              jobFilesList = [
+                ...uniqueGenerated,
+                ...jobFilesList.filter((f) => !generatedNames.has(f.name)),
+              ];
+            }
+          }
+        } catch (genErr) {
+          // Generated-media listing is best-effort. A backend hiccup
+          // on this endpoint must not break the entire artifacts
+          // tab — regular workspace files still render.
+          console.warn(
+            "[ArtifactsTab] Failed to load generated images (non-fatal):",
+            genErr,
+          );
+        }
+      }
+
       setFiles(jobFilesList);
     } catch (err) {
       console.error("Failed to load chat artifacts", err);
     } finally {
       setLoading(false);
     }
-  }, [effectiveTarget]);
+  }, [effectiveTarget, chatId]);
 
   useEffect(() => {
     fetchArtifacts();
     const interval = setInterval(fetchArtifacts, 3000);
     const handleArtifact = () => fetchArtifacts();
 
+    // [Phase 6] Model-generated images arrive via a distinct event
+    // (the reducer / store path), NOT via `peldrun:artifact-created`
+    // — the latter is emitted for `file_saver` / `bash` outputs, not
+    // for LLM-generated media. Listening for the image_output event
+    // name keeps the artifacts grid in sync with the chat thread
+    // without waiting for the next 3s poll.
+    const handleImageOutput = () => fetchArtifacts();
+
     window.addEventListener("peldrun:artifact-created", handleArtifact);
     window.addEventListener("peldrun:file-saved", handleArtifact);
+    window.addEventListener("peldrun:generated-image-created", handleImageOutput);
 
     return () => {
       clearInterval(interval);
       window.removeEventListener("peldrun:artifact-created", handleArtifact);
       window.removeEventListener("peldrun:file-saved", handleArtifact);
+      window.removeEventListener("peldrun:generated-image-created", handleImageOutput);
     };
   }, [fetchArtifacts]);
 

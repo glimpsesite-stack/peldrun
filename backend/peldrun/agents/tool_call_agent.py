@@ -748,6 +748,119 @@ class ToolCallAgent(BaseAgent):
                     emit_err,
                 )
 
+        async def _on_image_output(image_part: Any) -> None:
+            """Image-output callback — fires once per generated image.
+
+            [Phase 4 — Image Generation Output]
+
+            Invoked by ``StreamNormalizer.collect_response`` via the
+            ``on_image_output`` callback path when the LLM provider
+            produces a generated image during the current streaming
+            call. The callback receives an ``LLMOutputPart`` whose
+            ``data`` is either set (persistence failed → inline
+            fallback) or cleared with ``file_id`` populated
+            (persistence succeeded → reference).
+
+            We translate the part into the wire-safe payload shape
+            defined by ``ImageOutputPayload`` in
+            ``peldrun.events.schema`` and emit a single
+            ``EventType.IMAGE_OUTPUT`` event. One image → one event,
+            so the frontend can render each image the instant it
+            arrives, independent of remaining text.
+
+            Failure handling
+            ----------------
+            Any exception raised during emission is logged at DEBUG
+            and swallowed. A broken emitter must never abort the
+            streaming loop — the image is already persisted and the
+            text output is more valuable than losing the entire
+            turn over a UI signal.
+
+            Degradation path
+            ----------------
+            When ``image_part.data`` is present (persistence
+            failed), we base64-encode the bytes into
+            ``data_base64`` and set ``inline=True``. The frontend
+            renders such images as ``<img src="data:...">`` for the
+            current turn only; they are not recoverable after a
+            refresh (no file_id exists). This is the exact
+            degradation contract documented in
+            ``ImageOutputPayload``.
+            """
+            try:
+                # Local import keeps `think()` independent from the
+                # base64 stdlib on the happy path (no images at all).
+                import base64 as _b64
+
+                file_id = getattr(image_part, "file_id", None) or ""
+                is_inline = (
+                    getattr(image_part, "data", None) is not None
+                    and not file_id
+                )
+                data_base64: Optional[str] = None
+                if is_inline:
+                    try:
+                        data_base64 = _b64.b64encode(
+                            image_part.data
+                        ).decode("ascii")
+                    except Exception as b64_err:
+                        logger.warning(
+                            "Failed to base64-encode inline image "
+                            "(file_id=%r): %s",
+                            file_id,
+                            b64_err,
+                        )
+                        # Encoding failure means we cannot deliver
+                        # the image at all. Skip rather than emit a
+                        # broken event that the frontend has to
+                        # defensively reject.
+                        return
+
+                meta = (
+                    image_part.metadata
+                    if isinstance(
+                        getattr(image_part, "metadata", None), dict
+                    )
+                    else {}
+                )
+
+                payload = {
+                    "image_id": file_id or f"inline_{uuid.uuid4().hex[:8]}",
+                    "file_id": file_id,
+                    "artifact_id": getattr(
+                        image_part, "artifact_id", None
+                    ),
+                    "mime_type": (
+                        getattr(image_part, "mime_type", None)
+                        or "application/octet-stream"
+                    ),
+                    "width": getattr(image_part, "width", None),
+                    "height": getattr(image_part, "height", None),
+                    "size_bytes": getattr(
+                        image_part, "size_bytes", None
+                    ),
+                    "sha256": getattr(image_part, "sha256", None),
+                    "position": getattr(image_part, "position", None),
+                    "url": getattr(image_part, "url", None),
+                    "provider": meta.get("provider"),
+                    "model": meta.get("model"),
+                    "inline": is_inline,
+                    "data_base64": data_base64,
+                    "metadata": meta,
+                }
+
+                await self._emit(
+                    EventType.IMAGE_OUTPUT,
+                    step=step,
+                    payload=payload,
+                )
+            except Exception as emit_err:
+                logger.debug(
+                    "Failed to emit IMAGE_OUTPUT for file_id=%r: %s",
+                    getattr(image_part, "file_id", None),
+                    emit_err,
+                )
+
         async def _call_llm(msgs: List[Dict[str, Any]]) -> LLMResponse:
             """
             Invoke the underlying LLM client.
@@ -782,6 +895,7 @@ class ToolCallAgent(BaseAgent):
                     on_chunk=_on_chunk,
                     on_thought_chunk=_on_thought_chunk,
                     on_tool_call_start=_on_tool_call_start,
+                    on_image_output=_on_image_output,
                     **extra_call_params,
                 )
             elif hasattr(self.llm, "chat_completion"):
@@ -792,6 +906,7 @@ class ToolCallAgent(BaseAgent):
                     on_chunk=_on_chunk,
                     on_thought_chunk=_on_thought_chunk,
                     on_tool_call_start=_on_tool_call_start,
+                    on_image_output=_on_image_output,
                     **extra_call_params,
                 )
             elif hasattr(self.llm, "chat_complete"):
@@ -801,6 +916,7 @@ class ToolCallAgent(BaseAgent):
                     on_chunk=_on_chunk,
                     on_thought_chunk=_on_thought_chunk,
                     on_tool_call_start=_on_tool_call_start,
+                    on_image_output=_on_image_output,
                     **extra_call_params,
                 )
             else:

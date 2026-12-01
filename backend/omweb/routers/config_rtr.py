@@ -2433,14 +2433,62 @@ async def fetch_available_models(payload: FetchModelsRequest):
 
 
 async def _fetch_available_models_impl(payload: FetchModelsRequest):
+    # backend/omweb/routers/config_rtr.py
     api_key = (payload.api_key or "").strip()
-    if is_masked_secret_value(api_key):
+    if not api_key or is_masked_secret_value(api_key):
         current = read_raw_config()
-        api_key = current.get("llm", {}).get("api_key", "")
+        fallback_key = current.get("llm", {}).get("api_key", "")
+        if isinstance(fallback_key, str) and fallback_key.strip() and not is_masked_secret_value(fallback_key.strip()):
+            api_key = fallback_key.strip()
+        else:
+            api_key = ""
 
     base = payload.base_url.strip().rstrip("/")
     p_id = (payload.provider_id or "").lower()
     p_type = (payload.provider_type or "").lower()
+
+    if not api_key:
+        vault = load_vault_from_disk()
+        provider_aliases = {"google", "gemini", "google_genai", "google-genai"}
+        target_ids = {p_id, p_type} - {""}
+        is_google_target = bool(target_ids & provider_aliases) or ("googleapis.com" in base.lower())
+
+        clouds = vault.get("cloud_vault") or []
+        if isinstance(clouds, list):
+            for cp in clouds:
+                if not isinstance(cp, dict):
+                    continue
+                cp_id = str(cp.get("id") or cp.get("providerId") or cp.get("provider_id") or "").strip().lower()
+                cp_type = str(cp.get("type") or cp.get("provider_type") or cp.get("api_type") or "").strip().lower()
+                cp_base = str(cp.get("baseUrl") or cp.get("base_url") or "").strip().lower()
+                matched = (
+                    (cp_id and cp_id in target_ids)
+                    or (cp_type and cp_type in target_ids)
+                    or (is_google_target and (cp_id in provider_aliases or cp_type in provider_aliases or "googleapis.com" in cp_base))
+                )
+                if matched:
+                    raw_key = cp.get("apiKey") or cp.get("api_key") or ""
+                    if isinstance(raw_key, str) and raw_key.strip() and not is_masked_secret_value(raw_key.strip()):
+                        api_key = raw_key.strip()
+                        break
+
+        if not api_key and target_ids:
+            conns = vault.get("provider_connections") or []
+            if isinstance(conns, list):
+                for conn in conns:
+                    if not isinstance(conn, dict):
+                        continue
+                    if not (conn.get("enabled") and conn.get("is_active")):
+                        continue
+                    pkg_id = str(conn.get("provider_package_id") or "").strip().lower()
+                    if pkg_id in target_ids or (is_google_target and pkg_id in provider_aliases):
+                        fields = conn.get("fields") or {}
+                        if isinstance(fields, dict):
+                            raw_key = fields.get("api_key") or fields.get("apiKey") or ""
+                            if isinstance(raw_key, str) and raw_key.strip() and not is_masked_secret_value(raw_key.strip()):
+                                api_key = raw_key.strip()
+                                break
+
     headers = {"Accept": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -2733,8 +2781,17 @@ async def _fetch_available_models_impl(payload: FetchModelsRequest):
     elif explicit_meta:
         # Branch 1 — explicit metadata endpoint from the vault.
         try:
+            req_headers = dict(headers)
+            is_google_meta = (
+                "googleapis.com" in explicit_meta.lower()
+                or p_id in {"google", "gemini", "google_genai", "google-genai"}
+                or p_type in {"google", "gemini", "google_genai", "google-genai"}
+            )
+            if is_google_meta and api_key:
+                req_headers["x-goog-api-key"] = api_key
+                req_headers.pop("Authorization", None)
             async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.get(explicit_meta, headers=headers)
+                resp = await client.get(explicit_meta, headers=req_headers)
                 if resp.status_code != 200:
                     return {
                         "ok": False,

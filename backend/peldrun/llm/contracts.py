@@ -741,6 +741,17 @@ class StreamEventType(str, Enum):
     TOOL_CALL_START = "tool_call_start"
     TOOL_CALL_DELTA = "tool_call_delta"
     TOOL_CALL_COMPLETE = "tool_call_complete"
+    #: A fully-formed image produced by the model (generated image,
+    #: not a search result). One IMAGE_OUTPUT event is emitted per
+    #: image so that each image is renderable the moment it is
+    #: available, regardless of how much text remains to be streamed.
+    #:
+    #: The event carries a STORAGE REFERENCE (file_id / artifact_id /
+    #: url) — never inline bytes. Persisting the bytes is the
+    #: responsibility of the adapter/normalizer layer, which commits
+    #: the image to disk before emitting this event. This keeps SSE
+    #: payloads small and makes images recoverable on reconnect.
+    IMAGE_OUTPUT = "image_output"
     USAGE_UPDATE = "usage_update"
     MESSAGE_COMPLETE = "message_complete"
     PROVIDER_ERROR = "provider_error"
@@ -775,6 +786,79 @@ class LLMStreamEvent(BaseModel):
     tool_index: Optional[int] = None
     tool_arguments_delta: Optional[str] = None
     tool_arguments_complete: Optional[Dict[str, Any]] = None
+
+    # ------------------------------------------------------------------
+    # Image output (IMAGE_OUTPUT events only).
+    #
+    # Every field below is populated ONLY when ``type == IMAGE_OUTPUT``.
+    # The event carries a STORAGE REFERENCE, never inline bytes — the
+    # adapter is required to persist the image (via the media storage
+    # layer) and emit the resulting identifiers here.
+    #
+    # The adapter MUST set ``image_file_id`` (the stable internal id of
+    # the persisted file). All other fields are optional hints used by
+    # the frontend for layout (dimensions), caching (sha256), download
+    # (filename via mime_type), and ordering (position).
+    #
+    # Multiple images from a single turn produce MULTIPLE consecutive
+    # IMAGE_OUTPUT events. Do not attempt to batch them.
+    # ------------------------------------------------------------------
+
+    #: Raw image bytes as decoded by the adapter. THIS IS THE ONLY
+    #: FIELD in the entire streaming contract that may carry inline
+    #: binary data, and it MUST be dropped before any SSE emission.
+    #:
+    #: Populated in two situations:
+    #:
+    #:   1. The adapter could not persist (Phase 2 — persistence
+    #:      layer not yet wired). The StreamNormalizer will build an
+    #:      LLMOutputPart with ``data`` set (inline bytes).
+    #:
+    #:   2. The adapter prefers to let the normalizer persist (Phase
+    #:      3+ — normalizer calls the storage layer and replaces this
+    #:      with ``image_file_id`` before any downstream consumer
+    #:      sees the event).
+    #:
+    #: Exactly one of ``image_data`` and ``image_file_id`` is populated
+    #: at any point in the pipeline. Adapters SHOULD populate
+    #: ``image_data`` when they cannot persist; consumers MUST NOT
+    #: forward it to SSE.
+    image_data: Optional[bytes] = None
+
+    #: Stable internal file id of the persisted image.
+    image_file_id: Optional[str] = None
+
+    #: Optional artifact id when the image was also registered with
+    #: the artifact system (Project mode). ``None`` in Chat mode.
+    image_artifact_id: Optional[str] = None
+
+    #: Optional retrieval URL (internal /api/generated-media/...
+    #: route or artifact URL). Not an external URL. When omitted, the
+    #: consumer derives the URL from ``image_file_id`` using the
+    #: standard files API.
+    image_url: Optional[str] = None
+
+    #: MIME type of the persisted image, derived from the actual bytes
+    #: (not the provider's claim). For display hinting only.
+    image_mime_type: Optional[str] = None
+
+    #: Pixel dimensions when known. Populated by the adapter from the
+    #: image header at persistence time.
+    image_width: Optional[int] = None
+    image_height: Optional[int] = None
+
+    #: File size in bytes (for progress display / download hints).
+    image_size_bytes: Optional[int] = None
+
+    #: Hex SHA-256 of the persisted bytes. Used by the frontend for
+    #: deduplication across reconnect / replay.
+    image_sha256: Optional[str] = None
+
+    #: 1-based ordinal position of this image within the response.
+    #: Multiple IMAGE_OUTPUT events preserve emission order via
+    #: ``sequence`` already, but ``image_position`` is provided so the
+    #: frontend can label them ("image 1 of 3") without counting.
+    image_position: Optional[int] = None
 
     # Terminal metadata.
     usage: Optional[TokenUsage] = None

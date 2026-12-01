@@ -89,6 +89,10 @@ from peldrun.llm.client import (
     ToolCall,
     UsageSource,
 )
+from peldrun.llm.output_media import (
+    LLMOutputPart,
+    detect_image_mime,
+)
 from peldrun.llm.contracts import (
     AdapterFeatures,
     AdapterProfile,
@@ -433,6 +437,12 @@ class GoogleGenAIAdapter:
         # Track whether we saw any function_call parts to avoid emitting
         # a spurious MESSAGE_COMPLETE before they are captured.
         tool_calls_seen: List[ToolCall] = []
+        # 1-based ordinal for IMAGE_OUTPUT events. Persists across
+        # chunks because a single response may carry its images in
+        # separate ``candidates[0].content.parts[]`` entries (or across
+        # multiple chunks when Gemini splits generation). Reset per
+        # stream since each stream is an independent response.
+        image_counter: int = 0
 
         try:
             stream = await self._client.aio.models.generate_content_stream(
@@ -612,6 +622,56 @@ class GoogleGenAIAdapter:
                             provider_metadata={"thought_signature": sig} if sig else {},
                             sequence=seq,
                         )
+
+                    # --------------------------------------------------
+                    # Image output — Gemini emits generated images as
+                    # complete ``Part.inline_data`` blobs (never as
+                    # deltas). The blob arrives once the image has
+                    # finished generating; there is no partial-image
+                    # state to observe here, unlike OpenAI's
+                    # Responses API which surfaces both partial and
+                    # final image events.
+                    #
+                    # The MIME prefix check is REQUIRED: Gemini also
+                    # uses ``inline_data`` for audio, video, and
+                    # PDFs. Treating every inline_data as an image
+                    # would corrupt the output stream. Thought-flagged
+                    # parts are skipped inside the helper — they are
+                    # internal reasoning artifacts, not user-visible
+                    # output.
+                    #
+                    # Emission via ``image_data`` (raw bytes) rather
+                    # than a reference is correct for Phase 2: the
+                    # adapter has no storage access. The
+                    # StreamNormalizer builds the LLMOutputPart and
+                    # (in later phases) persists it before forwarding
+                    # to SSE.
+                    # --------------------------------------------------
+                    if getattr(part, "inline_data", None) is not None:
+                        image_part = _extract_image_from_part(
+                            part,
+                            provider=self.provider_id,
+                            model=compiled.model,
+                            position=None,  # assigned after extraction
+                        )
+                        if image_part is not None:
+                            image_counter += 1
+                            image_part.position = image_counter
+                            seq += 1
+                            yield LLMStreamEvent(
+                                type=StreamEventType.IMAGE_OUTPUT,
+                                image_data=image_part.data,
+                                image_mime_type=image_part.mime_type,
+                                image_position=image_part.position,
+                                image_sha256=image_part.sha256,
+                                image_width=image_part.width,
+                                image_height=image_part.height,
+                                image_size_bytes=image_part.size_bytes,
+                                provider_metadata=dict(
+                                    image_part.metadata or {}
+                                ),
+                                sequence=seq,
+                            )
 
                 # Finish reason.
                 finish_reason_raw = getattr(first, "finish_reason", None)
@@ -1502,10 +1562,40 @@ class GoogleGenAIAdapter:
     ) -> LLMResponse:
         """
         Convert a ``GenerateContentResponse`` to ``LLMResponse``.
+
+        Image handling
+        --------------
+        Gemini returns generated images as ``Part.inline_data`` fields
+        with ``mime_type`` starting with ``image/``. They are extracted
+        into ``LLMResponse.output_parts`` as ordered ``LLMOutputPart``
+        entries, INTERLEAVED with visible text parts from the same
+        response. A response shaped as "text1, image1, text2" yields
+        three parts in that exact order — matching the OpenAI adapter
+        and the StreamNormalizer accumulator, so the frontend can
+        render all three providers uniformly.
+
+        Thought-flagged parts are NEVER surfaced as images (they are
+        internal reasoning artifacts). Inline data that is NOT an
+        image (audio, PDF, video) is silently ignored — the MIME
+        prefix is the only correct discriminator, because Gemini uses
+        ``inline_data`` for many payload kinds.
+
+        When NO image parts are present, ``output_parts`` stays EMPTY
+        — preserving the pre-Phase-1 behavior for text-only Gemini
+        responses. ``content`` is always set to the concatenated
+        visible text, so legacy consumers see no change.
         """
         content_parts: List[str] = []
         reasoning_parts: List[str] = []
         tool_calls: List[ToolCall] = []
+
+        # Ordered (kind, payload) accumulator for output_parts. Only
+        # built if at least one image is extracted; text-only
+        # responses leave output_parts empty (see ``has_image`` flag
+        # below).
+        ordered_pieces: List[tuple[str, Any]] = []
+        has_image = False
+        image_counter = 0
 
         # ----------------------------------------------------------
         # Prompt-level block?
@@ -1531,15 +1621,23 @@ class GoogleGenAIAdapter:
             ) or []
 
             for part in parts:
+                # --------------------------------------------------
+                # Text (visible or reasoning).
+                # --------------------------------------------------
                 text_val = getattr(part, "text", None)
                 if isinstance(text_val, str) and text_val:
-                    # Reasoning vs content split based on the
-                    # `thought` flag if present.
                     if getattr(part, "thought", False):
+                        # Reasoning text — NOT part of the visible
+                        # output stream, so it never enters
+                        # ``ordered_pieces``.
                         reasoning_parts.append(text_val)
                     else:
                         content_parts.append(text_val)
+                        ordered_pieces.append(("text", text_val))
 
+                # --------------------------------------------------
+                # Function call.
+                # --------------------------------------------------
                 fn_call = getattr(part, "function_call", None)
                 if fn_call is not None:
                     call_id = (
@@ -1575,6 +1673,27 @@ class GoogleGenAIAdapter:
                             pass
                     tool_calls.append(tc)
 
+                # --------------------------------------------------
+                # Image output.
+                #
+                # ``_extract_image_from_part`` performs every check
+                # (thought flag, MIME prefix, byte validity). We
+                # only mark ``has_image`` and append when it returns
+                # a valid part.
+                # --------------------------------------------------
+                if getattr(part, "inline_data", None) is not None:
+                    image_part = _extract_image_from_part(
+                        part,
+                        provider=self.provider_id,
+                        model=model,
+                        position=None,  # assigned after extraction
+                    )
+                    if image_part is not None:
+                        image_counter += 1
+                        image_part.position = image_counter
+                        has_image = True
+                        ordered_pieces.append(("image", image_part))
+
             finish_reason_raw = getattr(first, "finish_reason", None)
             if finish_reason_raw:
                 finish_reason = _map_finish_reason(finish_reason_raw)
@@ -1583,6 +1702,36 @@ class GoogleGenAIAdapter:
             "".join(reasoning_parts) if reasoning_parts else None
         )
         content_text = "".join(content_parts)
+
+        # ------------------------------------------------------------------
+        # Multimodal output assembly.
+        #
+        # Text-only responses leave ``output_parts`` EMPTY (matching
+        # the StreamNormalizer accumulator and the OpenAI adapter).
+        # When at least one image is present, consecutive text
+        # fragments are coalesced into single text parts at image
+        # boundaries so the resulting list has minimal fragmentation.
+        # ------------------------------------------------------------------
+        output_parts: List[LLMOutputPart] = []
+        if has_image:
+            text_buffer: List[str] = []
+
+            def _flush_text() -> None:
+                if text_buffer:
+                    joined = "".join(text_buffer)
+                    if joined:
+                        output_parts.append(
+                            LLMOutputPart.text_part(joined)
+                        )
+                    text_buffer.clear()
+
+            for kind, payload in ordered_pieces:
+                if kind == "text":
+                    text_buffer.append(payload)
+                else:  # image
+                    _flush_text()
+                    output_parts.append(payload)
+            _flush_text()
 
         return LLMResponse(
             content=content_text,
@@ -1596,6 +1745,7 @@ class GoogleGenAIAdapter:
             ),
             model=str(getattr(response, "model_version", model) or model),
             raw=response,
+            output_parts=output_parts,
         )
 
 
@@ -1622,6 +1772,111 @@ def _map_finish_reason(raw: Any) -> str:
         return "stop"
 
     return _FINISH_REASON_MAP.get(raw_str, "stop")
+
+
+# ---------------------------------------------------------------------------
+# Image extraction helpers (Phase 2 — Unified Output Contract)
+# ---------------------------------------------------------------------------
+
+
+def _extract_image_from_part(
+    part: Any,
+    *,
+    provider: str,
+    model: str,
+    position: Optional[int] = None,
+) -> Optional[LLMOutputPart]:
+    """
+    Extract a generated image from a Gemini ``Part.inline_data`` field.
+
+    The part is scanned in this order:
+
+      1. Reject parts flagged ``thought=True`` — such parts are
+         internal reasoning content and MUST NOT be surfaced as
+         user-visible output. Google does not currently emit
+         image-typed thought parts, but the guard is defensive
+         against future model behavior changes.
+
+      2. Check that the part actually carries ``inline_data``. Parts
+         with only text or only function_call return ``None``
+         immediately.
+
+      3. Verify the declared MIME starts with ``image/``. This is the
+         ONLY correct discriminator: Gemini also uses
+         ``inline_data`` for audio (``audio/wav``), PDFs
+         (``application/pdf``), and video (``video/mp4``). Treating
+         every inline_data as an image would corrupt the output.
+
+      4. Extract raw bytes and delegate to
+         ``LLMOutputPart.image_part_from_bytes`` — which detects the
+         MIME from the actual magic bytes (overriding the declared
+         MIME when they disagree), computes sha256, extracts pixel
+         dimensions, and rejects payloads outside the size bounds.
+
+    Any failure (empty bytes, unrecognized format, oversized payload)
+    is logged as a warning and returns ``None``. The stream is never
+    aborted because of a single bad image — text output is more
+    valuable than crashing the whole turn over a provider anomaly.
+
+    Parameters
+    ----------
+    part
+        A single ``Part`` from ``candidate.content.parts``. May be an
+        SDK Pydantic object or a plain dict (proxies, test doubles).
+    provider / model
+        Identity for the resulting part's ``metadata``.
+    position
+        1-based ordinal within the response. Forwarded as
+        ``LLMOutputPart.position`` so the frontend can label images
+        without counting them itself.
+    """
+    # Thought-flagged parts are reasoning, not visible output.
+    if getattr(part, "thought", False):
+        return None
+
+    inline_data = getattr(part, "inline_data", None)
+    if inline_data is None:
+        return None
+
+    declared_mime = getattr(inline_data, "mime_type", None) or ""
+    if not declared_mime.startswith("image/"):
+        # Audio, video, PDF, plain binary — not our concern here.
+        return None
+
+    raw_bytes = getattr(inline_data, "data", None)
+    if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
+        logger.debug(
+            "image inline_data has no usable bytes (declared=%s, "
+            "model=%s)",
+            declared_mime,
+            model,
+        )
+        return None
+
+    raw = bytes(raw_bytes)
+    # Trust the bytes over the declared MIME.
+    detected_mime = detect_image_mime(raw) or declared_mime
+
+    try:
+        return LLMOutputPart.image_part_from_bytes(
+            data=raw,
+            mime_type=detected_mime,
+            position=position,
+            metadata={
+                "provider": provider,
+                "model": model,
+            },
+        )
+    except (ValueError, TypeError) as exc:
+        logger.warning(
+            "Rejected Gemini image part: %s (model=%s, %d bytes after "
+            "decode, declared_mime=%r)",
+            exc,
+            model,
+            len(raw),
+            declared_mime,
+        )
+        return None
 
 
 # ---------------------------------------------------------------------------

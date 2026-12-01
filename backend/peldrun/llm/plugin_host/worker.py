@@ -126,6 +126,7 @@ _PROTOCOL_STDOUT = capture_stdout_for_protocol()
 # =====================================================================
 
 import asyncio
+import base64
 import importlib
 import logging
 import os
@@ -855,6 +856,16 @@ async def _run_stream_task(
                 event_dict = event.model_dump()
             except Exception:
                 event_dict = {"type": "unknown", "provider_metadata": {}}
+
+            # Binary image payloads are not JSON-native. ``_json_safe``
+            # would fall back to ``str(bytes)`` and corrupt the image, so
+            # ship the raw bytes as base64 text under a dedicated key.
+            # The supervisor restores them to ``image_data`` on receipt.
+            _image_bytes = event_dict.pop("image_data", None)
+            if isinstance(_image_bytes, (bytes, bytearray)) and _image_bytes:
+                event_dict["image_data_b64"] = base64.b64encode(
+                    bytes(_image_bytes)
+                ).decode("ascii")
 
             # Cache the last usage we saw — the supervisor uses
             # ``stream_end.usage`` to reconcile accounting even if it

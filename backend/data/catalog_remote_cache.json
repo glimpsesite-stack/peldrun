@@ -1,7 +1,7 @@
 {
   "_cache_meta": {
     "schema_version": 1,
-    "fetched_at": 1796065991.5350103,
+    "fetched_at": 1796149461.6064255,
     "source_url": "https://peldrunai.github.io/peldrun-provider-catalog/catalog.json",
     "item_count": 2
   },
@@ -228,7 +228,7 @@
       "name": "Cloudflare Workers AI",
       "display_name": "Cloudflare AI",
       "description": "Cloudflare Workers AI provides serverless GPU inference for 50+ open-source models (Llama, Mistral, Qwen, DeepSeek, Kimi, Gemma) on Cloudflare's global network. Billed per neuron; free tier includes 10,000 neurons/day.",
-      "version": "1.0.5",
+      "version": "1.0.6",
       "transport": "native",
       "features": {
         "model_discovery": true,
@@ -251,8 +251,8 @@
         "workspace_access": false,
         "shell_execute": false
       },
-      "download_url": "https://github.com/peldrunai/peldrun-provider-cloudflare-ai/releases/download/v1.0.5/cloudflare-ai-1.0.5.zip",
-      "checksum_sha256": "b60dafba8c2a77992d8c23aa8dcc9335f4351e466908a4b8083eb5f84bfa85aa",
+      "download_url": "https://github.com/peldrunai/peldrun-provider-cloudflare-ai/releases/download/v1.0.6/cloudflare-ai-1.0.6.zip",
+      "checksum_sha256": "2716472128cf11654074eb1d6a9447969fcd68d6376d3b5cfc614a6d88cd9fbe",
       "brand_color": "#F38020",
       "icon": "cloudflare",
       "icon_type": "name",

@@ -199,41 +199,123 @@ def enrich_last_turn(
     """
     Persist the FULL turn content into ``turns[]``. Best-effort, never raises.
 
-    ``job_manager.complete_job`` writes session-level ``prompt``/``result``
-    (LAST job only) and a ``turns[]`` entry carrying just
-    ``{turn_id, timestamp, usage}``. Historical turns therefore had NO
-    accessible content, and the extraction orchestrator's chat-mode fallback
-    could only recover the last turn from the session level.
+    Two responsibilities, one atomic save:
 
-    This fills the canonical ``user`` / ``assistant`` fields on the LAST
-    turn, making every turn self-contained for future extraction passes.
-    The write goes through ``project_manager.save_chat_session`` -- no direct
-    file manipulation -- and only GAINS fields, never removes any.
+    (1) ENRICH THE CURRENT TURN
+        ``job_manager.complete_job`` writes session-level ``prompt``/``result``
+        (LAST job only) and a ``turns[]`` entry carrying just
+        ``{turn_id, timestamp, usage}``. Historical turns therefore had NO
+        accessible content, and the extraction orchestrator's chat-mode
+        fallback could only recover the last turn from the session level.
+
+        This fills the canonical ``user`` / ``assistant`` fields on the LAST
+        turn, making every turn self-contained for future extraction passes.
+
+    (2) PROMOTE STAGED IMAGES ON HISTORICAL TURNS
+        ``append_generated_images_to_last_turn`` stages image references in
+        ``_pending_generated_images`` so that the CURRENT turn does not
+        duplicate its image (the frontend already renders the current
+        turn's images from live ``image_output`` events). Once a NEW turn
+        has been appended, every PREVIOUS turn is truly historical — no
+        longer rendered from events — so its staged images must be
+        promoted into ``generated_images`` to survive a page reload.
+
+        Only the LAST turn stays in staging. It is still the live turn.
+        Promotion happens on the NEXT call to this function, by which
+        point the previously-last turn has become non-last.
+
+    Both phases share a single ``save_chat_session`` call. The write goes
+    through ``project_manager.save_chat_session`` -- no direct file
+    manipulation -- and only GAINS or MOVES fields, never removes any
+    user-visible data.
+
+    IDEMPOTENCY
+    -----------
+    Both phases are idempotent:
+
+      * Phase 1 fills only empty ``user`` / ``assistant`` fields.
+      * Phase 2 pops ``_pending_generated_images`` after promoting it, and
+        deduplicates by ``image_id`` against any pre-existing entries in
+        ``generated_images``.
+
+    A second call for the same turn therefore makes no further changes.
     """
     try:
         _current = project_manager.get_chat(chat_id) or {}
         _current_turns = _current.get("turns") or []
-        if _current_turns:
-            _last_idx = len(_current_turns) - 1
-            _last_turn = _current_turns[_last_idx]
-            if isinstance(_last_turn, dict):
-                _needs_user = not _last_turn.get("user")
-                _needs_assistant = not _last_turn.get("assistant")
-                if _needs_user or _needs_assistant:
-                    if _needs_user:
-                        _last_turn["user"] = prompt
-                    if _needs_assistant:
-                        _last_turn["assistant"] = result_text
-                    project_manager.save_chat_session(chat_id, _current)
-                    logger.info(
-                        "[BRIDGE DIRECT CHAT] Enriched turn %d "
-                        "with user/assistant text for job %s "
-                        "(needed user=%s, assistant=%s)",
-                        _last_idx,
-                        job_id,
-                        _needs_user,
-                        _needs_assistant,
-                    )
+        if not _current_turns:
+            return
+
+        _last_idx = len(_current_turns) - 1
+        _last_turn = _current_turns[_last_idx]
+        if not isinstance(_last_turn, dict):
+            return
+
+        _any_change = False
+
+        # ------------------------------------------------------------
+        # Phase 1 — fill user/assistant on the current (last) turn.
+        # ------------------------------------------------------------
+        _needs_user = not _last_turn.get("user")
+        _needs_assistant = not _last_turn.get("assistant")
+        if _needs_user:
+            _last_turn["user"] = prompt
+        if _needs_assistant:
+            _last_turn["assistant"] = result_text
+        if _needs_user or _needs_assistant:
+            _any_change = True
+
+        # ------------------------------------------------------------
+        # Phase 2 — promote staged images on every HISTORICAL turn.
+        # The last turn is deliberately skipped: it is still the live
+        # turn and is rendered from ``image_output`` events, so leaving
+        # its images in staging prevents the double-render bug.
+        # ------------------------------------------------------------
+        _promoted_count = 0
+        for _idx, _turn in enumerate(_current_turns):
+            if _idx == _last_idx:
+                continue
+            if not isinstance(_turn, dict):
+                continue
+
+            _pending = _turn.pop("_pending_generated_images", None)
+            if not isinstance(_pending, list) or not _pending:
+                continue
+
+            _hist = _turn.get("generated_images")
+            if not isinstance(_hist, list):
+                _hist = []
+                _turn["generated_images"] = _hist
+
+            _seen = {
+                str(_item.get("image_id"))
+                for _item in _hist
+                if isinstance(_item, dict) and _item.get("image_id")
+            }
+            for _img in _pending:
+                if not isinstance(_img, dict):
+                    continue
+                _img_id = _img.get("image_id")
+                if not _img_id or _img_id in _seen:
+                    continue
+                _hist.append(_img)
+                _seen.add(_img_id)
+                _promoted_count += 1
+            _any_change = True
+
+        if not _any_change:
+            return
+
+        project_manager.save_chat_session(chat_id, _current)
+        logger.info(
+            "[BRIDGE DIRECT CHAT] Enriched turn %d for job %s "
+            "(needs user=%s, assistant=%s, promoted images=%d)",
+            _last_idx,
+            job_id,
+            _needs_user,
+            _needs_assistant,
+            _promoted_count,
+        )
     except Exception as _enrich_err:
         logger.debug(
             "[BRIDGE DIRECT CHAT] Turn enrichment skipped "

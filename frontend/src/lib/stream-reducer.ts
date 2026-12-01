@@ -10,6 +10,7 @@ import {
   RunStatus,
   ChildRunState,
   DelegationApprovalRequest,
+  GeneratedImage,
 } from "./types";
 
 export const initialRunState = (jobId: string, prompt: string): RunState => ({
@@ -26,6 +27,7 @@ export const initialRunState = (jobId: string, prompt: string): RunState => ({
   droppedEvents: 0,
   lastSequence: 0,
   seenEventIds: [],
+  generatedImages: [],
 });
 
 function getGroupId(stepNum: number, stepId?: string): string {
@@ -669,6 +671,93 @@ export function reduceEvent(state: RunState, event: SSEEnvelope): RunState {
             error: event.data.error || null,
           },
         },
+      };
+    }
+
+    // ==========================================
+    // Generated Images (Phase 6)
+    // ==========================================
+    //
+    // Emitted ONCE PER model-generated image, typically BEFORE the
+    // "final" event. Appended to `state.generatedImages` so the
+    // active turn can render the image the moment it arrives.
+    //
+    // Deduplication
+    // -------------
+    // SSE can replay events after a reconnect (see `lastSequence`
+    // and the reconnect logic in use-sse-stream). The reducer MUST
+    // drop duplicates — otherwise a network blip would append the
+    // same image twice, breaking React keys and inflating the grid.
+    //
+    // The dedup key is `image_id`. Note that the "seenEventIds"
+    // guard at the top of this function does NOT cover this case:
+    // a re-delivered event may carry a FRESH event_id from the
+    // server even though the payload is identical (server-side
+    // replay increments its envelope id). Payload-level dedup by
+    // image_id is the correct layer.
+    //
+    // Payload handling
+    // ----------------
+    // The backend payload is authoritative; the reducer copies it
+    // verbatim with no normalization so a future backend extension
+    // (e.g. adding `revised_prompt`) flows through without a code
+    // change here.
+    //
+    // When `data_base64` is present (degradation path — persistence
+    // failed), the image is only visible for the CURRENT tab; the
+    // backend does NOT include it in session.json, so a refresh
+    // loses it. That is the documented contract.
+    case "image_output": {
+      const imageId =
+        (event.data.image_id as string) ||
+        (event.data.file_id as string) ||
+        "";
+      if (!imageId) {
+        // Malformed event — drop rather than pollute state with an
+        // unusable entry.
+        return base;
+      }
+
+      // Payload-level dedup: same image_id delivered twice on
+      // reconnect → keep the first copy, drop the duplicate.
+      const existing = state.generatedImages || [];
+      if (existing.some((img) => img.image_id === imageId)) {
+        return base;
+      }
+
+      const nextImage: GeneratedImage = {
+        image_id: imageId,
+        file_id: (event.data.file_id as string) || imageId,
+        artifact_id: (event.data.artifact_id as string) ?? null,
+        mime_type:
+          (event.data.mime_type as string) || "application/octet-stream",
+        width:
+          typeof event.data.width === "number" ? event.data.width : null,
+        height:
+          typeof event.data.height === "number" ? event.data.height : null,
+        size_bytes:
+          typeof event.data.size_bytes === "number"
+            ? event.data.size_bytes
+            : null,
+        sha256: (event.data.sha256 as string) ?? null,
+        position:
+          typeof event.data.position === "number"
+            ? event.data.position
+            : null,
+        url: (event.data.url as string) ?? null,
+        provider: (event.data.provider as string) ?? null,
+        model: (event.data.model as string) ?? null,
+        inline: Boolean(event.data.inline),
+        data_base64: (event.data.data_base64 as string) ?? null,
+        metadata:
+          event.data.metadata && typeof event.data.metadata === "object"
+            ? (event.data.metadata as Record<string, unknown>)
+            : {},
+      };
+
+      return {
+        ...base,
+        generatedImages: [...existing, nextImage],
       };
     }
 

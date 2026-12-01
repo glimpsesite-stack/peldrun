@@ -60,6 +60,35 @@ class EventType(str, Enum):
     # frontend replaces the "loading" placeholder with the real card.
     TOOL_CALL_STARTING = "tool_call_starting"
 
+    # Image Generation Output (Phase 4)
+    #
+    # Emitted ONCE PER generated image by ToolCallAgent when the
+    # StreamNormalizer's `on_image_output` callback fires during
+    # streaming. The event carries a STORAGE REFERENCE — never raw
+    # bytes — because the persistence layer (Phase 3) has already
+    # written the image to disk and registered it as an artifact
+    # BEFORE this event is emitted.
+    #
+    # Deliberate contrast with IMAGE_RESULTS (which lives in
+    # sse_events.py, NOT here): IMAGE_RESULTS describes SEARCH
+    # results (external URLs the frontend should render via the
+    # image proxy). IMAGE_OUTPUT describes MODEL-GENERATED images
+    # (internal artifacts the frontend should fetch via
+    # /api/generated-media/{file_id}).
+    #
+    # Ordering: the emitter assigns a monotonic `sequence` to every
+    # event. Consumers that need to interleave text CHUNKs and
+    # IMAGE_OUTPUTs MUST use `sequence` (or the payload's own
+    # `position` when only ordering among images matters) — NOT
+    # arrival time, which can differ under network jitter.
+    #
+    # Degradation path: when the persistence callback failed, the
+    # payload carries `inline: true` and `data_base64` so the
+    # frontend can still render the image for the CURRENT turn. Such
+    # images are NOT recoverable after a page refresh (no file_id
+    # exists for them).
+    IMAGE_OUTPUT = "image_output"
+
     # Tool Output Streaming Events (opt-in)
     #
     # Emitted by ToolCallAgent.act() WHILE a tool is running, in
@@ -294,6 +323,99 @@ class ObservationPayload(BaseModel):
     tool_call_id: str = ""
 
 
+class ImageOutputPayload(BaseModel):
+    """
+    Payload for a single generated image (one event per image).
+
+    Emitted by ``ToolCallAgent.think()`` via the
+    ``on_image_output`` callback wired through
+    ``StreamNormalizer.collect_response``. The payload is a
+    wire-safe projection of ``LLMOutputPart.to_wire_dict()`` plus
+    the run's attribution fields.
+
+    Identity fields
+    ---------------
+    ``image_id`` and ``file_id`` are the SAME value in the current
+    implementation (both = ``artifact_ref.artifact_id``). They are
+    kept as separate fields because:
+
+      * ``image_id`` is the future-proof frontend identifier (may
+        diverge from ``file_id`` if we ever deduplicate images
+        across revisions).
+      * ``file_id`` is the current disk-lookup key used by
+        ``GET /api/generated-media/{file_id}``.
+
+    Consumers SHOULD prefer ``image_id`` for React keys and internal
+    maps, and ``file_id`` for URL construction.
+
+    Degradation path
+    ----------------
+    When the persistence callback failed (SQLite lock, disk full,
+    permissions), the payload carries:
+
+      * ``inline: true``
+      * ``data_base64`` — a base64-encoded copy of the image bytes
+
+    The frontend renders these as ``<img src="data:...;base64,...">``
+    for the CURRENT turn. They are NOT recoverable after a page
+    refresh because no ``file_id`` exists for them. ``artifact_id``
+    and ``url`` will both be ``None`` for such images.
+
+    Never carries bytes when ``inline`` is False. The
+    ``data_base64`` field is entirely omitted from the payload in
+    the normal case — ``None`` becomes ``null`` in JSON, which the
+    frontend interprets as "use file_id/url".
+    """
+    model_config = ConfigDict(extra="allow")
+
+    # --- Identity ---
+    image_id: str = ""
+    file_id: str = ""
+    artifact_id: Optional[str] = None
+
+    # --- Media metadata (authoritative, from magic bytes) ---
+    mime_type: str = "application/octet-stream"
+    width: Optional[int] = None
+    height: Optional[int] = None
+    size_bytes: Optional[int] = None
+    sha256: Optional[str] = None
+
+    # --- Ordering ---
+    #: 1-based ordinal within the response ("image 1 of N").
+    #: Preserved from the source event; the frontend uses this for
+    #: labeling, NOT for strict ordering (use the envelope's
+    #: ``sequence`` for that).
+    position: Optional[int] = None
+
+    # --- Retrieval ---
+    #: Internal URL, when known: ``/api/generated-media/{file_id}``.
+    #: Present only when the image was persisted. Frontend SHOULD
+    #: fall back to constructing this URL from ``file_id`` when
+    #: ``url`` is absent (e.g. Phase 4 rollout where the URL is
+    #: emitted but the endpoint does not exist yet — the img's
+    #: onError handler hides it gracefully).
+    url: Optional[str] = None
+
+    # --- Attribution (diagnostics) ---
+    provider: Optional[str] = None
+    model: Optional[str] = None
+
+    # --- Degradation path ---
+    #: ``True`` when the image could not be persisted and only
+    #: inline bytes are available. See class docstring.
+    inline: bool = False
+
+    #: Base64-encoded bytes. Present ONLY when ``inline == True``.
+    #: NEVER set alongside a valid ``file_id``.
+    data_base64: Optional[str] = None
+
+    #: Free-form metadata from the provider or the storage layer
+    #: (e.g. ``revised_prompt`` for OpenAI, ``provider`` for
+    #: diagnostics). Additive; consumers MUST NOT depend on
+    #: specific keys.
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
 class StepEndPayload(BaseModel):
     model_config = ConfigDict(extra="allow")
     step: int = 0
@@ -408,6 +530,7 @@ EVENT_PAYLOAD_MAP: Dict[EventType, type[BaseModel]] = {
     EventType.TOOL_OUTPUT: ToolOutputPayload,
     EventType.TOOL_PROGRESS: ToolProgressPayload,
     EventType.OBSERVATION: ObservationPayload,
+    EventType.IMAGE_OUTPUT: ImageOutputPayload,
     EventType.STEP_END: StepEndPayload,
     EventType.FINAL: FinalPayload,
     EventType.ERROR: ErrorPayload,
@@ -619,6 +742,7 @@ __all__ = [
     "ToolOutputPayload",
     "ToolProgressPayload",
     "ObservationPayload",
+    "ImageOutputPayload",
     "StepEndPayload",
     "FinalPayload",
     "ErrorPayload",

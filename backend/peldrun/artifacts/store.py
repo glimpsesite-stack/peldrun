@@ -243,6 +243,88 @@ class SqliteArtifactStore:
         return records
 
 
+    # ---------------------------------------------------------------- Single-artifact lookup
+    async def get_artifact_by_id(
+        self, artifact_id: str
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Return the CURRENT (latest non-deleted) state of a single artifact.
+
+        This is the primitive used by the generated-media retrieval path
+        (Phase 4 ``GET /api/generated-media/{file_id}``) to resolve a
+        stable ``artifact_id`` to its current metadata without scanning
+        the full manifest JSON or the entire history table.
+
+        Semantics
+        ---------
+        The ``artifact_history`` table is APPEND-ONLY, with one row per
+        mutation (created / updated / deleted). The "current state" of an
+        artifact is therefore the most recent row by (timestamp,
+        history_id). Deleted artifacts return ``None`` — a client that
+        requests a deleted media item must receive a 404, not a stale
+        record.
+
+        Lookup by ``artifact_id`` is correct because ``artifact_id`` is
+        stable across revisions (only ``revision`` increments). This is
+        verified in ``ArtifactManager.arecord_mutation``: a new
+        ``ArtifactRef`` is only constructed on first creation; subsequent
+        updates mutate the EXISTING ref in place.
+
+        Returns
+        -------
+        dict or None
+            The latest row as a dict (with ``metadata_json`` parsed into
+            ``metadata``), or ``None`` when:
+              * No history record exists for ``artifact_id``.
+              * The latest record is ``operation == "deleted"``.
+              * ``artifact_id`` is empty / None.
+              * The query raises (defensive catch — a broken DB must not
+                crash the HTTP layer).
+        """
+        return await asyncio.to_thread(
+            self._sync_get_artifact_by_id, artifact_id
+        )
+
+    def _sync_get_artifact_by_id(
+        self, artifact_id: str
+    ) -> Optional[Dict[str, Any]]:
+        if not artifact_id:
+            return None
+        conn = self._get_connection()
+        try:
+            # Fetch the true latest row, THEN filter on operation.
+            # Filtering on "operation != 'deleted'" inside the WHERE
+            # clause would return a stale non-deleted row when the
+            # current state IS deleted — a classic append-only ledger
+            # trap. Ordering first, checking after, is correct.
+            cursor = conn.execute(
+                """
+                SELECT * FROM artifact_history
+                WHERE artifact_id = ?
+                ORDER BY timestamp DESC, history_id DESC
+                LIMIT 1
+                """,
+                (artifact_id,),
+            )
+            row = cursor.fetchone()
+        except Exception as exc:
+            logger.warning(
+                "get_artifact_by_id query failed for %r: %s",
+                artifact_id,
+                exc,
+            )
+            return None
+        if row is None:
+            return None
+        item = dict(row)
+        if item.get("operation") == "deleted":
+            return None
+        item["metadata"] = json.loads(
+            item.pop("metadata_json", "{}") or "{}"
+        )
+        return item
+
+
 def get_artifact_store(db_path: Optional[Union[str, Path]] = None) -> SqliteArtifactStore:
     """Singleton provider returning global thread-safe SqliteArtifactStore instance."""
     with SqliteArtifactStore._lock:

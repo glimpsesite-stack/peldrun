@@ -53,6 +53,7 @@ import {
   ChatTurn,
   AttachedUserFile,
 } from "@/components/chat/chat-thread";
+import type { GeneratedImage } from "@/lib/types";
 import type { StepEvent } from "@/components/chat/chat-timeline";
 import type { EngineOption } from "@/components/chat/engine-selector";
 import { useChatStore } from "@/stores/chat-store";
@@ -252,6 +253,26 @@ export function ChatContainer({
   const [pendingApprovals, setPendingApprovals] = useState<
     Record<string, DelegationApprovalRequest>
   >({});
+
+  /**
+   * MODEL-GENERATED images for the CURRENT run (Phase 6).
+   *
+   * Populated by use-sse-stream's `image_output` handler as images
+   * arrive during streaming. Mirrored from the stream-store's
+   * `RunState.generatedImages` (updated by the reducer) into local
+   * React state so ChatThread re-renders immediately.
+   *
+   * Reset to `[]` on:
+   *   * new run start (handleStartTask / handleRegenerate)
+   *   * new session (handleNewSession)
+   *   * the moment a run is archived into historyTurns
+   *     (handleStartTask) — the archived turn carries its own copy
+   *     via ChatTurn.generatedImages, so the live buffer should not
+   *     persist into the next turn.
+   */
+  const [activeGeneratedImages, setActiveGeneratedImages] = useState<
+    GeneratedImage[]
+  >([]);
 
   // [CHAT-REASONING] Dedicated reasoning stream for Chat mode.
   //
@@ -693,6 +714,7 @@ export function ChatContainer({
     setSelectedFileForEditor,
     setActiveChildRuns,
     setPendingApprovals,
+    setActiveGeneratedImages,
     setChatReasoningText,
     fetchJobFiles,
     // Opens the per-chat MCP auth modal. The SSE handler calls this
@@ -728,6 +750,11 @@ export function ChatContainer({
     setCurrentUsageMetrics,
     setSteps,
     setChatReasoningText,
+    // [Phase 6] Hydrate MODEL-GENERATED images for the CURRENT turn
+    // from `data.events` (image_output events) after a page refresh.
+    // Historical turns' images are hydrated independently via the
+    // turns[] mapping inside the hook.
+    setActiveGeneratedImages,
     setCurrentStepNum,
     currentStepNumRef,
     fetchJobFiles,
@@ -1077,6 +1104,7 @@ export function ChatContainer({
     setSourceControlDefaultMode("browse");
     setActiveChildRuns({});
     setPendingApprovals({});
+    setActiveGeneratedImages([]);
     setChatReasoningText("");
     setMcpAuthRequiredPayload(null);
     // Project-scoped "New Session" navigates to the dedicated new-chat
@@ -1575,6 +1603,14 @@ export function ChatContainer({
             tokensUsed: { ...tokensUsed },
             producedFiles: [...effectiveProducedFiles],
             attachedFiles: [...submittedFiles],
+            // Phase 6: archive MODEL-GENERATED images. Empty array
+            // when the turn produced none — normalizes the shape so
+            // HistoricalTurn's `turn.generatedImages.length > 0`
+            // check is safe without optional chaining.
+            generatedImages:
+              activeGeneratedImages.length > 0
+                ? [...activeGeneratedImages]
+                : [],
             // ChatTurn.model is typed `string | undefined`. Coerce
             // `null` (unselected) to `undefined` so the shape matches
             // the historical contract without forcing a fake default.
@@ -1651,6 +1687,7 @@ export function ChatContainer({
       setSessionTimestamp(new Date().toLocaleString());
       setActiveChildRuns({});
       setPendingApprovals({});
+      setActiveGeneratedImages([]);
       setChatReasoningText("");
 
       try {
@@ -1960,6 +1997,7 @@ export function ChatContainer({
         setSessionTimestamp(new Date().toLocaleString());
         setActiveChildRuns({});
         setPendingApprovals({});
+        setActiveGeneratedImages([]);
         setChatReasoningText("");
 
         // Regeneration is a NEW run — it captures the CURRENT
@@ -2053,6 +2091,7 @@ export function ChatContainer({
         setSessionTimestamp(new Date().toLocaleString());
         setActiveChildRuns({});
         setPendingApprovals({});
+        setActiveGeneratedImages([]);
         setChatReasoningText("");
 
         // Same rationale as the latest-turn branch above: regeneration
@@ -2379,6 +2418,7 @@ export function ChatContainer({
             pendingApprovals={pendingApprovals}
             onApproveDelegation={handleApproveDelegation}
             onRejectDelegation={handleRejectDelegation}
+            activeGeneratedImages={activeGeneratedImages}
             onCancelSubtask={handleCancelSubtask}
             onRegenerate={handleRegenerate}
             onOpenReview={handleOpenReview}

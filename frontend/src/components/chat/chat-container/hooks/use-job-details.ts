@@ -6,6 +6,7 @@ import type { AttachedUserFile, ChatTurn } from "@/components/chat/chat-thread";
 import type { StepEvent } from "@/components/chat/chat-timeline";
 import { safeRender } from "../utils";
 import type { ChatStatus, TokenUsage, UsageMetrics } from "../types";
+import type { GeneratedImage } from "@/lib/types";
 
 
 /**
@@ -121,6 +122,59 @@ interface UseJobDetailsParams {
    * Optional so agent-only consumers remain unaffected.
    */
   setChatReasoningText?: React.Dispatch<React.SetStateAction<string>>;
+  /**
+   * [Phase 6] Setter for MODEL-GENERATED images belonging to the
+   * CURRENT (in-flight or just-completed) turn.
+   *
+   * PURPOSE
+   * -------
+   * ChatContainer renders the active turn from three separate
+   * sources that the hook populates independently:
+   *
+   *   * `submittedPrompt` (from `data.prompt`) — the prompt bubble.
+   *   * `finalResult`      (from `data.result`) — the deliverable text.
+   *   * `setSteps`         (from `data.events`) — the timeline.
+   *
+   * Generated images belong to a fourth slot — `activeGeneratedImages`
+   * — which the reducer fills during live streaming (see
+   * use-sse-stream.ts). On a page refresh the SSE stream is not
+   * connected yet, so without this hook the slot stays empty and the
+   * current turn's images disappear even though they are present in
+   * `data.events`.
+   *
+   * HYDRATION SOURCE
+   * ----------------
+   * We reconstruct the list from ``data.events`` filtered to
+   * ``type === "image_output"``. This is the ONLY lossless source
+   * for the CURRENT turn:
+   *
+   *   * `data.turns[-1].generated_images` is populated only AFTER the
+   *     turn is flushed by chat_dispatch / agent_post_run — it is
+   *     therefore the source for HISTORICAL turns (handled in the
+   *     `turns.map()` block below), not for the current one.
+   *
+   *   * `data.events` is populated incrementally by the backend as
+   *     every SSE event is persisted to run_store, so an image_output
+   *     event is guaranteed to be present here regardless of whether
+   *     the turn has finished flushing.
+   *
+   * DEDUPLICATION
+   * -------------
+   * Two guards:
+   *   * Within the hydration loop, `image_id` dedupe (identical to
+   *     the reducer's own guard in stream-reducer.ts).
+   *   * Across sources: on a RUNNING job, live SSE will also emit
+   *     image_output events after hydration completes. The SSE
+   *     handler's `setActiveGeneratedImages` callback is the same
+   *     reducer-style append-with-dedupe that this hook uses, so
+   *     duplicate deliveries between hydration and SSE are collapsed.
+   *
+   * If omitted, the hook leaves current-turn image hydration as a
+   * no-op — safe for agent-only consumers and read-only viewers.
+   */
+  setActiveGeneratedImages?: React.Dispatch<
+    React.SetStateAction<GeneratedImage[]>
+  >;
   setCurrentStepNum: (n: number) => void;
   currentStepNumRef: React.MutableRefObject<number>;
   fetchJobFiles: (jobId: string) => void;
@@ -392,6 +446,37 @@ export function useJobDetails(params: UseJobDetailsParams) {
                 t.mode === "agent" || t.mode === "chat"
                   ? t.mode
                   : undefined,
+              // [Phase 6] MODEL-GENERATED image references for this
+              // historical turn.
+              //
+              // Source: ``session.json`` turns[] field
+              // ``generated_images``, written by the backend at turn
+              // archive time (chat_dispatch.py for chat mode,
+              // agent_post_run.py for agent mode).
+              //
+              // Shape: exactly matches the ``GeneratedImage``
+              // TypeScript interface (snake_case on the wire,
+              // camelCase in the browser — but all fields here are
+              // already snake_case because the backend uses the
+              // same naming convention as the frontend's
+              // ``GeneratedImage`` interface).
+              //
+              // Defensive filter: reject entries that lack a valid
+              // ``image_id`` string. This guards against schema
+              // drift on very old sessions (pre-Phase-6 turns may
+              // carry a stale field) and against partially-written
+              // entries from a crashed backend mid-archive.
+              generatedImages:
+                Array.isArray(t.generated_images) &&
+                t.generated_images.length > 0
+                  ? (t.generated_images as GeneratedImage[]).filter(
+                      (gi: any) =>
+                        gi &&
+                        typeof gi === "object" &&
+                        typeof gi.image_id === "string" &&
+                        gi.image_id.length > 0,
+                    )
+                  : undefined,
               // [REGRESSION-FIX] Attach the reconstructed reasoning
               // text to the ChatTurn so HistoricalTurn can render
               // the Reasoning panel after a page reload.
@@ -507,6 +592,136 @@ export function useJobDetails(params: UseJobDetailsParams) {
         if (maxStep > 0) {
           p.setCurrentStepNum(maxStep);
           p.currentStepNumRef.current = maxStep;
+        }
+
+        // [Phase 6] Reconstruct the CURRENT turn's generated images
+        // from the persisted events.
+        //
+        // Position in this flow
+        // ---------------------
+        // Runs BEFORE the reasoning-block reconstruction below so
+        // that the ordering of visible artifacts matches the SSE
+        // order the user originally saw: images typically stream
+        // BEFORE the final reasoning wrap-up (the model "shows"
+        // the image first, then explains it).
+        //
+        // Why this source and not `data.turns[-1]`
+        // ---------------------------------------
+        // The `turns[]` array describes HISTORICAL turns that have
+        // already been flushed by chat_dispatch / agent_post_run.
+        // The CURRENT turn is what the user is viewing right now
+        // and is rendered from `data.prompt` + `data.result` +
+        // `data.events` — not from `turns[-1]`. The image_output
+        // events persisted in `data.events` are the only lossless
+        // source for the current turn's images.
+        //
+        // Deduplication
+        // -------------
+        // Two independent guards, both cheap:
+        //   * `seenIds` Set inside the loop — protects against a
+        //     corrupted store that contains the same image_id twice
+        //     (e.g. a retry that re-emitted the same event before
+        //     the reset landed).
+        //   * The `setActiveGeneratedImages` callback itself is the
+        //     same reducer-style append-with-dedupe that live SSE
+        //     uses (see use-sse-stream.ts), so if a reconnection
+        //     happens during hydration, duplicates are collapsed at
+        //     both ends.
+        //
+        // Failure handling
+        // ----------------
+        // Any per-event parse error is skipped silently — one
+        // malformed image_output record must not prevent the rest
+        // of the images from rendering.
+        if (p.setActiveGeneratedImages) {
+          const seenIds = new Set<string>();
+          const hydratedImages: GeneratedImage[] = [];
+
+          for (const ev of data.events) {
+            if (!ev || ev.type !== "image_output") continue;
+            const d = (ev as any).data;
+            if (!d || typeof d !== "object") continue;
+
+            const imageId = String(d.image_id || d.file_id || "");
+            if (!imageId || seenIds.has(imageId)) continue;
+            seenIds.add(imageId);
+
+            try {
+              hydratedImages.push({
+                image_id: imageId,
+                file_id:
+                  typeof d.file_id === "string" && d.file_id
+                    ? d.file_id
+                    : imageId,
+                artifact_id:
+                  typeof d.artifact_id === "string"
+                    ? d.artifact_id
+                    : null,
+                mime_type:
+                  typeof d.mime_type === "string"
+                    ? d.mime_type
+                    : "application/octet-stream",
+                width:
+                  typeof d.width === "number" ? d.width : null,
+                height:
+                  typeof d.height === "number" ? d.height : null,
+                size_bytes:
+                  typeof d.size_bytes === "number"
+                    ? d.size_bytes
+                    : null,
+                sha256:
+                  typeof d.sha256 === "string" ? d.sha256 : null,
+                position:
+                  typeof d.position === "number" ? d.position : null,
+                url: typeof d.url === "string" ? d.url : null,
+                provider:
+                  typeof d.provider === "string" ? d.provider : null,
+                model:
+                  typeof d.model === "string" ? d.model : null,
+                inline: Boolean(d.inline),
+                data_base64:
+                  typeof d.data_base64 === "string"
+                    ? d.data_base64
+                    : null,
+                metadata:
+                  d.metadata && typeof d.metadata === "object"
+                    ? (d.metadata as Record<string, unknown>)
+                    : {},
+              });
+            } catch (imgParseErr) {
+              console.warn(
+                "[hydrate] dropped malformed image_output event",
+                { jobId, error: imgParseErr },
+              );
+            }
+          }
+
+          if (hydratedImages.length > 0) {
+            // Only invoke the setter when we actually found images.
+            // This avoids clobbering any live SSE-accumulated state
+            // for a RUNNING job — the SSE handler may already have
+            // pushed a superset of what `data.events` contains
+            // (data.events lags by at most one persistence cycle).
+            p.setActiveGeneratedImages((prev) => {
+              const existing = new Set(prev.map((i) => i.image_id));
+              const merged = [...prev];
+              for (const img of hydratedImages) {
+                if (!existing.has(img.image_id)) {
+                  merged.push(img);
+                  existing.add(img.image_id);
+                }
+              }
+              return merged;
+            });
+          } else if (data.status !== "running") {
+            // No images and the run is terminal — clear any stale
+            // state from a previously-opened session. For a RUNNING
+            // job with no persisted images yet, leave state untouched
+            // so a concurrent SSE delivery is not lost.
+            p.setActiveGeneratedImages((prev) =>
+              prev.length > 0 ? [] : prev,
+            );
+          }
         }
 
         // [CHAT-REASONING] For chat mode, reconstruct the reasoning

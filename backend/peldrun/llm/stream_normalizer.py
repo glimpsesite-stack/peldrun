@@ -75,6 +75,7 @@ from peldrun.llm.client import (
     UsageSource,
 )
 from peldrun.llm.contracts import LLMStreamEvent, StreamEventType
+from peldrun.llm.output_media import LLMOutputPart
 
 logger = logging.getLogger("peldrun.llm.stream_normalizer")
 
@@ -111,6 +112,35 @@ ThoughtCallback = Callable[[str], Any]
 # Signature: (tool_name: str, tool_call_id: str) -> Awaitable[None]
 ToolCallStartCallback = Callable[[str, str], Any]
 
+# Called once per IMAGE_OUTPUT event with a REFERENCE-only LLMOutputPart.
+# The part never carries inline bytes; it holds a storage reference
+# (file_id / artifact_id / url) plus metadata. Streaming consumers
+# (SSE emitter) use this to forward the image to the frontend the
+# moment it is available.
+# Signature: (part: LLMOutputPart) -> Awaitable[None]
+ImageOutputCallback = Callable[[LLMOutputPart], Any]
+
+
+# Called BEFORE on_image_output for every IMAGE_OUTPUT that still
+# carries inline ``data``. The callback receives an inline part and
+# MUST return a reference-bearing part (``file_id`` set, ``data``
+# cleared) after persisting the bytes to disk.
+#
+# Contract
+# --------
+#   * ``input.data is not None`` and ``input.file_id is None``.
+#   * Return value: an LLMOutputPart with ``file_id`` set and
+#     ``data`` cleared. Any other shape is rejected by the normalizer
+#     (fall back to inline — see handler).
+#   * The callback SHOULD NOT raise for ordinary validation failures;
+#     it SHOULD raise only on infrastructure failures (disk full,
+#     permission denied). The normalizer catches every exception and
+#     falls back to inline so a single bad image cannot break the
+#     stream.
+#
+# Signature: (part: LLMOutputPart) -> Awaitable[LLMOutputPart]
+ImagePersistCallback = Callable[[LLMOutputPart], Any]
+
 
 # ---------------------------------------------------------------------------
 # Normalizer
@@ -138,6 +168,8 @@ class StreamNormalizer:
         on_chunk: Optional[ContentCallback] = None,
         on_thought_chunk: Optional[ThoughtCallback] = None,
         on_tool_call_start: Optional[ToolCallStartCallback] = None,
+        on_image_output: Optional[ImageOutputCallback] = None,
+        on_image_persist: Optional[ImagePersistCallback] = None,
     ) -> AsyncIterator[StreamChunk]:
         """
         Convert an event stream to ``StreamChunk`` and fire the
@@ -169,6 +201,8 @@ class StreamNormalizer:
             on_chunk=on_chunk,
             on_thought_chunk=on_thought_chunk,
             on_tool_call_start=on_tool_call_start,
+            on_image_output=on_image_output,
+            on_image_persist=on_image_persist,
         ):
             yield chunk
 
@@ -179,6 +213,8 @@ class StreamNormalizer:
         on_chunk: Optional[ContentCallback],
         on_thought_chunk: Optional[ThoughtCallback],
         on_tool_call_start: Optional[ToolCallStartCallback] = None,
+        on_image_output: Optional[ImageOutputCallback] = None,
+        on_image_persist: Optional[ImagePersistCallback] = None,
     ) -> AsyncIterator[StreamChunk]:
         # State accumulated across events.
         pending_finish_reason: Optional[str] = None
@@ -373,7 +409,10 @@ class StreamNormalizer:
                             result = on_chunk(piece)
                             if asyncio.iscoroutine(result):
                                 await result
-                        yield StreamChunk(content_delta=piece)
+                        yield StreamChunk(
+                            content_delta=piece,
+                            sequence=event.sequence,
+                        )
                     continue
 
                 # ---------------------------------------------------
@@ -392,7 +431,10 @@ class StreamNormalizer:
                             result = on_thought_chunk(piece)
                             if asyncio.iscoroutine(result):
                                 await result
-                        yield StreamChunk(reasoning_delta=piece)
+                        yield StreamChunk(
+                            reasoning_delta=piece,
+                            sequence=event.sequence,
+                        )
                     continue
 
                 # ---------------------------------------------------
@@ -637,6 +679,229 @@ class StreamNormalizer:
                     continue
 
                 # ---------------------------------------------------
+                # IMAGE_OUTPUT — a fully-formed image emitted by the
+                # provider (generated image, not a search result).
+                #
+                # The event carries a STORAGE REFERENCE, never inline
+                # bytes. The adapter is responsible for persisting the
+                # bytes before emitting the event; this handler only:
+                #
+                #   1. Fires the ``on_image_output`` callback with a
+                #      reference-only LLMOutputPart so a streaming
+                #      consumer (SSE emitter) can push the reference
+                #      to the frontend immediately.
+                #
+                #   2. Yields a StreamChunk carrying the same reference
+                #      so the response accumulator can rebuild
+                #      ``LLMResponse.output_parts`` in sequence order.
+                #
+                # A missing ``image_file_id`` is a programming error in
+                # the adapter — the reference is the contract. We do NOT
+                # silently drop such events (that would hide provider
+                # bugs). Instead we synthesize a reference part with a
+                # diagnostic marker so downstream tooling surfaces the
+                # issue without losing the image.
+                # ---------------------------------------------------
+                if event_type == StreamEventType.IMAGE_OUTPUT:
+                    # Two construction paths, chosen by what the
+                    # adapter populated:
+                    #
+                    #   1. ``image_data`` — inline bytes. The
+                    #      adapter could not persist (Phase 2). The
+                    #      resulting LLMOutputPart carries ``data``
+                    #      until a persistence layer replaces it.
+                    #      When Phase 3 wires the storage callback,
+                    #      this branch becomes the one that CALLS
+                    #      it.
+                    #
+                    #   2. ``image_file_id`` — storage reference.
+                    #      The adapter already persisted. No bytes
+                    #      cross the boundary.
+                    #
+                    # Exactly one of the two is expected; if both
+                    # are populated we prefer the reference path
+                    # (bytes are redundant and increase memory).
+                    image_part: Optional[LLMOutputPart] = None
+
+                    if event.image_file_id:
+                        image_part = LLMOutputPart.image_part_from_reference(
+                            file_id=event.image_file_id,
+                            mime_type=(
+                                event.image_mime_type
+                                or "application/octet-stream"
+                            ),
+                            url=event.image_url,
+                            artifact_id=event.image_artifact_id,
+                            position=event.image_position,
+                            sha256=event.image_sha256,
+                            width=event.image_width,
+                            height=event.image_height,
+                            size_bytes=event.image_size_bytes,
+                            metadata=(
+                                dict(event.provider_metadata)
+                                if event.provider_metadata
+                                else None
+                            ),
+                        )
+                    elif event.image_data:
+                        try:
+                            image_part = LLMOutputPart.image_part_from_bytes(
+                                data=event.image_data,
+                                mime_type=event.image_mime_type,
+                                position=event.image_position,
+                                metadata=(
+                                    dict(event.provider_metadata)
+                                    if event.provider_metadata
+                                    else None
+                                ),
+                            )
+                        except (ValueError, TypeError) as build_err:
+                            # Malformed image bytes — log and skip.
+                            # The stream MUST NOT fail because of one
+                            # bad image; text output is more valuable
+                            # than crashing the whole turn.
+                            logger.warning(
+                                "Discarding invalid IMAGE_OUTPUT "
+                                "(%d bytes) from event seq=%s: %s",
+                                len(event.image_data) if event.image_data else 0,
+                                event.sequence,
+                                build_err,
+                            )
+                            image_part = None
+                    else:
+                        # Neither data nor reference — adapter bug.
+                        # Log and synthesize a placeholder reference
+                        # so downstream consumers see the anomaly.
+                        logger.warning(
+                            "IMAGE_OUTPUT event carried neither "
+                            "image_data nor image_file_id "
+                            "(seq=%s). Synthesizing placeholder.",
+                            event.sequence,
+                        )
+                        image_part = LLMOutputPart.image_part_from_reference(
+                            file_id=f"unreferenced_{uuid.uuid4().hex[:8]}",
+                            mime_type=(
+                                event.image_mime_type
+                                or "application/octet-stream"
+                            ),
+                            position=event.image_position,
+                            metadata={"error": "no_data_or_reference"},
+                        )
+
+                    if image_part is not None:
+                        # --------------------------------------------------
+                        # Persistence (Phase 3).
+                        #
+                        # If the part carries inline bytes AND a persist
+                        # callback was supplied, hand it off for
+                        # persistence NOW — before it reaches any
+                        # downstream consumer. The callback replaces
+                        # inline ``data`` with a ``file_id`` reference,
+                        # which keeps subsequent event payloads (SSE,
+                        # session.json) free of megabytes of base64.
+                        #
+                        # Failure semantics
+                        # -----------------
+                        # A persist callback that raises is NOT fatal.
+                        # The most common failure (SQLite lock, disk
+                        # full, permission denied) is transient and
+                        # recovers on a later turn. Falling back to
+                        # inline bytes keeps the current turn working;
+                        # the only loss is that the image will not be
+                        # recoverable after a restart (no file_id
+                        # exists for it).
+                        #
+                        # We also reject a callback result that did not
+                        # actually clear ``data``. That shape would
+                        # silently ship inline bytes to SSE — the
+                        # exact failure mode Phase 3 exists to prevent.
+                        # Rejecting here surfaces the bug loudly (log
+                        # warning + fall back to inline) instead of
+                        # allowing it to propagate.
+                        # --------------------------------------------------
+                        if (
+                            on_image_persist is not None
+                            and image_part.data is not None
+                        ):
+                            try:
+                                persist_result = on_image_persist(image_part)
+                                if asyncio.iscoroutine(persist_result):
+                                    persist_result = await persist_result
+                                if (
+                                    persist_result is not None
+                                    and persist_result.data is None
+                                    and persist_result.file_id
+                                ):
+                                    image_part = persist_result
+                                else:
+                                    logger.warning(
+                                        "on_image_persist returned an "
+                                        "invalid part (data present or "
+                                        "file_id missing). Falling back "
+                                        "to inline bytes for event "
+                                        "seq=%s.",
+                                        event.sequence,
+                                    )
+                            except Exception as persist_err:
+                                logger.warning(
+                                    "Image persistence failed for event "
+                                    "seq=%s (%s). Falling back to inline "
+                                    "bytes; image will not be "
+                                    "retrievable after restart.",
+                                    event.sequence,
+                                    persist_err,
+                                )
+
+                        # Fire the streaming callback AFTER persistence
+                        # so downstream consumers see the reference
+                        # part — never the inline part.
+                        if on_image_output is not None:
+                            try:
+                                result = on_image_output(image_part)
+                                if asyncio.iscoroutine(result):
+                                    await result
+                            except Exception as cb_err:
+                                logger.debug(
+                                    "on_image_output callback error: %s",
+                                    cb_err,
+                                )
+
+                        # [E.3] An image is a payload-bearing event:
+                        # mark so the truncation classifier treats a
+                        # stream that ends immediately after an image
+                        # as truncated, not as "empty stream".
+                        saw_any_payload = True
+
+                        yield StreamChunk(
+                            image_part=image_part,
+                            sequence=event.sequence,
+                        )
+                    continue
+
+                    if on_image_output is not None:
+                        try:
+                            result = on_image_output(image_part)
+                            if asyncio.iscoroutine(result):
+                                await result
+                        except Exception as cb_err:
+                            logger.debug(
+                                "on_image_output callback error: %s",
+                                cb_err,
+                            )
+
+                    # [E.3] An image is a payload-bearing event: mark
+                    # so the truncation classifier treats a stream
+                    # that ends immediately after an image as
+                    # truncated, not as "empty stream".
+                    saw_any_payload = True
+
+                    yield StreamChunk(
+                        image_part=image_part,
+                        sequence=event.sequence,
+                    )
+                    continue
+
+                # ---------------------------------------------------
                 # USAGE_UPDATE — stash until MESSAGE_COMPLETE so the
                 # legacy consumer's "single usage at end" assumption
                 # is preserved.
@@ -666,6 +931,7 @@ class StreamNormalizer:
                         finish_reason=pending_finish_reason,
                         usage=pending_usage,
                         raw=pending_provider_metadata,
+                        sequence=event.sequence,
                     )
                     return
 
@@ -705,6 +971,22 @@ class _ResponseAccumulator:
     Mirrors the accumulation logic inside
     ``AsyncLLMClient.chat_completion()`` so migration from the old
     client to the normalizer is behavior-preserving.
+
+    Multimodal output
+    -----------------
+    ``content`` and ``reasoning`` accumulate TEXT as before.
+    ``content_with_seq`` records every CONTENT_DELTA fragment paired
+    with its source ``sequence`` number; ``image_parts_with_seq``
+    records every IMAGE_OUTPUT reference paired with its source
+    ``sequence``. At ``finalize()`` time these two lists are merged
+    by ``sequence`` to rebuild ``LLMResponse.output_parts`` in the
+    exact emission order — including the interleaved case
+    ("text1, image, text2"), which is not recoverable from the flat
+    ``content`` string alone.
+
+    When the response contains NO images, ``output_parts`` stays
+    empty — pre-Phase-1 behavior for text-only providers is preserved
+    EXACTLY.
     """
 
     def __init__(self) -> None:
@@ -717,17 +999,52 @@ class _ResponseAccumulator:
         self.started_at: float = time.time()
         self.first_token_at: Optional[float] = None
 
+        # Ordered (sequence, text-fragment) pairs for ordered output
+        # assembly. Populated by consume() for every CONTENT_DELTA.
+        # When a source does not carry a sequence, a monotonically
+        # increasing fallback is assigned so ordering is well-defined.
+        self.content_with_seq: List[tuple[int, str]] = []
+
+        # Ordered (sequence, LLMOutputPart) references for every
+        # IMAGE_OUTPUT event. Preserved in arrival order; interleaved
+        # with text runs at finalize() using the sequence numbers.
+        self.image_parts_with_seq: List[tuple[int, LLMOutputPart]] = []
+
     # ------------------------------------------------------------------
 
     def consume(self, chunk: StreamChunk) -> None:
         """Absorb one StreamChunk into the accumulator."""
         now = time.time()
 
+        # Image reference — record the (sequence, part) pair for
+        # ordered output assembly. Processed BEFORE text accumulation
+        # so the sequence boundary is captured at the correct
+        # position relative to any text fragment that arrives in the
+        # same tick. ``image_part`` is set only on IMAGE_OUTPUT
+        # chunks; every other chunk kind leaves it None.
+        if getattr(chunk, "image_part", None) is not None:
+            seq = (
+                chunk.sequence
+                if chunk.sequence is not None
+                else len(self.image_parts_with_seq) + 1
+            )
+            self.image_parts_with_seq.append((seq, chunk.image_part))
+
         # Content delta.
         if chunk.content_delta:
             if self.first_token_at is None:
                 self.first_token_at = now
             self.content.append(chunk.content_delta)
+            # Record the sequence for ordered multimodal assembly.
+            # When the source did not provide a sequence (legacy
+            # provider), assign a monotonically increasing value so
+            # ordering is still well-defined.
+            seq = (
+                chunk.sequence
+                if chunk.sequence is not None
+                else len(self.content_with_seq) + 1
+            )
+            self.content_with_seq.append((seq, chunk.content_delta))
 
         # Reasoning delta.
         if chunk.reasoning_delta:
@@ -860,6 +1177,55 @@ class _ResponseAccumulator:
         # Consumers react to "incomplete" the same way they react to
         # "stop": ``LLMResponse.finish_reason == "incomplete"`` triggers
         # the E.2 retry path in ``ToolCallAgent.think``.
+        # ------------------------------------------------------------------
+        # Multimodal output assembly.
+        #
+        # Two cases:
+        #
+        #   1. No images were emitted → ``output_parts`` stays EMPTY.
+        #      Pre-Phase-1 behavior for text-only providers is
+        #      preserved EXACTLY. Legacy consumers read only
+        #      ``response.content`` and see no change.
+        #
+        #   2. At least one image was emitted → rebuild the ordered
+        #      parts list by interleaving text runs and image
+        #      references according to their sequence numbers. Text
+        #      fragments are coalesced into runs at every image
+        #      boundary, so a response "text1, image, text2" yields
+        #      THREE parts in the correct order: text1, image, text2.
+        #
+        # ``content_text`` is ALWAYS set to the full concatenated text
+        # regardless of images, so legacy consumers continue to work
+        # unchanged.
+        # ------------------------------------------------------------------
+        output_parts: List[LLMOutputPart] = []
+        if self.image_parts_with_seq:
+            merged: List[tuple[int, str, Any]] = []
+            for seq, text in self.content_with_seq:
+                merged.append((seq, "text", text))
+            for seq, part in self.image_parts_with_seq:
+                merged.append((seq, "image", part))
+            merged.sort(key=lambda t: t[0])
+
+            text_buffer: List[str] = []
+
+            def _flush_text_buffer() -> None:
+                if text_buffer:
+                    joined = "".join(text_buffer)
+                    if joined:
+                        output_parts.append(
+                            LLMOutputPart.text_part(joined)
+                        )
+                    text_buffer.clear()
+
+            for _seq, kind, value in merged:
+                if kind == "text":
+                    text_buffer.append(value)
+                else:  # image
+                    _flush_text_buffer()
+                    output_parts.append(value)
+            _flush_text_buffer()
+
         return LLMResponse(
             content=content_text,
             reasoning=reasoning_text,
@@ -872,6 +1238,7 @@ class _ResponseAccumulator:
             raw=self.provider_metadata,
             latency_ms=latency_ms,
             ttft_ms=ttft_ms,
+            output_parts=output_parts,
         )
 
 
@@ -932,6 +1299,8 @@ async def collect_response(
     on_chunk: Optional[ContentCallback] = None,
     on_thought_chunk: Optional[ThoughtCallback] = None,
     on_tool_call_start: Optional[ToolCallStartCallback] = None,
+    on_image_output: Optional[ImageOutputCallback] = None,
+    on_image_persist: Optional[ImagePersistCallback] = None,
 ) -> LLMResponse:
     """
     Collect an event stream into a full ``LLMResponse`` while also
@@ -962,6 +1331,8 @@ async def collect_response(
         on_chunk=on_chunk,
         on_thought_chunk=on_thought_chunk,
         on_tool_call_start=on_tool_call_start,
+        on_image_output=on_image_output,
+        on_image_persist=on_image_persist,
     ):
         accumulator.consume(chunk)
     return accumulator.finalize(model=model, messages=messages)

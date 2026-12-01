@@ -73,6 +73,25 @@ export const SSE_EVENT_TYPES = [
   // gallery. Rendered orthogonally to the text observation.
   "image_results",
 
+  // Model-generated image output — emitted ONCE PER image that a
+  // model produced during the run (Phase 6).
+  //
+  // CRITICAL: this entry MUST be present. `runStreamManager` builds
+  // its per-event `addEventListener` set exclusively from this list
+  // and `DELEGATION_EVENT_TYPES`. A missing entry means the browser
+  // never subscribes to the event, so `use-sse-stream`'s
+  // `image_output` branch is never invoked, `activeGeneratedImages`
+  // stays empty during the run, and `<GeneratedImages>` is never
+  // mounted — no loader, no retry, no visible image until the user
+  // refreshes (which rebuilds the turn from `session.json`'s
+  // `events[]`, completely bypassing SSE). This silent failure mode
+  // was the reason "the image only appears after F5".
+  //
+  // Payload shape (both reference and inline degradation variants)
+  // is documented in `lib/types.ts` → `GeneratedImage` and in the
+  // backend's `ImageOutputPayload`.
+  "image_output",
+
   // MCP authentication — terminal for the current stream.
   //
   // Emitted by peldrun_engine's pre-flight gate when an MCP server

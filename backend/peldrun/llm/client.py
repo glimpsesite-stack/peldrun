@@ -18,8 +18,25 @@ import json
 import logging
 import os
 import time
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    AsyncIterator,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Union,
+)
 import uuid
+
+if TYPE_CHECKING:
+    # Imported lazily to avoid the circular dependency:
+    #   client.py -> output_media.py (for the type only)
+    #   output_media.py does NOT import client.py.
+    # The dataclass field below uses a string annotation so the
+    # runtime never needs the actual class during import.
+    from peldrun.llm.output_media import LLMOutputPart
 
 # Documented fallback defaults for the universal LLM client.
 # These values are used only when neither an explicit argument nor a
@@ -304,7 +321,29 @@ class LLMConfig:
 
 @dataclass
 class LLMResponse:
-    """Canonical model response across all inference providers."""
+    """Canonical model response across all inference providers.
+
+    The ``content`` field remains the primary text output and is kept
+    for backward compatibility with every existing consumer (agents,
+    dispatcher, session log, streaming accumulator).
+
+    ``output_parts`` is the **ordered** multimodal output list. It is
+    the authoritative source for interleaved text/image/file output
+    when the provider emits them. ``content`` mirrors the concatenated
+    text of the ``text`` parts for legacy callers; ``output_parts``
+    preserves the original order and carries image references.
+
+    Ordering contract: ``output_parts`` preserves the provider's
+    emission order. A response such as "text, image, text, image"
+    yields four entries in that exact sequence. Consumers that render
+    the response MUST iterate ``output_parts`` in order; they MUST
+    NOT reconstruct order from a separate ``images`` list.
+
+    Backward compatibility: ``output_parts`` is placed at the END of
+    the dataclass field list so any positional instantiation of
+    ``LLMResponse`` (if such call sites exist in user code) is not
+    silently broken by the field insertion.
+    """
 
     content: Optional[str] = None
     reasoning: Optional[str] = None
@@ -317,6 +356,15 @@ class LLMResponse:
     raw: Optional[Any] = None
     latency_ms: Optional[float] = None
     ttft_ms: Optional[float] = None
+
+    # ------------------------------------------------------------------
+    # Multimodal output (Phase 1 — Unified Output Contract).
+    #
+    # Every entry is an ``LLMOutputPart``. The list is EMPTY for
+    # text-only responses, preserving the exact pre-Phase-1 behavior
+    # for every existing provider.
+    # ------------------------------------------------------------------
+    output_parts: List["LLMOutputPart"] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         val = self.reasoning or self.reasoning_content or self.thought
@@ -338,6 +386,28 @@ class StreamChunk:
     raw: Optional[Any] = None
     content: Optional[str] = None
     tool_calls: Optional[List[Any]] = None
+
+    # ------------------------------------------------------------------
+    # Multimodal extension (Phase 1 — Unified Output Contract).
+    #
+    # ``sequence`` is the monotonic sequence number of the source stream
+    # event. Set by StreamNormalizer so the response accumulator can
+    # reconstruct the emission order of text deltas and image references
+    # at finalize() time. ``None`` when the source did not provide a
+    # sequence (legacy providers that emit chunk-by-chunk without a
+    # counter); the accumulator assigns a fallback sequence in that case.
+    #
+    # ``image_part`` is an ``LLMOutputPart`` reference when the chunk
+    # represents an IMAGE_OUTPUT event. It NEVER carries inline bytes —
+    # only a storage reference (file_id / artifact_id / url) plus
+    # metadata. ``None`` for all other chunk kinds.
+    #
+    # Both fields are placed at the END of the dataclass field list so
+    # any positional instantiation of StreamChunk (if any exists in user
+    # code) is not silently broken by the insertion.
+    # ------------------------------------------------------------------
+    sequence: Optional[int] = None
+    image_part: Optional[Any] = None
 
     def __post_init__(self) -> None:
         if self.content is not None and self.content_delta is None:

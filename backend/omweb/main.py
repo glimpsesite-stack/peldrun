@@ -64,6 +64,7 @@ from omweb.routers import (
     chats,
     config_rtr,
     files,
+    generated_media_rtr,
     generative_ui_rtr,
     image_proxy_rtr,
     mcp,
@@ -974,6 +975,25 @@ app.include_router(search_rtr.router, prefix="/api/search", tags=["search"])
 # the same CORS + auth surface as the search endpoints.
 app.include_router(
     image_proxy_rtr.router, prefix="/api/search", tags=["search", "image-proxy"]
+)
+# Generated media router — serves MODEL-GENERATED images produced
+# during agent runs and direct chat. Resolves `file_id` through the
+# artifact ledger (Phase 3) and streams the persisted bytes.
+#
+# This is deliberately mounted at `/api` (not `/api/files` or
+# `/api/search`) because the URL it produces —
+# `/api/generated-media/{file_id}` — is embedded verbatim in
+# ``LLMOutputPart.url`` and in the ``IMAGE_OUTPUT`` SSE payload.
+# Changing this prefix later would invalidate every reference
+# already persisted in chat history.
+#
+# Orthogonal to ``image_proxy_rtr`` above: that router proxies
+# EXTERNAL image URLs (image_search results), this one serves
+# INTERNAL artifacts (model-generated outputs). No path overlap.
+app.include_router(
+    generated_media_rtr.router,
+    prefix="/api",
+    tags=["generated-media"],
 )
 app.include_router(files.router, prefix="/api/files", tags=["files"])
 app.include_router(mcp.router, prefix="/api/mcp", tags=["mcp"])

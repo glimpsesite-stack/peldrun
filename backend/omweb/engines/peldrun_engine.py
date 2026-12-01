@@ -2022,6 +2022,48 @@ class PeldrunEngine(ExecutionEngine):
                         ),
                     )
 
+            elif event.type == getattr(EventType, "IMAGE_OUTPUT", None):
+                # [Phase 4 — Image Generation Output]
+                #
+                # Emitted by ToolCallAgent.think() when the model
+                # produces a generated image during the current step.
+                # The core event payload already carries every field
+                # the frontend needs (image_id, file_id, mime_type,
+                # dimensions, sha256, url, inline flag, optional
+                # data_base64). This handler is pure forwarding —
+                # it adds only the SSE envelope's own attribution
+                # fields (seq, model, chat_id, job_id) and dispatches.
+                #
+                # Two payload shapes (see ImageOutputPayload in
+                # peldrun.events.schema):
+                #   * Persisted:  inline=False, file_id=<artifact-id>
+                #   * Degraded:   inline=True,  data_base64=<bytes>
+                #
+                # Both are valid; the frontend handles them
+                # identically except for src resolution. Keeping the
+                # branch agnostic here means future payload
+                # extensions (thumbnail_url, revised_prompt, etc.)
+                # do not require a code change in this handler.
+                _image_payload = (
+                    event.payload
+                    if isinstance(event.payload, dict)
+                    else {}
+                )
+                await dispatch_event(
+                    job_id,
+                    SSEEvent(
+                        type=SSEEventType.IMAGE_OUTPUT,
+                        step=curr_step,
+                        data={
+                            **_image_payload,
+                            "seq": event_seq,
+                            "model": model_name,
+                            "chat_id": chat_id,
+                            "job_id": job_id,
+                        },
+                    ),
+                )
+
             elif (
                 event.type == getattr(EventType, "TOOL_CALL", None)
                 or event.type == getattr(EventType, "TOOL_CALLED", None)

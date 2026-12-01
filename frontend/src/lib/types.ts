@@ -19,6 +19,22 @@ export type ServerEventName =
   | "artifact_deleted"
   | "artifact_moved"
   | "image_results"
+  // Phase 6 — MODEL-GENERATED image output.
+  //
+  // Distinct from "image_results" (SEARCH results — external URLs
+  // rendered via /api/search/image-proxy) and from "artifact_created"
+  // (workspace files the agent wrote). This event describes a NEW
+  // image the MODEL produced during this response.
+  //
+  // Delivered on the SSE stream BEFORE the FINAL event, so the
+  // frontend renders each image the moment it is available — not at
+  // the end of the run.
+  //
+  // Payload shape (see ``ImageOutputPayload`` in the backend):
+  //   image_id, file_id, artifact_id, mime_type, width, height,
+  //   size_bytes, sha256, position, url, provider, model,
+  //   inline, data_base64, metadata
+  | "image_output"
   | "delegation_requested"
   | "approval_required"
   | "approval_resolved"
@@ -93,6 +109,87 @@ export interface ImageResultsPayload {
   count: number;
   latency_ms: number;
   estimated_cost_usd: number;
+}
+
+// ===========================================================================
+// Generated Images (Phase 6 — MODEL OUTPUT)
+// ===========================================================================
+//
+// One entry per image the model produced. Populated from TWO sources:
+//
+//   1. The "image_output" SSE event, AS IT ARRIVES during the run —
+//      the image renders live in the active turn.
+//
+//   2. The "generated_images" field on a persisted turn inside
+//      session.json (loaded by ChatContainer when restoring history) —
+//      the image re-renders after a page refresh.
+//
+// Both sources use the SAME shape. The backend guarantees they agree
+// (chat_dispatch.py / agent_post_run.py populate session.json from the
+// same LLMOutputPart that fed the SSE event).
+//
+// Rendering rules (see GeneratedImageCard.tsx):
+//   * Always prefer `file_id` for the source URL: derive
+//     `/api/generated-media/{file_id}` when `url` is absent. This
+//     makes the image survive an endpoint rollout where the backend
+//     emits the URL but the route is not yet mounted.
+//   * When `inline === true` and `data_base64` is present, use the
+//     data URI directly. Such images live for the CURRENT tab only —
+//     they have no `file_id`, so a refresh loses them.
+//   * `image_id` is the stable React key; `file_id` is the disk
+//     lookup key. Today they are equal, but the split is intentional:
+//     a future dedup layer may key `image_id` by sha256 and let
+//     multiple files share the same content hash.
+export interface GeneratedImage {
+  /** Stable identifier — safe as a React key. */
+  image_id: string;
+  /** Disk-lookup key — used to build the /api/generated-media/{file_id} URL. */
+  file_id: string;
+  /** Optional artifact system id (Project mode only). */
+  artifact_id?: string | null;
+
+  /** Authoritative MIME type (from magic bytes, not provider claim). */
+  mime_type: string;
+
+  /** Pixel dimensions, when known. Used to reserve layout space. */
+  width?: number | null;
+  height?: number | null;
+
+  /** Persisted file size, when available. Displayed in the lightbox. */
+  size_bytes?: number | null;
+
+  /** Content hash. Used for deduplication across SSE replays. */
+  sha256?: string | null;
+
+  /** 1-based ordinal within the response ("image 1 of N"). */
+  position?: number | null;
+
+  /** Internal URL when the backend emitted one (defaults to derived path). */
+  url?: string | null;
+
+  /** Provider that produced the image. Diagnostic and UI hints. */
+  provider?: string | null;
+  /** Model that produced the image. Diagnostic and UI hints. */
+  model?: string | null;
+
+  /**
+   * True when the image could not be persisted (SQLite lock, disk
+   * full, permission error). In this case `data_base64` carries the
+   * bytes and the image is only visible in the CURRENT tab — a page
+   * refresh will not restore it. See the degradation note on
+   * `ImageOutputPayload` in the backend.
+   */
+  inline?: boolean;
+
+  /**
+   * Base64-encoded bytes. Populated ONLY when `inline === true` AND
+   * the backend managed to encode them. Consumers MUST treat this as
+   * a data URI payload, not as a file path.
+   */
+  data_base64?: string | null;
+
+  /** Free-form provider metadata. Never binary. */
+  metadata?: Record<string, unknown>;
 }
 
 /**
@@ -285,6 +382,25 @@ export interface RunState {
   droppedEvents: number;
   lastSequence: number;
   seenEventIds: string[];
+  /**
+   * MODEL-GENERATED images emitted by this run (Phase 6).
+   *
+   * Populated incrementally as "image_output" SSE events arrive.
+   * Preserved across retries — a retry does NOT clear this list
+   * (contrast with `finalAnswer`, which IS cleared on a retry reset
+   * because it represents the current attempt's streamed text; the
+   * image list is the run's cumulative output).
+   *
+   * Ordering: entries are appended in arrival order. The backend
+   * emits one IMAGE_OUTPUT per image, in position order, so arrival
+   * order matches "image 1, image 2, ...". The `position` field on
+   * each entry is a belt-and-suspenders hint for consumers that
+   * reorder by intent.
+   *
+   * Deduplication: the reducer MUST dedupe by `image_id` — SSE can
+   * replay events after a reconnect.
+   */
+  generatedImages: GeneratedImage[];
 }
 
 export interface SSEEnvelope {

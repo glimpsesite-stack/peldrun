@@ -18,6 +18,7 @@ import type {
   TokenUsage,
   UsageMetrics,
 } from "../types";
+import type { GeneratedImage } from "@/lib/types";
 
 // [Phase F.3] SSE connection ownership moved to the shared
 // runStreamManager (see lib/run-stream-manager.ts). This hook no
@@ -89,6 +90,19 @@ interface UseSseStreamParams {
   >;
   setPendingApprovals: React.Dispatch<
     React.SetStateAction<Record<string, DelegationApprovalRequest>>
+  >;
+  /**
+   * Setter for MODEL-GENERATED images emitted by this run (Phase 6).
+   *
+   * Each `image_output` SSE event appends one entry. Deduplication
+   * by ``image_id`` is performed inside the handler so SSE replay
+   * (e.g. after a reconnect) cannot produce duplicates.
+   *
+   * Optional so pre-Phase-6 call sites remain unaffected — when
+   * omitted, image_output events are silently dropped.
+   */
+  setActiveGeneratedImages?: React.Dispatch<
+    React.SetStateAction<GeneratedImage[]>
   >;
   /**
    * [CHAT-REASONING] Dedicated reasoning-text setter for Chat mode.
@@ -1253,6 +1267,122 @@ export function useSseStream(params: UseSseStreamParams) {
             } via ${provider}`
           );
         }
+      } else if (eventType === "image_output") {
+        // ==========================================================
+        // MODEL-GENERATED image output (Phase 6)
+        // ==========================================================
+        //
+        // The backend emits one IMAGE_OUTPUT event per generated
+        // image, typically BEFORE the FINAL event. Two possible
+        // payload shapes:
+        //
+        //   * Reference:  { image_id, file_id, url, mime_type,
+        //                   width, height, ... , inline: false }
+        //   * Degraded:   { image_id, inline: true, data_base64,
+        //                   mime_type, ... }
+        //
+        // The reducer (stream-reducer.ts) has already appended this
+        // entry to ``RunState.generatedImages`` in the store. This
+        // handler mirrors the same event into ChatContainer's LOCAL
+        // React state so the UI re-renders immediately — the store
+        // updates alone do not trigger a re-render for consumers
+        // that read local state (which ChatThread does).
+        //
+        // Deduplication by ``image_id`` protects against SSE replay
+        // after a reconnect (the reducer dedupes at the store level;
+        // local state needs its own guard because the same event can
+        // reach both paths independently).
+        if (!ctx.setActiveGeneratedImages) return;
+
+        const imgData = payload.data || {};
+        const imageId = String(
+          imgData.image_id || imgData.file_id || ""
+        );
+        if (!imageId) return;
+
+        const fileId = String(imgData.file_id || imageId);
+        const isInline = Boolean(imgData.inline);
+
+        const nextImage: GeneratedImage = {
+          image_id: imageId,
+          file_id: fileId,
+          artifact_id:
+            typeof imgData.artifact_id === "string"
+              ? imgData.artifact_id
+              : null,
+          mime_type:
+            typeof imgData.mime_type === "string"
+              ? imgData.mime_type
+              : "application/octet-stream",
+          width:
+            typeof imgData.width === "number" ? imgData.width : null,
+          height:
+            typeof imgData.height === "number" ? imgData.height : null,
+          size_bytes:
+            typeof imgData.size_bytes === "number"
+              ? imgData.size_bytes
+              : null,
+          sha256:
+            typeof imgData.sha256 === "string" ? imgData.sha256 : null,
+          position:
+            typeof imgData.position === "number"
+              ? imgData.position
+              : null,
+          url:
+            typeof imgData.url === "string" ? imgData.url : null,
+          provider:
+            typeof imgData.provider === "string"
+              ? imgData.provider
+              : null,
+          model:
+            typeof imgData.model === "string" ? imgData.model : null,
+          inline: isInline,
+          data_base64:
+            typeof imgData.data_base64 === "string"
+              ? imgData.data_base64
+              : null,
+          metadata:
+            imgData.metadata && typeof imgData.metadata === "object"
+              ? (imgData.metadata as Record<string, unknown>)
+              : {},
+        };
+
+        ctx.setActiveGeneratedImages((prev) =>
+          prev.some((i) => i.image_id === imageId)
+            ? prev
+            : [...prev, nextImage],
+        );
+
+        // [Phase 6] Notify any passive listener that a NEW generated
+        // image is now available. `artifacts-tab.tsx` listens for
+        // this event to trigger an immediate refresh of its grid,
+        // rather than waiting for the 3s poll tick. The event is
+        // also useful for future consumers (e.g. a global toast).
+        //
+        // A single event firing per image is correct — the artifacts
+        // tab's fetch is cheap (one SQLite query) and idempotent.
+        if (typeof window !== "undefined") {
+          try {
+            window.dispatchEvent(
+              new CustomEvent("peldrun:generated-image-created", {
+                detail: {
+                  image_id: imageId,
+                  file_id: fileId,
+                  url: nextImage.url,
+                  mime_type: nextImage.mime_type,
+                  chatId: ctx.activeChatIdRef.current,
+                  jobId,
+                },
+              }),
+            );
+          } catch {
+            /* non-fatal — the polling fallback still fires every 3s */
+          }
+        }
+
+        logEntry(
+          `[${logTimestamp}] [IMAGE_OUTPUT] ${fileId || imageId}`,
+        );
       } else if (eventType === "error") {
         // Flush pending chunks so the user sees the last output
         // before the error card renders.

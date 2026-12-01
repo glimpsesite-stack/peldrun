@@ -66,6 +66,7 @@ See also
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import time
@@ -79,6 +80,10 @@ from peldrun.llm.client import (
     TokenUsage,
     ToolCall,
     UsageSource,
+)
+from peldrun.llm.output_media import (
+    LLMOutputPart,
+    detect_image_mime,
 )
 from peldrun.llm.contracts import (
     AdapterFeatures,
@@ -1023,11 +1028,33 @@ class OpenAINativeAdapter:
               - ``{"type": "reasoning", "summary": [...]}``
               - ``{"type": "message", "content": [{"type": "output_text", "text": "..."}]}``
               - ``{"type": "function_call", "name": ..., "arguments": "...", "call_id": "..."}``
+              - ``{"type": "image_generation_call", "result": "<base64>", ...}``
+
+        Image handling
+        --------------
+        ``image_generation_call`` items are extracted into
+        ``LLMResponse.output_parts`` as ordered ``LLMOutputPart``
+        entries, INTERLEAVED with text from ``message`` items. The
+        accumulator-style ordering means a response shaped as
+        "text1, image1, text2" yields exactly three parts in that
+        order.
+
+        When NO image items are present, ``output_parts`` stays EMPTY
+        — preserving the pre-Phase-1 behavior for text-only OpenAI
+        responses. ``content`` is always set to the concatenated text
+        of every ``output_text`` part, regardless of images, so legacy
+        consumers continue to work unchanged.
         """
         content_parts: List[str] = []
         reasoning_parts: List[str] = []
         tool_calls: List[ToolCall] = []
         finish_reason: Optional[str] = None
+
+        # Ordered (kind, payload) accumulator for output_parts.
+        # ``kind`` is "text" or "image". Only built if at least one
+        # valid image is extracted (see ``has_image`` below).
+        ordered_pieces: List[tuple[str, Any]] = []
+        has_image = False
 
         output = getattr(response, "output", None) or []
         for item in output:
@@ -1038,6 +1065,7 @@ class OpenAINativeAdapter:
                         txt = getattr(part, "text", None)
                         if isinstance(txt, str) and txt:
                             content_parts.append(txt)
+                            ordered_pieces.append(("text", txt))
             elif item_type == "reasoning":
                 for summary_item in getattr(item, "summary", None) or []:
                     txt = getattr(summary_item, "text", None)
@@ -1063,6 +1091,15 @@ class OpenAINativeAdapter:
                         type="function",
                     )
                 )
+            elif item_type == "image_generation_call":
+                image_part = _extract_image_from_response_item(
+                    item,
+                    provider=self.provider_id,
+                    model=model,
+                )
+                if image_part is not None:
+                    has_image = True
+                    ordered_pieces.append(("image", image_part))
 
         # Finish reason — Responses reports it on the top-level response
         # as ``status`` (``"completed"``, ``"incomplete"``, etc.).
@@ -1079,6 +1116,36 @@ class OpenAINativeAdapter:
         )
         content_text = "".join(content_parts)
 
+        # ------------------------------------------------------------------
+        # Multimodal output assembly.
+        #
+        # Text-only responses leave ``output_parts`` EMPTY (matching
+        # the StreamNormalizer accumulator's behavior). When at least
+        # one valid image was extracted, consecutive text fragments
+        # are coalesced into single text parts at image boundaries so
+        # the resulting list has minimal fragmentation.
+        # ------------------------------------------------------------------
+        output_parts: List[LLMOutputPart] = []
+        if has_image:
+            text_buffer: List[str] = []
+
+            def _flush_text() -> None:
+                if text_buffer:
+                    joined = "".join(text_buffer)
+                    if joined:
+                        output_parts.append(
+                            LLMOutputPart.text_part(joined)
+                        )
+                    text_buffer.clear()
+
+            for kind, payload in ordered_pieces:
+                if kind == "text":
+                    text_buffer.append(payload)
+                else:  # image
+                    _flush_text()
+                    output_parts.append(payload)
+            _flush_text()
+
         return LLMResponse(
             content=content_text,
             reasoning=reasoning_text,
@@ -1089,6 +1156,7 @@ class OpenAINativeAdapter:
             usage=_convert_responses_usage(getattr(response, "usage", None)),
             model=getattr(response, "model", model),
             raw=response,
+            output_parts=output_parts,
         )
 
     async def _stream_responses(
@@ -1100,12 +1168,30 @@ class OpenAINativeAdapter:
         OpenAI's Responses streaming emits a fine-grained event stream.
         We map the events that carry user-visible data:
 
-            ``response.output_text.delta``           → CONTENT_DELTA
-            ``response.reasoning_summary_text.delta`` → REASONING_DELTA
-            ``response.output_item.added`` (function) → TOOL_CALL_START
+            ``response.output_text.delta``             → CONTENT_DELTA
+            ``response.reasoning_summary_text.delta``  → REASONING_DELTA
+            ``response.output_item.added`` (function)  → TOOL_CALL_START
             ``response.function_call_arguments.delta`` → TOOL_CALL_DELTA
-            ``response.output_item.done`` (function)  → TOOL_CALL_COMPLETE
-            ``response.completed``                    → USAGE_UPDATE + MESSAGE_COMPLETE
+            ``response.output_item.done`` (function)   → TOOL_CALL_COMPLETE
+            ``response.output_item.done`` (image)      → IMAGE_OUTPUT
+            ``response.completed``                     → USAGE_UPDATE + MESSAGE_COMPLETE
+
+        Image emission timing
+        ---------------------
+        Images are emitted ONLY on the terminal ``response.output_item.done``
+        event, once the item's ``result`` field carries the fully-formed
+        base64 payload. The intermediate
+        ``response.image_generation_call.partial_image`` events are
+        deliberately ignored: the plan forbids attempting to render
+        base64 while the image is still being composed, and the partial
+        bytes would force a wasteful re-decode on every partial update.
+
+        Each ``IMAGE_OUTPUT`` event carries raw bytes via the
+        ``image_data`` field. The StreamNormalizer is responsible for
+        converting them to an ``LLMOutputPart`` and (in a later phase)
+        persisting them before forwarding to SSE. Sending them here
+        with ``image_data`` set — not ``image_file_id`` — is the
+        correct contract for an adapter that has no storage access.
         """
         kwargs = self._build_responses_kwargs(compiled)
         kwargs["stream"] = True
@@ -1133,6 +1219,11 @@ class OpenAINativeAdapter:
         # success. Identical concern to the Chat Completions path
         # above, different wire format.
         saw_terminal_marker: bool = False
+        # 1-based ordinal position for IMAGE_OUTPUT events. Used by
+        # the frontend to label images ("image 1 of 3") without
+        # counting downstream. Reset per stream since each stream is
+        # an independent response.
+        image_counter: int = 0
 
         try:
             async for event in stream:
@@ -1196,27 +1287,76 @@ class OpenAINativeAdapter:
 
                 elif event_type == "response.output_item.done":
                     item = getattr(event, "item", None)
-                    if item is not None and getattr(item, "type", None) == "function_call":
-                        call_id = getattr(item, "call_id", None) or getattr(item, "id", "")
-                        if call_id in active_tools:
-                            raw_args = active_tools[call_id]["arguments"]
-                            parsed_args: Any
-                            if isinstance(raw_args, str) and raw_args:
-                                try:
-                                    parsed_args = json.loads(raw_args)
-                                except Exception:
-                                    parsed_args = {"raw": raw_args}
-                            else:
-                                parsed_args = {}
-                            seq += 1
-                            yield LLMStreamEvent(
-                                type=StreamEventType.TOOL_CALL_COMPLETE,
-                                tool_call_id=call_id,
-                                tool_name=active_tools[call_id]["name"],
-                                tool_arguments_complete=parsed_args,
-                                sequence=seq,
+                    if item is not None:
+                        _done_type = getattr(item, "type", None)
+                        if _done_type == "function_call":
+                            call_id = (
+                                getattr(item, "call_id", None)
+                                or getattr(item, "id", "")
                             )
-                            del active_tools[call_id]
+                            if call_id in active_tools:
+                                raw_args = active_tools[call_id]["arguments"]
+                                parsed_args: Any
+                                if isinstance(raw_args, str) and raw_args:
+                                    try:
+                                        parsed_args = json.loads(raw_args)
+                                    except Exception:
+                                        parsed_args = {"raw": raw_args}
+                                else:
+                                    parsed_args = {}
+                                seq += 1
+                                yield LLMStreamEvent(
+                                    type=StreamEventType.TOOL_CALL_COMPLETE,
+                                    tool_call_id=call_id,
+                                    tool_name=active_tools[call_id]["name"],
+                                    tool_arguments_complete=parsed_args,
+                                    sequence=seq,
+                                )
+                                del active_tools[call_id]
+                        elif _done_type == "image_generation_call":
+                            # Extract the completed image. The result
+                            # field is populated only on the terminal
+                            # output_item.done event; partial-image
+                            # events are ignored.
+                            image_part = _extract_image_from_response_item(
+                                item,
+                                provider=self.provider_id,
+                                model=compiled.model,
+                            )
+                            if image_part is not None:
+                                image_counter += 1
+                                # Attach the 1-based position so the
+                                # frontend can label images without
+                                # counting them itself.
+                                image_part.position = image_counter
+                                seq += 1
+                                # Emit via ``image_data`` (raw bytes).
+                                # The adapter has no persistence
+                                # access; the StreamNormalizer is the
+                                # correct layer to persist and then
+                                # forward a reference-bearing event.
+                                #
+                                # NOTE: ``image_part.data`` is set but
+                                # we deliberately pass it via
+                                # ``image_data`` (the wire contract
+                                # field) rather than attempting to
+                                # stash the runtime dataclass on the
+                                # pydantic event — the event must stay
+                                # serializable end-to-end.
+                                yield LLMStreamEvent(
+                                    type=StreamEventType.IMAGE_OUTPUT,
+                                    image_data=image_part.data,
+                                    image_mime_type=image_part.mime_type,
+                                    image_position=image_part.position,
+                                    image_sha256=image_part.sha256,
+                                    image_width=image_part.width,
+                                    image_height=image_part.height,
+                                    image_size_bytes=image_part.size_bytes,
+                                    provider_metadata=dict(
+                                        image_part.metadata or {}
+                                    ),
+                                    sequence=seq,
+                                )
 
                 elif event_type == "response.completed":
                     response_obj = getattr(event, "response", None)
@@ -1329,6 +1469,117 @@ class OpenAINativeAdapter:
             usage=captured_usage,
             sequence=seq,
         )
+
+
+# ---------------------------------------------------------------------------
+# Image extraction helpers (Phase 2 — Unified Output Contract)
+# ---------------------------------------------------------------------------
+
+
+def _extract_image_from_response_item(
+    item: Any,
+    *,
+    provider: str,
+    model: str,
+) -> Optional[LLMOutputPart]:
+    """
+    Extract a generated image from an OpenAI Responses API
+    ``image_generation_call`` item.
+
+    The item carries the final image as a base64 string in ``result``
+    once its ``status`` reaches ``"completed"``. Partial-image events
+    (``response.image_generation_call.partial_image``) are NOT handled
+    here — those carry an intermediate state that is discarded per the
+    plan's "do not display base64 while the image is being composed".
+
+    Returns ``None`` when:
+      * The item is not an ``image_generation_call``.
+      * The ``result`` field is missing or empty.
+      * The base64 payload fails to decode.
+      * The decoded bytes fail ``LLMOutputPart.image_part_from_bytes``
+        validation (too small, too large, unrecognized format).
+
+    In every failure case a warning is logged so provider bugs surface
+    in diagnostics without breaking the turn.
+
+    Parameters
+    ----------
+    item
+        A single item from ``response.output`` (non-streaming) or the
+        ``item`` field of a ``response.output_item.done`` event
+        (streaming). May be a Pydantic SDK object or a plain dict
+        (proxies and test doubles).
+    provider / model
+        Identity for the resulting part's ``metadata``. Useful for
+        diagnostics and — later — accounting.
+    """
+    # Defensive: accept both SDK objects and plain dicts.
+    item_type = (
+        item.get("type") if isinstance(item, dict) else getattr(item, "type", None)
+    )
+    if item_type != "image_generation_call":
+        return None
+
+    raw_result = (
+        item.get("result") if isinstance(item, dict) else getattr(item, "result", None)
+    )
+    if not isinstance(raw_result, str) or not raw_result:
+        logger.debug(
+            "image_generation_call without result field "
+            "(model=%s, status=%s)",
+            model,
+            (
+                item.get("status")
+                if isinstance(item, dict)
+                else getattr(item, "status", None)
+            ),
+        )
+        return None
+
+    # Base64-decode.
+    try:
+        image_bytes = base64.b64decode(raw_result, validate=False)
+    except Exception as exc:
+        logger.warning(
+            "Failed to base64-decode image_generation_call result "
+            "(model=%s, %d chars): %s",
+            model,
+            len(raw_result),
+            exc,
+        )
+        return None
+
+    # MIME detection — OpenAI emits PNG by default, but be honest:
+    # trust the bytes, not the documented default.
+    detected_mime = detect_image_mime(image_bytes) or "image/png"
+
+    # Build the output part. ``image_part_from_bytes`` computes sha256
+    # and image dimensions, and raises ValueError on payloads that are
+    # obviously not images (too small / too large). Any such failure is
+    # a provider anomaly, not a caller error — log and skip.
+    try:
+        return LLMOutputPart.image_part_from_bytes(
+            data=image_bytes,
+            mime_type=detected_mime,
+            metadata={
+                "provider": provider,
+                "model": model,
+                "revised_prompt": (
+                    item.get("revised_prompt")
+                    if isinstance(item, dict)
+                    else getattr(item, "revised_prompt", None)
+                ),
+            },
+        )
+    except (ValueError, TypeError) as exc:
+        logger.warning(
+            "Rejected image_generation_call result: %s "
+            "(model=%s, %d bytes after decode)",
+            exc,
+            model,
+            len(image_bytes),
+        )
+        return None
 
 
 # ---------------------------------------------------------------------------

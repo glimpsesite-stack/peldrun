@@ -3,7 +3,11 @@
  */
 
 import type { StepEvent } from "../chat-timeline";
-import type { ChildRunState, DelegationApprovalRequest } from "@/lib/types";
+import type {
+  ChildRunState,
+  DelegationApprovalRequest,
+  GeneratedImage,
+} from "@/lib/types";
 
 export interface AttachedUserFile {
   name: string;
@@ -82,6 +86,29 @@ export interface ChatTurn {
   tokensUsed?: { input: number; output: number; total: number };
   producedFiles?: { name: string; path: string }[];
   attachedFiles?: AttachedUserFile[];
+  /**
+   * MODEL-GENERATED image references for this turn (Phase 6).
+   *
+   * Populated from THREE sources, all agreeing on the same shape:
+   *
+   *   1. Live streaming — accumulated in ChatContainer's
+   *      `activeGeneratedImages` from IMAGE_OUTPUT SSE events, then
+   *      copied here when the turn is archived into `historyTurns`.
+   *
+   *   2. Historical load — read from ``session.json``'s
+   *      ``turn.generated_images`` when a chat is re-opened (see
+   *      ``use-job-details.ts``'s hydration path).
+   *
+   *   3. Manual import — never, unless a future migration backfills
+   *      pre-Phase-6 turns. Absent field is safe: the renderer treats
+   *      ``undefined`` as "no images".
+   *
+   * Reference-only: entries MUST have ``file_id`` set. Inline
+   * degradation-path images (where persistence failed) are intentionally
+   * NOT archived — they are visible live but lost on refresh, as
+   * documented in the backend ``ImageOutputPayload``.
+   */
+  generatedImages?: GeneratedImage[];
   model?: string;
   /**
    * Provider that produced this turn.
@@ -201,6 +228,17 @@ export interface ChatThreadProps {
   tokensPerSecond?: number | null;
   activeChildRuns?: Record<string, ChildRunState>;
   pendingApprovals?: Record<string, DelegationApprovalRequest>;
+  /**
+   * MODEL-GENERATED images for the CURRENT turn (Phase 6).
+   *
+   * Accumulated live during the run from IMAGE_OUTPUT SSE events.
+   * Rendered below the deliverable text as a grid. Historical turns
+   * carry their own copy via ``ChatTurn.generatedImages``.
+   *
+   * Empty array (or undefined) is the common case — most turns do
+   * not invoke image generation.
+   */
+  activeGeneratedImages?: GeneratedImage[];
   onApproveDelegation?: (approvalId: string, editedInstruction?: string) => Promise<void>;
   onRejectDelegation?: (approvalId: string) => Promise<void>;
   onCancelSubtask?: (childRunId: string) => Promise<void>;

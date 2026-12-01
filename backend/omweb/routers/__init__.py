@@ -54,6 +54,7 @@ from typing import Any, TYPE_CHECKING
 __all__ = [
     "config_rtr",
     "files",
+    "generated_media_rtr",
     "mcp",
     "mcp_auth",
     "resource_monitor",
@@ -72,6 +73,7 @@ if TYPE_CHECKING:  # pragma: no cover - type-checker hint only
     from . import (  # noqa: F401
         config_rtr,
         files,
+        generated_media_rtr,
         mcp,
         mcp_auth,
         resource_monitor,

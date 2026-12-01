@@ -112,9 +112,27 @@ class _ToolCallAgentBridge:
         self,
         adapter: Any,
         base_request: LLMRequest,
+        on_image_persist: Optional[Callable[[Any], Awaitable[Any]]] = None,
     ) -> None:
         self._adapter = adapter
         self._base_request = base_request
+        # ------------------------------------------------------------------
+        # Persistence callback for generated images (Phase 3).
+        #
+        # When provided, this is passed through to
+        # ``collect_response`` so the StreamNormalizer persists every
+        # inline image to disk BEFORE the response reaches the agent.
+        # The callback receives an ``LLMOutputPart`` with ``data`` set
+        # and returns an ``LLMOutputPart`` with ``file_id`` set (see
+        # ``GeneratedMediaStorage.persist_image``).
+        #
+        # ``None`` means persistence is disabled for this run (storage
+        # initialisation failed, or the caller explicitly opted out).
+        # In that case Phase 2 behavior applies — images stay inline
+        # in ``LLMResponse.output_parts`` and are not retrievable
+        # after a restart.
+        # ------------------------------------------------------------------
+        self._on_image_persist = on_image_persist
         # Expose a subset of the legacy attributes for any consumer
         # (ToolCallAgent internals, diagnostics) that reads them.
         self.profile = getattr(adapter, "profile", None)
@@ -247,6 +265,12 @@ class _ToolCallAgentBridge:
         # TOOL_CALL_STARTING event so the frontend can show a
         # "preparing <tool_name>…" placeholder during the wait.
         on_tool_call_start = kwargs.pop("on_tool_call_start", None)
+        # [Phase 4] Image-output callback. Fired by the
+        # StreamNormalizer once per generated image (after Phase 3
+        # persistence, when configured). ToolCallAgent converts each
+        # invocation into an EventType.IMAGE_OUTPUT event so the
+        # frontend can render the image the moment it is available.
+        on_image_output = kwargs.pop("on_image_output", None)
         # ``stream`` is used by AsyncLLMClient historically. Strip it
         # here because streaming is chosen by the presence of callbacks.
         kwargs.pop("stream", None)
@@ -270,9 +294,96 @@ class _ToolCallAgentBridge:
                 on_chunk=on_chunk,
                 on_thought_chunk=on_thought_chunk,
                 on_tool_call_start=on_tool_call_start,
+                # Phase 3 persistence: forward the per-run callback so
+                # the StreamNormalizer commits inline images to disk
+                # before they reach the agent. When ``None``, the
+                # normalizer preserves Phase 2 behavior (inline bytes).
+                on_image_persist=self._on_image_persist,
+                # Phase 4: forward the caller's image-output callback
+                # so each persisted (or inline-fallback) image is
+                # surfaced to the agent as it arrives. ``None``
+                # disables emission — the run still works, but images
+                # remain only in ``LLMResponse.output_parts`` with no
+                # streaming notification to the UI.
+                on_image_output=on_image_output,
             )
 
-        return await self._adapter.generate(request)
+        # ------------------------------------------------------------------
+        # Non-streaming path.
+        #
+        # The adapter's ``generate()`` method does not accept callbacks
+        # — it returns the fully-assembled ``LLMResponse``. When the
+        # caller supplied image-output or persist callbacks, we must
+        # invoke them AFTER the fact so the non-streaming path
+        # produces the same observable behavior as the streaming one.
+        #
+        # This branch is rarely hit in agent mode (``ToolCallAgent``
+        # always provides streaming callbacks), but direct callers —
+        # ad-hoc scripts, tests, provider probes — may use it. Getting
+        # the contract right here prevents "images work in streaming
+        # mode but disappear in non-streaming mode" surprises.
+        #
+        # Failure of either callback is logged and swallowed. The
+        # agent's final response (``response.content`` +
+        # ``response.tool_calls``) is unaffected — the image is an
+        # additional signal, never a replacement.
+        # ------------------------------------------------------------------
+        response = await self._adapter.generate(request)
+
+        if response.output_parts and (
+            on_image_output is not None
+            or self._on_image_persist is not None
+        ):
+            for idx, part in enumerate(response.output_parts):
+                if not part.is_image():
+                    continue
+
+                # Phase 3 persistence (non-streaming path).
+                if (
+                    self._on_image_persist is not None
+                    and part.data is not None
+                ):
+                    try:
+                        persisted = self._on_image_persist(part)
+                        if asyncio.iscoroutine(persisted):
+                            persisted = await persisted
+                        if (
+                            persisted is not None
+                            and persisted.data is None
+                            and persisted.file_id
+                        ):
+                            response.output_parts[idx] = persisted
+                            part = persisted
+                        else:
+                            logger.warning(
+                                "Non-streaming persist returned an "
+                                "invalid part for index %d. Falling "
+                                "back to inline bytes.",
+                                idx,
+                            )
+                    except Exception as persist_err:
+                        logger.warning(
+                            "Non-streaming image persistence failed "
+                            "for index %d: %s",
+                            idx,
+                            persist_err,
+                        )
+
+                # Phase 4 image-output notification.
+                if on_image_output is not None:
+                    try:
+                        result = on_image_output(part)
+                        if asyncio.iscoroutine(result):
+                            await result
+                    except Exception as emit_err:
+                        logger.debug(
+                            "Non-streaming on_image_output callback "
+                            "error for index %d: %s",
+                            idx,
+                            emit_err,
+                        )
+
+        return response
 
     async def chat_completion(self, *args: Any, **kwargs: Any) -> LLMResponse:
         return await self.generate(*args, **kwargs)
@@ -793,9 +904,93 @@ class CoreRuntimeExecutor:
                 delegation_depth=delegation_depth,
             )
 
+        # ------------------------------------------------------------------
+        # Phase 3 — Generated Media Storage.
+        #
+        # Build a per-run storage backend so that inline images produced
+        # by the model are persisted to ``{workspace_root}/generated_images``
+        # and registered with the artifact system BEFORE they reach any
+        # downstream consumer (SSE, session.json, agent state).
+        #
+        # Design choices
+        # --------------
+        # * Lazy imports — ``peldrun.llm.generated_media_storage`` and
+        #   ``peldrun.artifacts.manager`` are imported INSIDE this
+        #   function so that ``executor.py`` does not pay the cost on
+        #   every import and so that a bug in either module cannot
+        #   prevent the executor from importing at all. A failure to
+        #   build the storage is downgraded to a warning; the run
+        #   proceeds with Phase 2 behavior (inline images, no
+        #   post-restart retrieval).
+        #
+        # * No ``snapshot_baseline()`` — the baseline scan walks the
+        #   entire workspace twice and SHA-256s every file, which is
+        #   expensive on large workspaces. We only need
+        #   ``arecord_mutation``, which reads its state from the
+        #   SQLite manifest during ``ArtifactManager.__init__``
+        #   (``_restore_from_store``). Skipping ``snapshot_baseline``
+        #   leaves the manifest intact and avoids a redundant scan.
+        #
+        # * Reuse not enforced — the run does not currently own a
+        #   single ``ArtifactManager`` instance for the whole run (the
+        #   ``ToolRegistry`` constructs per-tool managers). Using a
+        #   fresh instance here matches the existing pattern; SQLite
+        #   writes are transactional, so cross-instance concurrency is
+        #   safe. A future refinement could pass the same manager via
+        #   ``request.metadata["artifact_manager"]`` to avoid
+        #   revision-counter races — deferred until the tool layer
+        #   exposes that field.
+        # ------------------------------------------------------------------
+        _on_image_persist: Optional[Callable[[Any], Awaitable[Any]]] = None
+        try:
+            from pathlib import Path as _Path
+            from peldrun.artifacts.manager import (
+                ArtifactManager as _ArtifactManager,
+            )
+            from peldrun.llm.generated_media_storage import (
+                build_media_storage as _build_media_storage,
+            )
+
+            _media_workspace_id = chat_id or run_id_str
+            _media_artifact_mgr = _ArtifactManager(
+                workspace_root=ws_root,
+                workspace_id=_media_workspace_id,
+                chat_id=chat_id,
+            )
+            _media_storage = _build_media_storage(
+                workspace_root=_Path(ws_root),
+                workspace_id=_media_workspace_id,
+                chat_id=chat_id,
+                project_id=project_id,
+                run_id=run_id_str,
+                job_id=job_id,
+                provider=provider_name,
+                model=model_name,
+                artifact_manager=_media_artifact_mgr,
+            )
+            _on_image_persist = _media_storage.persist_image
+            logger.debug(
+                "Generated media storage initialized for run %s "
+                "(workspace_id=%s, chat_id=%s, project_id=%s)",
+                run_id_str,
+                _media_workspace_id,
+                chat_id,
+                project_id,
+            )
+        except Exception as _media_init_err:
+            logger.warning(
+                "Generated media storage init failed for run %s: %s. "
+                "Generated images will stay inline (not persisted); "
+                "they will NOT be retrievable after a restart.",
+                run_id_str,
+                _media_init_err,
+            )
+            _on_image_persist = None
+
         llm_provider = _ToolCallAgentBridge(
             adapter=adapter,
             base_request=base_llm_request,
+            on_image_persist=_on_image_persist,
         )
 
         original_generate = llm_provider.generate

@@ -22,6 +22,7 @@ import { ChatDeliverable } from "../chat-deliverable";
 import { SubtaskTree } from "../SubtaskTree";
 import { UserMessageBubble } from "./UserMessageBubble";
 import type { ChatTurn } from "./types";
+import { GeneratedImages } from "@/components/chat/GeneratedImages";
 
 export interface HistoricalTurnProps {
   turn: ChatTurn;
@@ -238,6 +239,21 @@ export function HistoricalTurn({
           // archived turn can dispatch new messages.
           onSendPrompt={onSendPrompt}
         />
+      )}
+
+      {/* MODEL-GENERATED images for this historical turn (Phase 6).
+          Rendered as a sibling block AFTER the deliverable — same
+          rationale as ChatThread. Only rendered when the archived
+          turn carries a non-empty `generatedImages` list, which is
+          populated by handleStartTask (live archive) and by the
+          session hydration path (use-job-details.ts).
+
+          Reference-only entries: inline degradation-path images
+          (persistence failed, `inline: true`) are intentionally
+          never archived — they cannot survive a page refresh, and
+          showing them in history would be misleading. */}
+      {turn.generatedImages && turn.generatedImages.length > 0 && (
+        <GeneratedImages images={turn.generatedImages} chatId={chatId} />
       )}
     </div>
   );

@@ -944,6 +944,168 @@ class ChatStorageEngine:
             "freed_mb": round(freed_bytes / (1024 * 1024), 2)
         }
 
+    def append_generated_images_to_last_turn(
+        self,
+        chat_id: str,
+        images: List[Dict[str, Any]],
+    ) -> None:
+        """Stage generated image references on the CURRENT turn.
+
+        [Phase 5 — Generated Images persistence — two-phase design]
+
+        WHY TWO PHASES
+        --------------
+        Previously this method wrote directly into ``last_turn[
+        "generated_images"]``. That created a permanent duplicate in the
+        UI: the live turn is ALSO rendered from the ``image_output`` SSE
+        events (via ``activeGeneratedImages`` in the frontend), so on F5
+        the last turn appeared twice — once as a historical turn (from
+        ``turns[].generated_images``) and once as the current turn
+        (from ``events[].image_output``).
+
+        The correct model is:
+            * live turn          -> images come from events only
+            * historical (past)  -> images come from turns[] only
+
+        This method therefore writes into an INTERNAL staging field
+        ``_pending_generated_images`` which the frontend never reads.
+        The field is promoted to ``generated_images`` by
+        ``enrich_last_turn`` only when the NEXT user message starts —
+        i.e. exactly when the turn becomes truly historical and is no
+        longer being rendered from events.
+
+        Input contract
+        --------------
+        ``images`` is a list of dicts, each shaped like the
+        ``IMAGE_OUTPUT`` SSE payload (reference only — NEVER inline
+        base64). Each entry MUST have at least ``image_id`` and
+        ``file_id``. Extra keys are preserved verbatim, so future
+        additions to the payload (thumbnail_url, revised_prompt, ...)
+        require no change here.
+
+        Idempotency
+        -----------
+        Merges by ``image_id`` against the existing staging list.
+        Repeated calls for the same turn are safe — a duplicate
+        ``image_id`` is silently skipped. This matters for retries
+        after a partial failure (e.g. SSE delivered, session write
+        failed, chat_dispatch retried the whole dispatch).
+
+        Failure semantics
+        -----------------
+        Swallows read/write errors and logs at DEBUG. A session.json
+        write failure MUST NOT fail the chat turn — the current turn
+        already succeeded from the user's perspective (SSE delivered
+        everything live). Only post-refresh display is affected, and
+        even then the ``image_output`` events still carry the image.
+
+        Non-existent session file
+        -------------------------
+        When session.json does not exist yet (should not happen in the
+        normal flow because the chat router creates it before
+        dispatch), this method is a no-op. Creating a partial session
+        here would violate the chat router's ownership of session
+        lifecycle.
+        """
+        if not chat_id or not images:
+            return
+
+        session_file = self.chats_dir / chat_id / "session.json"
+        if not session_file.exists():
+            logger.debug(
+                "append_generated_images_to_last_turn: no session.json "
+                "for chat %s; skipping.",
+                chat_id,
+            )
+            return
+
+        try:
+            session_data = json.loads(
+                session_file.read_text(encoding="utf-8")
+            )
+        except Exception as read_err:
+            logger.debug(
+                "append_generated_images_to_last_turn: failed to read "
+                "session %s: %s",
+                chat_id,
+                read_err,
+            )
+            return
+
+        turns = session_data.get("turns")
+        if not isinstance(turns, list) or not turns:
+            logger.debug(
+                "append_generated_images_to_last_turn: no turns in "
+                "session %s; skipping.",
+                chat_id,
+            )
+            return
+
+        last_turn = turns[-1]
+        if not isinstance(last_turn, dict):
+            logger.debug(
+                "append_generated_images_to_last_turn: last turn in "
+                "session %s is not a dict; skipping.",
+                chat_id,
+            )
+            return
+
+        # Write into the staging field, never into ``generated_images``.
+        # ``generated_images`` is reserved for turns that are truly
+        # historical, so the frontend has exactly one source per turn.
+        existing = last_turn.get("_pending_generated_images")
+        if not isinstance(existing, list):
+            existing = []
+            last_turn["_pending_generated_images"] = existing
+
+        seen_ids = {
+            str(item.get("image_id"))
+            for item in existing
+            if isinstance(item, dict) and item.get("image_id")
+        }
+
+        added = 0
+        for image_ref in images:
+            if not isinstance(image_ref, dict):
+                continue
+            image_id = image_ref.get("image_id")
+            if not image_id or image_id in seen_ids:
+                continue
+            existing.append(image_ref)
+            seen_ids.add(image_id)
+            added += 1
+
+        if added == 0:
+            logger.debug(
+                "append_generated_images_to_last_turn: no new images to "
+                "stage for chat %s (all %d already present).",
+                chat_id,
+                len(images),
+            )
+            return
+
+        try:
+            tmp_path = session_file.with_suffix(".tmp")
+            tmp_path.write_text(
+                json.dumps(session_data, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            tmp_path.replace(session_file)
+            logger.debug(
+                "append_generated_images_to_last_turn: staged %d image(s) "
+                "on chat %s turn %r.",
+                added,
+                chat_id,
+                last_turn.get("id") or last_turn.get("turn_id"),
+            )
+        except Exception as write_err:
+            logger.debug(
+                "append_generated_images_to_last_turn: failed to write "
+                "session %s: %s",
+                chat_id,
+                write_err,
+            )
+
     def get_storage_metrics(self) -> Dict[str, Any]:
         raw_chats = project_manager.list_chats()
         chats = [c for c in raw_chats if isinstance(c, dict)]

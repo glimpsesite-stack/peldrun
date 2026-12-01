@@ -34,6 +34,7 @@ import { LiveStatusIndicator } from "./LiveStatusIndicator";
 import { ChatReasoningPanel } from "./ChatReasoningPanel";
 import { useHumanToolDetection } from "./useHumanToolDetection";
 import type { ChatThreadProps } from "./types";
+import { GeneratedImages } from "@/components/chat/GeneratedImages";
 
 import { ChatOperationCard } from "@/features/source-control/components/ChatOperationCard";
 import { extractOperationFromSteps, filterApprovalSteps } from "./utils";
@@ -101,6 +102,7 @@ export function ChatThread({
   tokensPerSecond,
   activeChildRuns = {},
   pendingApprovals = {},
+  activeGeneratedImages = [],
   onApproveDelegation,
   onRejectDelegation,
   onCancelSubtask,
@@ -442,6 +444,26 @@ export function ChatThread({
             // current turn's deliverable.
             onSendPrompt={onSendPrompt}
           />
+          </ChatRunStateContext.Provider>
+        )}
+
+        {/* MODEL-GENERATED images for the current turn (Phase 6).
+            Rendered as a sibling block AFTER the deliverable text
+            rather than inside it, because ChatDeliverable renders
+            markdown only and mixing rich media into its pipeline
+            would require bespoke parsing. The visual result is the
+            same order ChatGPT / Gemini produce: text first, images
+            below.
+
+            Rendered even when finalResult is empty so that
+            image-only responses (a common output for image-
+            generation models) still show their result. */}
+        {activeGeneratedImages.length > 0 && (
+          <ChatRunStateContext.Provider value={liveRunState}>
+            <GeneratedImages
+              images={activeGeneratedImages}
+              chatId={chatId}
+            />
           </ChatRunStateContext.Provider>
         )}
 
