@@ -1,0 +1,127 @@
+{
+  "id": "delegate_task",
+  "name": "Delegate Task",
+  "display_name": "Delegate Task",
+  "description": "Delegates a self-contained sub-task to a specialist sub-agent (for example 'code_architect', 'deep_researcher' or 'data_scientist') and returns its verified findings. Use it when a sub-task is narrowly scoped to one domain and a specialist can do it better than you. The specialist runs in its own isolated workspace with its own tools and step budget, and cannot delegate further. Always put every fact the specialist needs into 'instruction' and 'context_data': it does NOT see this conversation.",
+  "category": "system",
+  "subcategory": "multi-agent",
+  "tags": ["delegation", "multi-agent", "orchestration", "specialist", "sub-task", "handover", "team-lead"],
+  "capabilities": ["stateful", "workspace_scoped", "filesystem_read", "filesystem_write", "write_side_effects"],
+  "safety_level": "controlled",
+  "is_builtin": true,
+  "is_enabled": true,
+  "read_only": false,
+
+  "author": {
+    "name": "PELDRUN Team",
+    "url": "https://peldrun.ai",
+    "email": "support@peldrun.ai"
+  },
+  "publisher_id": "org.peldrun.official",
+  "trust": "verified",
+  "signature": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+
+  "license": "proprietary",
+  "license_url": "https://peldrun.ai/license",
+
+  "version": "1.0.0",
+  "release_date": "2026-12-01",
+  "stability": "stable",
+  "min_app_version": "2.4.0",
+  "changelog_url": "https://peldrun.ai/tools/delegate_task/changelog",
+
+  "short_description": "Hand a focused sub-task to a specialist sub-agent and receive its verified result.",
+  "store_description": "Built-in multi-agent delegation tool. The Team Lead agent can hand an isolated sub-task to a registered specialist agent. The specialist executes inside its own child workspace under a strict budget (steps, tokens, wall-clock time, number of child runs, parallelism), receives only its own authorized tools, and can never delegate further or terminate the parent run. The result, including any deliverable files, is returned to the delegating agent. The tool is available to the Team Lead agent only and is executed natively by the PELDRUN Core runtime.",
+  "homepage": "https://peldrun.ai/tools/delegate_task",
+  "docs_url": "https://docs.peldrun.ai/tools/delegate_task",
+  "demo_url": null,
+  "screenshots": [],
+  "icon": "delegate_task.svg",
+
+  "pricing": "free",
+  "supported_languages": ["en"],
+  "i18n": {},
+
+  "settings": {
+    "enabled": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "max_steps": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
+        "max_total_tokens": { "type": "integer", "minimum": 1000, "maximum": 1000000, "default": 12000 },
+        "timeout_seconds": { "type": "integer", "minimum": 30, "maximum": 1800, "default": 300 },
+        "max_child_runs": { "type": "integer", "minimum": 1, "maximum": 10, "default": 3 },
+        "max_parallel_children": { "type": "integer", "minimum": 1, "maximum": 4, "default": 2 },
+        "require_approval": { "type": "boolean", "default": false }
+      },
+      "additionalProperties": false
+    },
+    "defaults": {
+      "max_steps": 10,
+      "max_total_tokens": 12000,
+      "timeout_seconds": 300,
+      "max_child_runs": 3,
+      "max_parallel_children": 2,
+      "require_approval": false
+    },
+    "required": []
+  },
+
+  "permissions": ["filesystem:workspace_read", "filesystem:workspace_write"],
+  "network_access": false,
+  "requires_api_key": false,
+  "required_env_vars": [],
+  "sandbox": false,
+  "filesystem_access": "workspace_only",
+  "rate_limit": { "requests": 30, "window_seconds": 60 },
+
+  "timeout_seconds": 1800,
+  "concurrency": 2,
+  "runtime": "builtin",
+  "entry_point": "delegate_task.handler",
+  "dependencies": [],
+
+  "examples": [
+    {
+      "input": {
+        "target_agent": "deep_researcher",
+        "instruction": "Research the three most widely used Python async HTTP clients and compare their connection pooling and HTTP/2 support. Return a concise comparison table with source links."
+      },
+      "output_preview": "Comparison of httpx, aiohttp and niquests with a feature table and 6 source links."
+    },
+    {
+      "input": {
+        "target_agent": "code_architect",
+        "instruction": "Implement a retry decorator with exponential backoff in utils/retry.py and add unit tests in tests/test_retry.py.",
+        "context_data": { "python_version": "3.11", "style": "type-hinted, no third-party dependencies" }
+      },
+      "output_preview": "Created utils/retry.py and tests/test_retry.py; all 5 tests pass."
+    }
+  ],
+  "usage_notes": "Available to the Team Lead agent only; sub-agents cannot delegate. The specialist has NO access to this conversation, so 'instruction' must be fully self-contained and 'context_data' must carry any data it needs. 'target_agent' must be the exact id of an enabled specialist agent. Delegation is bounded by the budget settings (steps, tokens, timeout, child-run count, parallelism); when a limit is reached the tool returns a structured error and the parent should continue on its own or retry with a narrower instruction. Prefer doing small tasks yourself: delegate only focused, domain-specific sub-tasks.",
+
+  "deprecated": false,
+  "deprecation_message": null,
+  "replaces": [],
+  "replaced_by": null,
+
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "target_agent": {
+        "type": "string",
+        "description": "Exact id of the specialist agent that will execute the sub-task (for example 'code_architect', 'deep_researcher' or 'data_scientist')."
+      },
+      "instruction": {
+        "type": "string",
+        "description": "Complete, self-contained objective for the specialist: what to do, the expected output, constraints and acceptance criteria. The specialist cannot see this conversation."
+      },
+      "context_data": {
+        "type": "object",
+        "description": "Optional structured data to inject into the specialist's context (facts, file paths relative to the workspace, parameters, prior findings).",
+        "additionalProperties": true
+      }
+    },
+    "required": ["target_agent", "instruction"]
+  }
+}

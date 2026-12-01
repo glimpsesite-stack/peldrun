@@ -70,6 +70,48 @@ from peldrun.tools.registry import ToolRegistry
 logger = logging.getLogger("peldrun.runtime.executor")
 
 
+def _checkpoint_safe_metadata(metadata: Any) -> Dict[str, Any]:
+    """
+    Return a shallow copy of ``request.metadata`` that is safe to embed in ``ExecutionState``.
+
+    ``ExecutionState`` is snapshotted to JSON on every step (``create_checkpoint``) and
+    persisted for recovery, so every value stored in ``state.metadata`` must be
+    JSON-serializable. ``RunRequest.metadata`` is also the channel through which the Web
+    layer hands live, in-process collaborators to Core (``agent_registry``,
+    ``tool_resolver``, ``resource_monitor_hook``, ...). Those objects must stay on the
+    request, where the executor and the coordinator read them, but must never be copied
+    into the persisted state: a single non-serializable entry makes every checkpoint
+    fail with ``PydanticSerializationError`` and kills the run after its first step.
+
+    Entries are probed individually with the same serializer pydantic uses for
+    ``model_dump(mode="json")``, so anything that would break a checkpoint is dropped
+    and everything else is kept untouched. The request's own dict is never modified.
+    """
+    if not isinstance(metadata, dict):
+        return {}
+
+    # Imported lazily: ``pydantic_core`` always ships with pydantic v2, and this keeps
+    # the module import block unchanged.
+    from pydantic_core import to_jsonable_python
+
+    safe: Dict[str, Any] = {}
+    dropped: List[str] = []
+    for key, value in metadata.items():
+        try:
+            to_jsonable_python(value)
+        except Exception:  # noqa: BLE001 - any serializer failure means "not checkpoint-safe"
+            dropped.append(str(key))
+            continue
+        safe[key] = value
+
+    if dropped:
+        logger.debug(
+            "Excluded non-serializable request metadata keys from run state: %s",
+            sorted(dropped),
+        )
+    return safe
+
+
 # ---------------------------------------------------------------------------
 # ToolCallAgent bridge
 # ---------------------------------------------------------------------------
@@ -612,6 +654,22 @@ class CoreRuntimeExecutor:
                 else NullAgentRegistryPort()
             )
 
+            # [DELEGATION — child tool resolution]
+            # Without a resolver the coordinator falls back to its minimal
+            # built-in tool set (web_search, python_execute, bash,
+            # str_replace_editor, file_saver, file_reader), so a delegated
+            # specialist would lose http_fetch, browser, source control and
+            # MCP tools. The Web layer injects a platform-aware resolver
+            # through ``request.metadata["tool_resolver"]`` (Core must not
+            # import omweb). Any non-callable value is ignored.
+            _child_tool_resolver = (
+                request.metadata.get("tool_resolver")
+                if isinstance(request.metadata, dict)
+                else None
+            )
+            if not callable(_child_tool_resolver):
+                _child_tool_resolver = None
+
             coordinator = MultiAgentCoordinator(
                 parent_emitter=emitter,
                 workspace_root=ws_root,
@@ -620,6 +678,7 @@ class CoreRuntimeExecutor:
                 execute_fn=self.execute,
                 parent_request=request,
                 agent_registry=_agent_registry,
+                tool_resolver=_child_tool_resolver,
             )
             delegate_tool = DelegateTool(
                 coordinator=coordinator,
@@ -1565,7 +1624,10 @@ class CoreRuntimeExecutor:
                     "parent_run_id": parent_run_id,
                     "root_run_id": root_run_id,
                     "delegation_depth": delegation_depth,
-                    "request_metadata": request.metadata,
+                    # Live collaborators injected by the Web layer (agent_registry,
+                    # tool_resolver, ...) stay on ``request.metadata`` but must not be
+                    # copied into the checkpointed state, which is serialized to JSON.
+                    "request_metadata": _checkpoint_safe_metadata(request.metadata),
                     "reasoning_effort": resolved_effort,
                     "context_budget": budget_usage,
                 },

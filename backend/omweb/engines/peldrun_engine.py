@@ -51,12 +51,65 @@ from omweb.projects.project_prompting import (
 from peldrun.context.generative_ui import build_generative_ui_prompt
 from peldrun.context.sidecar import build_context_sidecar
 from peldrun.events.schema import EventType, PeldrunEvent
-from peldrun.runtime.contract import AgentSpec, RunRequest, RunStatus, WorkspaceContext
+from peldrun.runtime.contract import (
+    AgentSpec,
+    DelegationBudget,
+    RunRequest,
+    RunStatus,
+    WorkspaceContext,
+)
 from peldrun.runtime.executor import core_executor
 from peldrun.runtime.pricing_store import NANO_USD_PER_USD
 from peldrun.tools.builtins.human_input import HumanInputRegistry
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Delegation (Team Lead) helpers
+# ---------------------------------------------------------------------------
+
+# Agent identifiers allowed to delegate. Must stay aligned with
+# ``is_lead_agent`` in ``peldrun.runtime.executor.CoreRuntimeExecutor.execute``.
+_DELEGATION_LEAD_AGENT_IDS = frozenset({"peldrun", "lead", "team_lead"})
+
+# ``delegate_task`` tool settings that map 1:1 onto ``DelegationBudget``.
+_DELEGATION_BUDGET_KEYS = (
+    "max_steps",
+    "max_total_tokens",
+    "timeout_seconds",
+    "max_child_runs",
+    "max_parallel_children",
+)
+
+
+def _is_delegation_lead_agent(agent_id: Optional[str]) -> bool:
+    """Return True when ``agent_id`` identifies the Team Lead agent."""
+    return str(agent_id or "").lower().strip() in _DELEGATION_LEAD_AGENT_IDS
+
+
+def _build_delegation_budget(settings: Optional[Dict[str, Any]]) -> DelegationBudget:
+    """
+    Build the child-run budget from the ``delegate_task`` tool settings.
+
+    Unknown or missing keys fall back to ``DelegationBudget`` defaults.
+    Invalid values never abort the run: the safe defaults are used instead.
+    """
+    source = settings if isinstance(settings, dict) else {}
+    raw = {
+        key: source[key]
+        for key in _DELEGATION_BUDGET_KEYS
+        if source.get(key) is not None
+    }
+    try:
+        return DelegationBudget(**raw)
+    except Exception as exc:  # noqa: BLE001 - never abort a run on bad settings
+        logger.warning(
+            "Invalid delegate_task budget settings %r (%s); using defaults.",
+            raw,
+            exc,
+        )
+        return DelegationBudget()
 
 
 # ---------------------------------------------------------------------------
@@ -959,6 +1012,25 @@ class PeldrunEngine(ExecutionEngine):
             if t.get("is_enabled", True) and t.get("enabled", True) is not False
         }
 
+        # ── Team Lead delegation gating ─────────────────────────────
+        # ``delegate_task`` is a Core-native tool: CoreRuntimeExecutor
+        # builds it per run (it needs a live coordinator). The Web layer
+        # only decides WHETHER delegation is active for this run:
+        #   * the agent must be the Team Lead,
+        #   * the user must not have disabled the tool for the agent,
+        #   * the tool must be enabled globally in the tool registry.
+        # When active, the tool id is advertised in AgentSpec.tools; when
+        # not, it is stripped so the LLM is never told about a tool it
+        # cannot call.
+        _delegation_active = (
+            _is_delegation_lead_agent(agent_id)
+            and "delegate_task" not in disabled_tools
+            and "delegate_task" in available_web_tools
+        )
+        requested_tools = [t for t in requested_tools if t != "delegate_task"]
+        if _delegation_active:
+            requested_tools.append("delegate_task")
+
         adapted_core_tools: List[Any] = []
         resolved_tool_ids: List[str] = []
 
@@ -976,7 +1048,7 @@ class PeldrunEngine(ExecutionEngine):
             # 'terminate' and 'file_saver' are Core built-ins; 'mcp' is a
             # discovery marker (not an invokable tool). Do not inject custom
             # executors for them, but keep terminate/file_saver in AgentSpec.tools.
-            if req_tool in ("terminate", "file_saver", "mcp"):
+            if req_tool in ("terminate", "file_saver", "delegate_task", "mcp"):
                 continue
 
             # MCP tool identifiers are resolved dynamically by
@@ -1588,6 +1660,52 @@ class PeldrunEngine(ExecutionEngine):
             "attachments": context.attachments or [],
         }
 
+        # ── Delegation wiring (Team Lead only) ──────────────────────
+        # Budget and approval policy come from the ``delegate_task`` tool
+        # settings. The registry port and child tool resolver are injected
+        # through ``request.metadata`` because Core must not import omweb.
+        # Both are optional: when the module is unavailable, Core falls back
+        # to its built-in specialist and tool resolution.
+        _delegation_budget = DelegationBudget()
+        if _delegation_active:
+            try:
+                _delegate_settings = (
+                    web_tool_registry.get_tool_settings("delegate_task") or {}
+                )
+            except Exception as _del_settings_err:  # noqa: BLE001
+                logger.warning(
+                    "Failed to load delegate_task settings for job %s: %s",
+                    job_id,
+                    _del_settings_err,
+                )
+                _delegate_settings = {}
+            _delegation_budget = _build_delegation_budget(_delegate_settings)
+            run_metadata["require_approval"] = bool(
+                _delegate_settings.get("require_approval", False)
+            )
+            try:
+                from omweb.agents.registry_port import (
+                    build_agent_registry_port,
+                    build_child_tool_resolver,
+                )
+
+                run_metadata["agent_registry"] = build_agent_registry_port()
+                run_metadata["tool_resolver"] = build_child_tool_resolver(
+                    registry=web_tool_registry
+                )
+            except ImportError:
+                logger.info(
+                    "omweb.agents.registry_port not available for job %s; "
+                    "delegation uses Core fallback resolution.",
+                    job_id,
+                )
+            except Exception as _del_wire_err:  # noqa: BLE001
+                logger.warning(
+                    "Failed to wire delegation ports for job %s: %s",
+                    job_id,
+                    _del_wire_err,
+                )
+
         # [FIX-TOTAL-TIMEOUT] Enforce an overall ceiling on top of the
         # per-step timeout. Without this, an agent stuck in a slow tool
         # loop (or an LLM that streams for hours) can consume unlimited
@@ -1613,6 +1731,9 @@ class PeldrunEngine(ExecutionEngine):
             workspace=workspace_ctx,
             llm_config=active_llm,
             metadata=run_metadata,
+            delegation_allowed=_delegation_active,
+            delegation_depth=0,
+            budget=_delegation_budget,
             context_sidecar=sidecar,
             project_rules=project_rules,
             # [P1.5] Forward the retrieved memory context from the
