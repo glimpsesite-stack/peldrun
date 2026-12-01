@@ -207,7 +207,7 @@ export function SourceControlWorkspacePanel({
   }
 
   return (
-    <div className="flex flex-col h-full bg-background border-l border-border font-sans">
+    <div className="flex flex-col h-full bg-background border-l border-r border-border font-sans">
       {/* ---------------- Header ---------------- */}
       <div className="h-12 border-b border-border bg-slate-950 text-[#fff] backdrop-blur-sm px-4 flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2 min-w-0">

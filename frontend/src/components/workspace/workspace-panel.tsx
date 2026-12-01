@@ -323,7 +323,7 @@ export function WorkspacePanel({
       : lastPreviewFileRef.current;
 
   return (
-    <div className="flex flex-col h-full bg-sidebg border-l border-border font-sans">
+    <div className="flex flex-col h-full bg-sidebg border-r border-l border-border font-sans">
       <div className="h-12 border-b border-card bg-sidebg backdrop-blur-sm px-4 flex items-center justify-between shrink-0">
         <div className="flex items-center gap-1 overflow-x-auto">
           {tabs.map((tab) => {

@@ -134,7 +134,27 @@ _ROUTING_SYSTEM_PROMPT = (
     "definitions, etc.).\n\n"
     "Extract a clean search query from the user's request — do not "
     "pass the entire conversational message. Preserve the original "
-    "language of the request."
+    "language of the request.\n\n"
+    "CRITICAL: Do NOT explain your choice. Do NOT write any prose. "
+    "Do NOT describe what you are about to do. Invoke the tool "
+    "directly."
+)
+
+
+# System prompt for the JSON-only retry. Used when the first routing
+# call returned prose instead of a structured tool call. Forces a
+# single JSON object output so the decision is always parseable.
+# Still LLM-driven: the model chooses the tool and query, we only
+# constrain the transport format. No keywords, no regex, no
+# language-specific logic.
+_JSON_RETRY_SYSTEM_PROMPT = (
+    _ROUTING_SYSTEM_PROMPT
+    + "\n\n"
+    "Your response MUST be a single JSON object and NOTHING else. "
+    "No prose, no explanation, no markdown fences, no surrounding "
+    "text. The object MUST have exactly two keys:\n"
+    '  - "tool": either "web_search" or "image_search"\n'
+    '  - "query": the extracted search query in the user\'s language'
 )
 
 
@@ -413,20 +433,29 @@ async def execute_search_via_llm_choice(
         # ------------------------------------------------------------------
         # Extract the LLM's decision.
         #
-        # Preferred path: the provider populated ``tool_calls`` (native
-        # function-calling). This is the shape returned by every
-        # cloud-grade model (GPT-4o, Claude, Gemini, Qwen 2.5-72B,
-        # Llama 3.3-70B, DeepSeek-V3, ...).
+        # Path 1 (preferred): native ``tool_calls`` (function-calling).
+        # This is the shape returned by cloud-grade models (GPT-4o,
+        # Claude, Gemini, Qwen 2.5-72B, Llama 3.3-70B, DeepSeek-V3, ...).
         #
-        # Fallback path: the model wrote a JSON object into
-        # ``response.content`` instead of using the native interface.
-        # This is the shape returned by most small/local models
-        # (Nemotron-3-nano, Qwen 2.5-7B, Llama 3.2-3B, DeepSeek-Lite)
-        # and by many LM Studio / Ollama backends. ``tool_choice=
-        # 'required'`` does not force them to use the native channel;
-        # they obey the intent but not the transport. The fallback
-        # parser recovers the decision without re-introducing any
-        # intent-detection heuristics — the LLM still made the choice.
+        # Path 2: JSON object embedded in ``response.content``. Common
+        # for small/local models (Nemotron-3-nano, Qwen 2.5-7B,
+        # Llama 3.2-3B, DeepSeek-Lite) and LM Studio / Ollama backends
+        # that obey the intent but not the transport.
+        #
+        # Path 3 (retry): if Path 2 produced prose instead of JSON
+        # (observed with deepseek-flash — the model writes "I will use
+        # web_search because ..." as plain text), re-ask with an
+        # explicit JSON-only system prompt and ``response_format=
+        # json_object``. This catches "understood the intent, failed
+        # the format" without adding any keyword/regex heuristics.
+        #
+        # Path 4 (safe default): if every routing attempt fails to
+        # yield a structured tool call, fall back to ``web_search``
+        # using the user's prompt as the query. The user explicitly
+        # pressed the search button — returning *some* result is
+        # strictly better than failing the whole job on a routing
+        # hiccup. This is not intent detection; it is a degradation
+        # to the more general of the two offered tools.
         # ------------------------------------------------------------------
         tool_calls = getattr(routing_response, "tool_calls", None) or []
 
@@ -458,34 +487,94 @@ async def execute_search_via_llm_choice(
             else:
                 parsed_args = {}
         else:
-            # Native tool_calls is empty. Try the content-JSON fallback.
+            # Path 2: content-JSON fallback on the first response.
             _content = getattr(routing_response, "content", "") or ""
             _extracted = _extract_tool_call_from_content(_content)
+
+            # Path 3: JSON-only retry, used when the model wrote prose
+            # explaining what it would do instead of emitting a tool
+            # call. Same underlying LLM decision — only the transport
+            # is constrained.
             if _extracted is None:
-                logger.warning(
-                    "[SEARCH-EXEC] LLM did not emit a tool call via "
-                    "tool_calls OR parseable JSON in content "
-                    "(job=%s, response_content=%r). Falling back to "
-                    "no search.",
+                logger.info(
+                    "[SEARCH-EXEC] First routing call yielded no "
+                    "structured tool call; retrying with JSON-only "
+                    "format (job=%s, first_content=%r).",
                     job_id,
                     _content[:200],
                 )
-                return (None, None)
+                try:
+                    _json_retry_request = LLMRequest(
+                        provider_id=provider_id,
+                        model_id=model_name,
+                        connection_id=connection_id,
+                        messages=[
+                            {
+                                "role": "system",
+                                "content": _JSON_RETRY_SYSTEM_PROMPT,
+                            },
+                            {"role": "user", "content": prompt},
+                        ],
+                        system_prompt=None,
+                        tools=[],
+                        tool_choice=ToolChoiceSpec(mode="none"),
+                        generation=GenerationConfig(
+                            temperature=0.0,
+                            max_output_tokens=120,
+                        ),
+                        response_format=ResponseFormat(
+                            kind="json_object"
+                        ),
+                        connection=connection,
+                    )
+                    _json_retry_response = await adapter.generate(
+                        _json_retry_request
+                    )
+                    _retry_content = (
+                        getattr(_json_retry_response, "content", "")
+                        or ""
+                    )
+                    _extracted = _extract_tool_call_from_content(
+                        _retry_content
+                    )
+                    if _extracted is None:
+                        logger.warning(
+                            "[SEARCH-EXEC] JSON retry returned "
+                            "unparseable content (job=%s, "
+                            "retry_content=%r).",
+                            job_id,
+                            _retry_content[:200],
+                        )
+                except Exception as _retry_err:
+                    logger.warning(
+                        "[SEARCH-EXEC] JSON-format retry raised "
+                        "(job=%s): %s",
+                        job_id,
+                        _retry_err,
+                    )
 
-            tool_name, _extracted_query, parsed_args = _extracted
-            # The fallback extractor already normalized args; make
-            # sure ``query`` is present in parsed_args so the shared
-            # extraction code below behaves identically.
-            parsed_args.setdefault("query", _extracted_query)
-
-            logger.info(
-                "[SEARCH-EXEC] Recovered tool call from content JSON "
-                "(native tool_calls empty) — tool=%r query=%r "
-                "(job=%s).",
-                tool_name,
-                parsed_args.get("query"),
-                job_id,
-            )
+            # Path 4: safe default to web_search with the original
+            # prompt as the query. The user pressed the search
+            # button; do not fail the whole job on a routing hiccup.
+            if _extracted is None:
+                logger.warning(
+                    "[SEARCH-EXEC] All routing attempts failed; "
+                    "defaulting to web_search with the original "
+                    "prompt as query (job=%s).",
+                    job_id,
+                )
+                tool_name = "web_search"
+                parsed_args = {"query": prompt.strip()}
+            else:
+                tool_name, _extracted_query, parsed_args = _extracted
+                parsed_args.setdefault("query", _extracted_query)
+                logger.info(
+                    "[SEARCH-EXEC] Recovered tool call — tool=%r "
+                    "query=%r (job=%s).",
+                    tool_name,
+                    parsed_args.get("query"),
+                    job_id,
+                )
 
         search_query = str(parsed_args.get("query") or prompt).strip()
 
