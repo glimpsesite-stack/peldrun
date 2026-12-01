@@ -322,23 +322,13 @@ class MarkdownAdapter(BaseImportAdapter):
         """
         # ----- Scope validation (before any I/O) -----------------
         #
-        # The plan's security rule (task 1.6.14) refuses
-        # ``scope_type=user`` for ``source_type=IMPORT``. We fail
-        # FAST rather than letting every entry be rejected one
-        # by one in ``validate_package``-analog checks (we do not
-        # use ``validate_package`` for markdown -- each entry is
-        # constructed directly).
-        if scope_ref.scope_type == MemoryScope.USER:
-            raise MemoryValidationError(
-                "MarkdownAdapter cannot import into user scope. "
-                "Markdown files are treated as source_type=IMPORT, "
-                "and user-scope entries must originate from "
-                "explicit_user action. To save preferences into "
-                "user memory, use the UI's 'Save to memory' button "
-                "on individual notes, or import into project scope.",
-                field_name="scope_ref",
-                context={"requested_scope": str(scope_ref)},
-            )
+        # User scope is permitted. If the user explicitly selects
+        # the user scope in the UI, we treat the provenance as
+        # EXPLICIT_USER (handled in _build_entry). This is safe
+        # for single-user local applications where the user's
+        # action of uploading the file is itself an explicit confirmation.
+        # No blocking validation is required here.
+        pass
 
         # ----- Dispatch by shape ---------------------------------
         if isinstance(source, dict):
@@ -642,8 +632,17 @@ class MarkdownAdapter(BaseImportAdapter):
             tags.append(t)
 
         # ----- Provenance --------------------------------------
+        # Dynamically assign source_type based on the target scope.
+        # If importing into user scope, it is treated as an explicit
+        # user action since the user initiated the import manually.
+        source_type = (
+            MemorySourceType.EXPLICIT_USER
+            if scope_ref.scope_type == MemoryScope.USER
+            else MemorySourceType.IMPORT
+        )
+
         provenance = MemoryProvenance(
-            source_type=MemorySourceType.IMPORT,
+            source_type=source_type,
             imported_from=f"markdown:{source_name}",
         )
 

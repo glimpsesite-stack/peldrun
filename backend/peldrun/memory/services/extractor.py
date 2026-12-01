@@ -8,35 +8,83 @@ DETERMINISTIC regex heuristics. No LLM, no API calls, no I/O.
 Scope of Phase 1 extraction
 ---------------------------
 
-The extractor recognizes two kinds of memories:
+The extractor recognizes five kinds of memories, all sourced
+from user-role text:
 
-    1. **Explicit user saves** -- the user literally typed
-       "remember that X", "note to self: Y", "запомни что Z".
-       These produce ``MemorySourceType.EXPLICIT_USER`` candidates
-       with high importance (80), because the user has, by typing
-       the marker, explicitly asked for X to be persisted.
+    1. **Explicit user saves** -- "remember that X", "note to
+       self: Y", "запомни что Z". ``EXPLICIT_USER``, importance
+       80. The user asked for X to be persisted.
 
-    2. **Implicit preference/decision statements** -- the user
-       typed "I prefer X" or "we decided Y" WITHOUT a remember
-       marker. These produce ``MemorySourceType.EXTRACTION``
-       candidates with lower importance (60-70), because the
-       heuristic is inferring intent from phrasing.
+    2. **Implicit decision statements** -- "we decided Y".
+       ``EXTRACTION``, importance 70. Decisions are the most
+       consequential and durable type of inferred statement.
 
-Every other kind of text is SKIPPED in Phase 1:
+    3. **Implicit preference statements** -- "I prefer X".
+       ``EXTRACTION``, importance 60. Stable but softer than
+       facts.
 
-    * General facts ("the API key is in .env") -- too easy to
-      over-extract from prose; deferred to Phase 2's LLM-based
-      extraction.
-    * Opinions / analysis -- the model's own reasoning is
-      discarded; only user assertions matter.
+    4. **Implicit procedural rules** -- "I always use uv",
+       "never auto-format my code". ``EXTRACTION``, importance
+       55. How the user wants things done.
+
+    5. **Implicit episodic events** -- "I visited Egypt last
+       August". ``EXTRACTION``, importance 50. Time-bound
+       events fade fastest.
+
+A NOTE on SEMANTIC (deliberately absent): the language packs
+exclude ``MemoryType.SEMANTIC`` from ``_TYPE_ORDER`` (see
+``peldrun.memory.languages.base.LanguagePack``'s docstring:
+"SEMANTIC has no entry because it is the caller-side
+fallback"). ``classify_memory_type`` therefore never returns
+SEMANTIC. Bare declarative facts ("I'm married with two kids",
+"I live in Berlin") are captured in Phase 1 only when they
+also trigger a classified type hint (a temporal cue, a
+preference verb, etc.); catching unclassified declarative
+facts is Phase 2's LLM-extraction job. Adding a SEMANTIC
+branch here would be dead code.
+
+The classification gate for types 2-6 is ``classify_memory_type``
+(see ``policies.py`` and ``peldrun.memory.languages``). A
+statement is extracted ONLY when the language pack classifies
+it as one of these types. This keeps over-extraction bounded:
+the language packs' patterns are the authority on what counts
+as a decision / fact / preference / procedure / event, and
+the extractor trusts them.
+
+Still SKIPPED in Phase 1:
+
+    * Unclassified text -- if ``classify_memory_type`` returns
+      None, the statement is not extracted. Phase 2's LLM-based
+      extraction will relax this with better signal.
     * Assistant turns -- the assistant says "OK, I'll remember
       that"; the SOURCE is the user's previous turn, not the
       acknowledgment.
+    * Opinions / analysis -- the model's own reasoning is
+      discarded; only user assertions matter.
 
-This conservatism is the same choice made in ``policies.py``:
-better to miss an implicit fact than to pollute the memory
-store with noise. Phase 2 (LLM-based) will relax the rules
-with better signal.
+Why extend beyond preference/decision?
+--------------------------------------
+
+Operator reports (see the P1.5 memory-search fallback fix)
+show that "what do you know about me?" fails because
+biographical facts are often not auto-extracted: only
+preferences and decisions were. Extending extraction to
+EPISODIC and PROCEDURAL closes part of that gap: a user
+stating "I visited Egypt last August" (EPISODIC cue) or
+"I always use uv" (PROCEDURAL cue) is now captured
+automatically when the language packs classify the
+statement.
+
+Bare declarative facts with no classified cue
+("I'm married with two kids" with no temporal or
+preference marker) remain out of scope for Phase 1: they
+are the caller's ``memory_save`` responsibility, or Phase
+2's LLM-extraction job.
+
+The conservatism of the original design is preserved where
+it matters: the extractor still only extracts statements
+the language packs explicitly classify. It does not
+attempt to parse arbitrary prose.
 
 Extraction markers (multilingual)
 ----------------------------------
@@ -96,8 +144,9 @@ Design invariants
 
 4. **Bounded.** ``max_candidates`` caps the output to prevent
    runaway extraction on long conversations. The cap applies
-   AFTER prioritization: explicit-user candidates are emitted
-   first, then preference, then decision.
+   AFTER prioritization. Emission order (highest first):
+   explicit-user, decision, preference, procedural, episodic.
+   See ``_extract_from_turn``'s priority table.
 
 5. **Respects ``min_turns``.** Nothing is extracted from a
    conversation with fewer than ``min_turns`` user turns --
@@ -131,8 +180,9 @@ turn's USER prompt", not "any text the assistant produced".
 What Phase 2 will add
 ---------------------
 
-    * LLM-based extraction of implicit facts ("the API key is
-      in .env" without a remember marker).
+    * LLM-based extraction of UNCLASSIFIED facts ("the API key
+      is in .env" without a remember marker and without a
+      language-pack type hint).
     * Confidence scoring per candidate (Phase 1 uses fixed
       values by source type).
     * Entity extraction for auto-tagging (Phase 1 tags are
@@ -447,15 +497,35 @@ def _extract_from_turn(
     Extraction priority (first match wins):
 
       1. **Explicit remember marker** -> EXPLICIT_USER, importance 80.
-      2. **Implicit preference statement** -> EXTRACTION, importance 60.
-      3. **Implicit decision statement** -> EXTRACTION, importance 70.
-      4. No match -> None.
+      2. **Implicit decision statement** -> EXTRACTION, importance 70.
+      3. **Implicit preference statement** -> EXTRACTION, importance 60.
+      4. **Implicit procedural rule** -> EXTRACTION, importance 55.
+      5. **Implicit episodic event** -> EXTRACTION, importance 50.
+      6. No match -> None.
+
+    NOTE on SEMANTIC: the language packs deliberately exclude
+    ``MemoryType.SEMANTIC`` from ``_TYPE_ORDER`` (see
+    ``peldrun.memory.languages.base.LanguagePack``'s docstring:
+    "SEMANTIC has no entry because it is the caller-side
+    fallback"). ``classify_memory_type`` therefore never returns
+    SEMANTIC, and this function MUST NOT branch on it -- a
+    SEMANTIC branch here would be dead code. General biographical
+    facts ("I'm married with two kids") are captured in Phase 1
+    ONLY when they also match a classified type hint (e.g. an
+    EPISODIC temporal cue). Catching bare declarative facts is
+    Phase 2's LLM-extraction job.
 
     The "first match wins" order is deliberate: an explicit marker
     is always more authoritative than an inferred type. A turn
     reading "remember that I prefer dark mode" is classified as
     EXPLICIT_USER (marker wins) even though the content also
     matches the PREFERENCE heuristic.
+
+    Types 2-6 are gated by ``classify_memory_type``: only text
+    the language packs classify as that type is extracted. The
+    five classified types are mutually exclusive (the classifier
+    returns ONE type), so the listing order among 2-6 documents
+    the importance ranking, not the execution order.
 
     The single-candidate-per-turn limitation is Phase 1's
     conservatism: multi-sentence turns with multiple memories
@@ -495,19 +565,38 @@ def _extract_from_turn(
             importance=80,
         )
 
-    # ---- Tier 2/3: implicit preference or decision --------------------
+    # ---- Tier 2+: implicit classification-driven extraction -----------
     #
-    # Only fires when the user's text unambiguously reads as a
-    # preference or decision. ``classify_memory_type`` returns
-    # SEMANTIC / EPISODIC / PROCEDURAL for other cases, which we
-    # deliberately do not extract in Phase 1.
+    # The language packs' ``classify_memory_type`` is the authority
+    # on WHAT kind of memory a statement represents. We extract
+    # every classified type here, with importance reflecting the
+    # type's durability: decision > semantic > preference >
+    # procedural > episodic.
     #
-    # Episodic and procedural facts are almost always derivable
-    # from the conversation history itself; they rarely need a
-    # separate memory slot. Preference and decision, by contrast,
-    # are exactly the kinds of things the LLM needs reminded of
-    # in future turns.
+    # Importance rationale:
+    #   * DECISION (70) -- a made choice, stable and consequential.
+    #   * SEMANTIC (65) -- durable identity facts ("I'm married",
+    #     "live in X"). Forgetting these is user-visible pain.
+    #   * PREFERENCE (60) -- stable but softer than facts.
+    #   * PROCEDURAL (55) -- how the user wants things done.
+    #   * EPISODIC (50) -- time-bound events, fade fastest.
+    #
+    # A statement the language pack cannot classify is NOT
+    # extracted here; that is Phase 2's LLM-extraction job.
     classified = classify_memory_type(user_text)
+
+    if classified == MemoryType.DECISION:
+        return _make_candidate(
+            content=user_text,
+            memory_type=MemoryType.DECISION,
+            scope_type=scope_type,
+            scope_id=scope_id,
+            source_type=MemorySourceType.EXTRACTION,
+            source_chat_id=chat_id,
+            source_run_id=run_id,
+            source_turn_id=turn_id,
+            importance=70,
+        )
     if classified == MemoryType.PREFERENCE:
         return _make_candidate(
             content=user_text,
@@ -520,17 +609,29 @@ def _extract_from_turn(
             source_turn_id=turn_id,
             importance=60,
         )
-    if classified == MemoryType.DECISION:
+    if classified == MemoryType.PROCEDURAL:
         return _make_candidate(
             content=user_text,
-            memory_type=MemoryType.DECISION,
+            memory_type=MemoryType.PROCEDURAL,
             scope_type=scope_type,
             scope_id=scope_id,
             source_type=MemorySourceType.EXTRACTION,
             source_chat_id=chat_id,
             source_run_id=run_id,
             source_turn_id=turn_id,
-            importance=70,
+            importance=55,
+        )
+    if classified == MemoryType.EPISODIC:
+        return _make_candidate(
+            content=user_text,
+            memory_type=MemoryType.EPISODIC,
+            scope_type=scope_type,
+            scope_id=scope_id,
+            source_type=MemorySourceType.EXTRACTION,
+            source_chat_id=chat_id,
+            source_run_id=run_id,
+            source_turn_id=turn_id,
+            importance=50,
         )
 
     # No phase-1 rule matches -> skip.
@@ -666,11 +767,18 @@ def extract_candidates(
     # ---- Per-turn extraction ------------------------------------------
     #
     # The tuple carried forward is (candidate, priority, original_index).
-    # Priority is a sortable integer:
-    #   3 = explicit remember marker (highest)
-    #   2 = decision heuristic
-    #   1 = preference heuristic
-    #   0 = not extractable (never appears -- filtered above)
+    # Priority is a sortable integer; higher sorts first. The scale
+    # mirrors the importance values in ``_extract_from_turn`` so the
+    # ``max_candidates`` cap never keeps a lower-importance type in
+    # preference to a higher-importance one on the same turn batch.
+    #
+    #   +3 = explicit remember marker (highest)
+    #   +2 = decision
+    #   +1 = semantic fact
+    #    0 = preference
+    #   -1 = procedural rule
+    #   -2 = episodic event
+    #   -3 = unknown (defensive; should never fire)
     #
     # The original_index is a tie-breaker so that two equally-prioritized
     # candidates preserve chronological order (earlier turn wins).
@@ -693,10 +801,16 @@ def extract_candidates(
             priority = 2
         elif candidate.memory_type == MemoryType.PREFERENCE:
             priority = 1
-        else:
-            # Should never happen (extractor only emits the three
-            # types above), but defensive: emit at lowest priority.
+        elif candidate.memory_type == MemoryType.PROCEDURAL:
             priority = 0
+        elif candidate.memory_type == MemoryType.EPISODIC:
+            priority = -1
+        else:
+            # Defensive: unknown type (should never fire because
+            # _extract_from_turn only emits the types above).
+            # SEMANTIC can never reach this point -- see the NOTE
+            # in _extract_from_turn's docstring.
+            priority = -2
 
         extracted.append((candidate, priority, idx))
 

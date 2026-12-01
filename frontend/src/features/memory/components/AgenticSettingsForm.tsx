@@ -46,18 +46,11 @@
 
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import {
-  BrainCircuit,
-  Loader2,
-  Network,
-  RotateCcw,
-  Save,
-  X as XIcon,
-} from 'lucide-react';
+import { BrainCircuit, Loader2, Network } from 'lucide-react';
 
-import type { MemoryAISettings, MemoryTaskModel } from '../types/ai';
+import type { MemoryTaskModel } from '../types/ai';
 import type { MemoryRetrievalSettings } from '../types/embedding';
 import { DEFAULT_MEMORY_RETRIEVAL_SETTINGS } from '../types/embedding';
 import { DEFAULT_MEMORY_AI_SETTINGS } from '../types/ai';
@@ -72,7 +65,8 @@ import { MemorySection } from './MemorySection';
 import { MemoryField, MEMORY_FIELD_INPUT_CLASS } from './MemoryField';
 import { MemoryBanner } from './MemoryBanner';
 import { MemoryModelSelector } from './MemoryModelSelector';
-import { cn } from '../lib/cn';
+import { SettingsSaveBar } from './SettingsSaveBar';
+import { useSettingsDraft } from '../lib/useSettingsDraft';
 
 // ---------------------------------------------------------------------------
 // Bounds -- mirror the backend's Pydantic validators exactly
@@ -80,7 +74,7 @@ import { cn } from '../lib/cn';
 
 const BOUNDS = {
   agentic_max_hops: { min: 1, max: 5, step: 1 },
-  agentic_timeout_seconds: { min: 5, max: 120, step: 5 },
+  agentic_timeout_seconds: { min: 5, max: 300, step: 5 },
   agentic_confidence_threshold: { min: 0, max: 1, step: 0.05 },
   graph_search_max_depth: { min: 0, max: 3, step: 1 },
   graph_search_max_relations: { min: 1, max: 100, step: 1 },
@@ -123,17 +117,12 @@ export function AgenticSettingsForm() {
   const serverRetrieval = server?.retrieval;
   const serverAi = server?.ai;
 
-  const [draft, setDraft] = useState<AgenticDraft | null>(null);
-  const [saveSucceeded, setSaveSucceeded] = useState(false);
-
-  // ---- Hydrate from server -------------------------------------
-  useEffect(() => {
-    if (!serverRetrieval || !serverAi) return;
-    if (draft !== null && !saveSucceeded) return;
-    setDraft({
-      // Merge over defaults so a backend that predates Phase 6 (and
-      // therefore omits the new keys) still renders concrete values
-      // instead of `undefined` in every input.
+  // Server snapshot of everything this form edits, merged over the
+  // frontend defaults so a backend that omits newer keys still renders
+  // concrete values (and draft/baseline share one shape).
+  const serverDraft = useMemo<AgenticDraft | undefined>(() => {
+    if (!serverRetrieval || !serverAi) return undefined;
+    return {
       retrieval: {
         ...DEFAULT_MEMORY_RETRIEVAL_SETTINGS,
         ...serverRetrieval,
@@ -151,18 +140,23 @@ export function AgenticSettingsForm() {
       graph_backfill_batch_size:
         serverAi.graph_backfill_batch_size ??
         DEFAULT_MEMORY_AI_SETTINGS.graph_backfill_batch_size,
-    });
-    setSaveSucceeded(false);
-  }, [serverRetrieval, serverAi, draft, saveSucceeded]);
+    };
+  }, [serverRetrieval, serverAi]);
+
+  const { draft, baseline, setDraft, reset, markSaved } =
+    useSettingsDraft<AgenticDraft>(serverDraft);
 
   // ---- Patch: changed leaf fields only -------------------------
+  // Dirtiness is measured against the BASELINE (what this form last
+  // loaded or saved), and only over the keys this form owns -- other
+  // tabs may legitimately change the rest of `retrieval` / `ai`.
   const patch = useMemo<MemorySettingsPatch | null>(() => {
-    if (!draft || !serverRetrieval || !serverAi) return null;
+    if (!draft || !baseline || !serverAi) return null;
 
     // --- retrieval half: per-field diff -------------------------
     const retrievalDelta: Partial<MemoryRetrievalSettings> = {};
     for (const key of RETRIEVAL_KEYS) {
-      if (draft.retrieval[key] !== serverRetrieval[key]) {
+      if (draft.retrieval[key] !== baseline.retrieval[key]) {
         // TypeScript cannot narrow a union key here; the assignment
         // is sound because `key` indexes the same interface on both
         // sides and the values came from that interface.
@@ -171,32 +165,31 @@ export function AgenticSettingsForm() {
       }
     }
 
-    // --- ai half: build the full object -------------------------
-    const agenticDelta: Partial<MemoryTaskModel> = {};
-    for (const key of AGENTIC_KEYS) {
-      if (draft.agentic[key] !== serverAi.agentic?.[key]) {
-        (agenticDelta as Record<string, unknown>)[key] =
-          draft.agentic[key];
-      }
-    }
+    // --- ai half --------------------------------------------------
+    const agenticChanged = AGENTIC_KEYS.some(
+      (key) => draft.agentic[key] !== baseline.agentic[key],
+    );
     const graphChanged =
-      draft.graph_indexing_enabled !== serverAi.graph_indexing_enabled ||
+      draft.graph_indexing_enabled !== baseline.graph_indexing_enabled ||
       draft.graph_backfill_interval_seconds !==
-        serverAi.graph_backfill_interval_seconds ||
-      draft.graph_backfill_batch_size !==
-        serverAi.graph_backfill_batch_size;
-
-    const aiChanged =
-      Object.keys(agenticDelta).length > 0 || graphChanged;
+        baseline.graph_backfill_interval_seconds ||
+      draft.graph_backfill_batch_size !== baseline.graph_backfill_batch_size;
 
     const result: MemorySettingsPatch = {};
     if (Object.keys(retrievalDelta).length > 0) {
       result.retrieval = retrievalDelta;
     }
-    if (aiChanged) {
-      // FULL object on the wire -- see the module JSDoc.
+    if (agenticChanged || graphChanged) {
+      // FULL object on the wire (see the module JSDoc). The fields THIS
+      // form owns are always taken from the draft, never from the
+      // server snapshot -- right after a save that snapshot can still
+      // be the pre-save one until the refetch lands. Everything else
+      // comes from the live server `ai`, so other tabs' changes are
+      // preserved.
       result.ai = mergeMemoryAISettings(serverAi, {
-        agentic: agenticDelta,
+        agentic: Object.fromEntries(
+          AGENTIC_KEYS.map((key) => [key, draft.agentic[key]]),
+        ) as Partial<MemoryTaskModel>,
         graph_indexing_enabled: draft.graph_indexing_enabled,
         graph_backfill_interval_seconds:
           draft.graph_backfill_interval_seconds,
@@ -205,35 +198,21 @@ export function AgenticSettingsForm() {
     }
 
     return Object.keys(result).length > 0 ? result : null;
-  }, [draft, serverRetrieval, serverAi]);
+  }, [draft, baseline, serverAi]);
 
   const isDirty = patch !== null;
   const isSaving = patchSettings.isPending;
 
   // ---- Actions ------------------------------------------------
   async function handleSave() {
-    if (!patch) return;
+    if (!patch || !draft || isSaving) return;
+    const sent = draft; // edits made while saving must stay dirty
     try {
       await patchSettings.mutateAsync(patch);
-      setSaveSucceeded(true);
+      markSaved(sent);
     } catch {
-      // Surfaced via patchSettings.error below.
+      // Surfaced through `patchSettings.error` in the save bar.
     }
-  }
-
-  function handleReset() {
-    if (!serverRetrieval || !serverAi) return;
-    setDraft({
-      retrieval: deepClone(serverRetrieval),
-      agentic: {
-        ...DEFAULT_MEMORY_AI_SETTINGS.agentic,
-        ...(serverAi.agentic ?? {}),
-      },
-      graph_indexing_enabled: serverAi.graph_indexing_enabled,
-      graph_backfill_interval_seconds:
-        serverAi.graph_backfill_interval_seconds,
-      graph_backfill_batch_size: serverAi.graph_backfill_batch_size,
-    });
   }
 
   function updateRetrieval<K extends keyof MemoryRetrievalSettings>(
@@ -250,7 +229,7 @@ export function AgenticSettingsForm() {
     return (
       <div className="rounded-lg border border-border bg-card p-4">
         <div className="flex items-center gap-2 text-muted-foreground">
-          <Loader2 size={12} className="animate-spin" />
+          <Loader2 size={14} aria-hidden="true" className="animate-spin" />
           <span className="text-[11px]">
             {t('settings.agentic.loading', 'Loading agentic settings...')}
           </span>
@@ -269,7 +248,12 @@ export function AgenticSettingsForm() {
   // read-only so the message is actionable.
   const aiEnabled = serverAi.enabled;
   const modelConfigured = Boolean(draft.agentic.model_id);
-  const agenticReady = agenticOn && aiEnabled && modelConfigured;
+  // An unset agentic model falls back to the extraction model
+  // (`ai.extraction`), so "no model here" is only a problem when the
+  // server also reports that nothing resolves.
+  const modelResolved =
+    modelConfigured || Boolean(agenticStatus.data?.model_resolved);
+  const agenticReady = agenticOn && aiEnabled && modelResolved;
 
   // Graph search reads what indexing writes. Both can be on with an
   // empty graph, which is valid (the backfill will fill it) -- so
@@ -350,16 +334,16 @@ export function AgenticSettingsForm() {
                   )}
                 />
               )}
-              {aiEnabled && !modelConfigured && (
+              {aiEnabled && !modelResolved && (
                 <MemoryBanner
                   tone="warning"
                   message={t(
                     'settings.agentic.noModel',
-                    'No agentic model selected. Without a model every agentic request falls back to standard retrieval.',
+                    'No model available for agentic search. Pick one below, or set an extraction model on the Automation tab (it is used as the fallback). Until then every agentic request falls back to standard retrieval.',
                   )}
                 />
               )}
-              {aiEnabled && modelConfigured && !agenticReady && (
+              {aiEnabled && modelResolved && !agenticReady && (
                 <MemoryBanner
                   tone="info"
                   message={t(
@@ -735,62 +719,13 @@ export function AgenticSettingsForm() {
         </div>
       </MemorySection>
 
-      {/* ---------- Error surface ---------- */}
-      {patchSettings.error && !isSaving && (
-        <div className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/5 px-3 py-2 text-[11px] text-destructive">
-          <XIcon size={14} className="mt-0.5 shrink-0" />
-          <div>
-            <strong className="font-semibold">
-              {t('settings.agentic.saveFailed', 'Save failed')}
-            </strong>
-            <p className="mt-0.5">{patchSettings.error.message}</p>
-          </div>
-        </div>
-      )}
-
-      {/* ---------- Sticky save bar ---------- */}
-      <div className="sticky bottom-4 z-10 flex items-center justify-between gap-2 rounded-md border border-border bg-card/95 px-3 py-2 shadow-lg backdrop-blur">
-        <span className="text-[10px] text-muted-foreground">
-          {isDirty
-            ? t('settings.agentic.dirtyHint', 'You have unsaved changes')
-            : t('settings.agentic.cleanHint', 'No unsaved changes')}
-        </span>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={handleReset}
-            disabled={!isDirty || isSaving}
-            className={cn(
-              'inline-flex h-7 items-center gap-1.5 rounded-sm border border-border bg-card px-2.5 text-[11px] font-medium text-foreground transition-colors',
-              'hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50',
-            )}
-          >
-            <RotateCcw size={11} />
-            {t('settings.agentic.reset', 'Reset')}
-          </button>
-          <button
-            type="button"
-            onClick={handleSave}
-            disabled={!isDirty || isSaving}
-            className={cn(
-              'inline-flex h-7 items-center gap-1.5 rounded-sm bg-primary px-2.5 text-[11px] font-medium text-primary-foreground transition-colors',
-              'hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50',
-            )}
-          >
-            {isSaving ? (
-              <>
-                <Loader2 size={11} className="animate-spin" />
-                {t('settings.agentic.saving', 'Saving...')}
-              </>
-            ) : (
-              <>
-                <Save size={11} />
-                {t('settings.agentic.save', 'Save changes')}
-              </>
-            )}
-          </button>
-        </div>
-      </div>
+      <SettingsSaveBar
+        isDirty={isDirty}
+        isSaving={isSaving}
+        error={patchSettings.error}
+        onSave={handleSave}
+        onReset={reset}
+      />
     </div>
   );
 }
@@ -824,13 +759,3 @@ const AGENTIC_KEYS = [
   'provider_id',
   'model_id',
 ] as const satisfies readonly (keyof MemoryTaskModel)[];
-
-function deepClone<T>(value: T): T {
-  if (value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map(deepClone) as T;
-  const out: Record<string, unknown> = {};
-  for (const [key, inner] of Object.entries(value as Record<string, unknown>)) {
-    out[key] = deepClone(inner);
-  }
-  return out as T;
-}

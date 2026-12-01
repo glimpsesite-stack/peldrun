@@ -488,11 +488,20 @@ async def build_memory_context(
             memories beats showing an empty list.
 
           * ``False`` -- never fallback. Reserved for callers
-            that need strict keyword-only semantics (the
-            ``MemorySearchTool`` currently falls in this
-            category by design -- an agent asking "what did we
-            decide about the database?" should NOT get a
-            recent-users list mislabeled as decisions).
+            that need strict keyword-only semantics. The
+            ``MemorySearchTool`` exposes this as an opt-in
+            parameter (default ``True``) so an agent that
+            explicitly wants "report no matches rather than a
+            recent list" can request it. The previous default
+            (tool always strict) produced a real failure mode:
+            a phrasal query like "who am I, personal info,
+            projects, preferences" returned zero matches even
+            when the scope was populated, and the agent then
+            reported "I don't know you" -- semantically wrong,
+            not merely unhelpful. Defaulting to ``True`` makes
+            a zero-result tool response mean "the applicable
+            scope is genuinely empty", which is the only
+            interpretation the agent can act on safely.
     """
     """Run the full pipeline: search -> rank -> fit -> build context.
 
@@ -680,8 +689,18 @@ async def build_memory_context(
     #     always fallback. The UI panel's intent is "show me
     #     anything I've got" rather than "strict keyword match".
     #
-    #   * MemorySearchTool -- never fallback (agent may need to
-    #     report "I found nothing" rather than lie).
+    #   * MemorySearchTool -- fallback by DEFAULT (the tool passes
+    #     allow_recency_fallback=True unless its caller explicitly
+    #     sets it to False). Rationale: a phrasal semantic query
+    #     against stored facts phrased differently returns zero FTS
+    #     matches, and without the fallback the agent concludes
+    #     "no memories exist" -- a factually wrong conclusion the
+    #     user cannot distinguish from a real empty scope. The
+    #     fallback turns the tool's zero-result into "the scope is
+    #     truly empty", which the agent can safely act on. Callers
+    #     who need strict keyword-only behavior (agent intends to
+    #     report "no matching entries" rather than receive a recent
+    #     list) opt out via the tool's allow_recency_fallback=False.
     if allow_recency_fallback is not None:
         _should_fallback = allow_recency_fallback
     else:

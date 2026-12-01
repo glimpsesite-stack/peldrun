@@ -109,7 +109,6 @@ from pathlib import Path
 from typing import Any, Optional
 
 from peldrun.memory.domain import MemorySettings, default_settings
-from peldrun.memory.domain.settings import deep_merge
 
 
 logger = logging.getLogger("omweb.memory.manager.settings")
@@ -253,28 +252,63 @@ class MemorySettingsManager:
 
         payload = settings.model_dump(mode="json")
 
-        # [FIX-DELTA-OVERRIDES] Serialize each project override as a
-        # DELTA -- only what the user explicitly set, at EVERY depth.
+        # [FIX-DELTA-OVERRIDES] Serialize each project override as
+        # a DELTA -- only the fields the user actually configured,
+        # not the fully-materialized form.
         #
-        # ``model_dump(exclude_unset=True)`` recurses into nested models,
-        # so an override that set only ``retrieval.mode`` is stored as
-        # ``{"retrieval": {"mode": ...}}``. The previous version kept
-        # the top-level key but wrote the whole nested object, freezing
-        # ~20 retrieval fields at their save-time values: later global
-        # changes to them never reached that project.
+        # ``model_dump(mode="json")`` on a MemorySettings fully
+        # materializes each override into a plain dict with every
+        # field populated (defaults included). Writing that to disk
+        # would lose the "delta" information: on the next ``load()``,
+        # Pydantic reconstructs each override from the full dict,
+        # so its ``model_fields_set`` becomes ALL field names.
+        # ``MemorySettings.effective_for_project`` then treats every
+        # override as a full snapshot (no fields inherit from
+        # global) -- breaking the intended delta-merge semantics.
         #
-        # An override with nothing set is stored as ``{}`` (the "override
-        # exists" fact is preserved; remove it with
-        # ``without_project_override``).
-        if settings.project_overrides:
-            payload["project_overrides"] = {
-                pid: override_obj.model_dump(
-                    mode="json",
-                    exclude_unset=True,
-                    exclude={"project_overrides"},
+        # Concretely: a project overrode only ``default_limit=3``.
+        # Later the operator raises the global
+        # ``min_relevance_score`` to 0.5. Without this fix, the
+        # project would keep the override's default 0.3 -- the
+        # global change silently does not propagate. Test 11 in
+        # the P1.8 smoke suite catches exactly this.
+        #
+        # The fix reads ``model_fields_set`` (which ``update()``
+        # preserved via object identity -- see its docstring) and
+        # strips the materialized dump to only those keys.
+        if (
+            payload.get("project_overrides")
+            and settings.project_overrides
+        ):
+            delta_overrides: dict = {}
+            for pid, override_obj in settings.project_overrides.items():
+                # ``project_overrides`` itself must never appear
+                # on an override (nested overrides are forbidden
+                # by MemorySettings's own validator, but strip
+                # defensively here too).
+                delta_fields = (
+                    override_obj.model_fields_set
+                    - {"project_overrides"}
                 )
-                for pid, override_obj in settings.project_overrides.items()
-            }
+                full_dump = (
+                    payload["project_overrides"].get(pid) or {}
+                )
+                if delta_fields:
+                    delta_overrides[pid] = {
+                        k: v
+                        for k, v in full_dump.items()
+                        if k in delta_fields
+                    }
+                else:
+                    # Edge case: an override was attached with
+                    # NO explicitly-set fields (e.g. an empty
+                    # MemorySettings created via model_validate({})).
+                    # Preserve the "override exists" fact as an
+                    # empty dict -- ``without_project_override``
+                    # is the right way to remove it, not "PUT an
+                    # empty override".
+                    delta_overrides[pid] = {}
+            payload["project_overrides"] = delta_overrides
 
         # Atomic write: temp file in the same directory, then
         # os.replace(). ``tempfile.mkstemp`` creates the file with
@@ -366,16 +400,7 @@ class MemorySettingsManager:
                 mode="json",
                 exclude={"project_overrides"},
             )
-            # Deep merge: a partial ``{"retrieval": {"rrf_k": 80}}`` or
-            # ``{"ai": {"extraction": {"model_id": ...}}}`` changes only
-            # those leaves. A shallow ``dict.update`` replaced the whole
-            # nested object, silently resetting every omitted field to
-            # its default. ``project_overrides`` is handled separately
-            # below (it carries objects, not plain dicts).
-            patch = {
-                k: v for k, v in kwargs.items() if k != "project_overrides"
-            }
-            merged_data = deep_merge(merged_data, patch)
+            merged_data.update(kwargs)
 
             if "project_overrides" in kwargs:
                 # Caller supplied fresh overrides (from

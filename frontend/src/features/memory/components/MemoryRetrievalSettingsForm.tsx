@@ -1,41 +1,29 @@
 // src/features/memory/components/MemoryRetrievalSettingsForm.tsx
 
 /**
- * Retrieval strategy settings form -- self-contained, with its
- * own draft state, dirty tracking, and sticky save bar.
+ * Retrieval strategy settings form ("Search" tab).
  *
- * Covers every field on `MemoryRetrievalSettings`:
+ * Owns these `MemoryRetrievalSettings` fields:
  *
  *   * Strategy:   mode (lexical / vector / hybrid / automatic)
- *   * Fusion:     vector_alpha, min_lexical_score,
- *                 min_vector_similarity, rrf_k
+ *   * Tuning:     vector_alpha, rrf_k, min_lexical_score,
+ *                 min_vector_similarity
  *   * Rerank:     rerank_enabled, rerank_max_candidates,
  *                 rerank_timeout_seconds, rerank_batch_size
  *
- * Mirrors the pattern established by `AISettingsForm`: it owns
- * the full lifecycle (fetch, draft, diff, save) so the parent
- * page needs only `<MemoryRetrievalSettingsForm />`.
+ * NOT owned here (so no field is edited in two places):
+ *   * agentic_* and graph_search_*  -> `AgenticSettingsForm`
+ *   * always_retrieve, retrieval_v2, min_coverage have no UI yet.
  *
- * Only changed leaf fields are PATCHed. Editing
- * `rerank_max_candidates` alone sends `{retrieval: {rerank_max_candidates: N}}`,
- * not the entire retrieval subtree.
- *
- * Failure isolation: a save error surfaces inline; the rest of
- * the settings page stays functional. No toast spawned.
+ * Draft / diff / hydration come from `useSettingsDraft`; the save bar
+ * from `SettingsSaveBar`. Only changed leaves are PATCHed.
  */
 
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import {
-  Loader2,
-  RotateCcw,
-  Save,
-  Sparkles,
-  X as XIcon,
-  Zap,
-} from 'lucide-react';
+import { Loader2, Sparkles, Zap } from 'lucide-react';
 
 import type { MemoryRetrievalSettings } from '../types/embedding';
 import { DEFAULT_MEMORY_RETRIEVAL_SETTINGS } from '../types/embedding';
@@ -45,6 +33,8 @@ import { usePatchSettings } from '../api/mutations';
 import { MemorySection } from './MemorySection';
 import { MemoryField, MEMORY_FIELD_INPUT_CLASS } from './MemoryField';
 import { MemoryBanner } from './MemoryBanner';
+import { SettingsSaveBar } from './SettingsSaveBar';
+import { useSettingsDraft } from '../lib/useSettingsDraft';
 import { cn } from '../lib/cn';
 
 // ---------------------------------------------------------------------------
@@ -70,72 +60,66 @@ export function MemoryRetrievalSettingsForm() {
   const settingsQuery = useMemorySettings();
   const patchSettings = usePatchSettings();
 
-  const serverRetrieval = settingsQuery.data?.retrieval as
+  // Frontend defaults are merged INTO the server snapshot, so draft and
+  // baseline share one shape (otherwise a backend that omits a newer
+  // field would show it as a phantom edit, and Reset would drop it).
+  const rawRetrieval = settingsQuery.data?.retrieval as
     | MemoryRetrievalSettings
     | undefined;
-
-  const [draft, setDraft] = useState<MemoryRetrievalSettings | null>(
-    null,
+  const serverRetrieval = useMemo<MemoryRetrievalSettings | undefined>(
+    () =>
+      rawRetrieval
+        ? { ...DEFAULT_MEMORY_RETRIEVAL_SETTINGS, ...rawRetrieval }
+        : undefined,
+    [rawRetrieval],
   );
-  const [saveSucceeded, setSaveSucceeded] = useState(false);
 
-  // ---- Hydrate draft from server ------------------------------
-  useEffect(() => {
-    if (serverRetrieval && (draft === null || saveSucceeded)) {
-      // Merge the server response with our frontend defaults.
-      // This ensures that if the backend hasn't been patched yet
-      // to return the Phase 5A fields, the UI still renders the
-      // default values instead of empty inputs.
-      const hydrated: MemoryRetrievalSettings = {
-        ...DEFAULT_MEMORY_RETRIEVAL_SETTINGS,
-        ...serverRetrieval,
-      };
-      setDraft(deepClone(hydrated));
-      setSaveSucceeded(false);
-    }
-  }, [serverRetrieval, draft, saveSucceeded]);
+  const { draft, baseline, setDraft, reset, markSaved } =
+    useSettingsDraft<MemoryRetrievalSettings>(serverRetrieval);
 
-  // ---- Diff: only changed leaf fields -------------------------
-  const diff = useMemo<Partial<MemoryRetrievalSettings> | null>(() => {
-    if (!draft || !serverRetrieval) return null;
-    const d = computeDiff(serverRetrieval, draft);
-    return Object.keys(d).length > 0 ? d : null;
-  }, [draft, serverRetrieval]);
-
-  const isDirty = diff !== null;
   const isSaving = patchSettings.isPending;
+
+  // Only the keys this form owns are ever sent: the agentic and graph
+  // keys belong to `AgenticSettingsForm`, and two forms patching the
+  // same key would be last-write-wins.
+  const diff = useMemo<Partial<MemoryRetrievalSettings>>(() => {
+    if (!draft || !baseline) return {};
+    const out: Record<string, unknown> = {};
+    for (const key of OWNED_KEYS) {
+      if (draft[key] !== baseline[key]) out[key] = draft[key];
+    }
+    return out as Partial<MemoryRetrievalSettings>;
+  }, [draft, baseline]);
+  const hasChanges = Object.keys(diff).length > 0;
 
   // ---- Actions ------------------------------------------------
   async function handleSave() {
-    if (!diff) return;
+    if (!draft || !hasChanges || isSaving) return;
+    const sent = draft; // edits made while saving must stay dirty
     try {
       await patchSettings.mutateAsync({
         retrieval: diff,
       } as Parameters<typeof patchSettings.mutate>[0]);
-      setSaveSucceeded(true);
+      markSaved(sent);
     } catch {
-      // surfacing via patchSettings.error below
+      // Surfaces through `patchSettings.error` in the save bar.
     }
-  }
-
-  function handleReset() {
-    if (serverRetrieval) setDraft(deepClone(serverRetrieval));
   }
 
   function update<K extends keyof MemoryRetrievalSettings>(
     key: K,
     value: MemoryRetrievalSettings[K],
   ) {
-    setDraft((prev) => (prev ? { ...prev, [key]: value } : prev));
+    setDraft((prev) => ({ ...prev, [key]: value }));
   }
 
   // ---- Loading state ------------------------------------------
-  if (!draft || !serverRetrieval) {
+  if (!draft) {
     return (
       <div className="rounded-lg border border-border bg-card p-4">
         <div className="flex items-center gap-2 text-muted-foreground">
-          <Loader2 size={12} className="animate-spin" />
-          <span className="text-[11px]">
+          <Loader2 size={14} aria-hidden="true" className="animate-spin" />
+          <span className="text-xs">
             {t('settings.retrieval.loading', 'Loading retrieval settings...')}
           </span>
         </div>
@@ -143,8 +127,10 @@ export function MemoryRetrievalSettingsForm() {
     );
   }
 
-  const showFusionTuning =
-    draft.mode === 'hybrid' || draft.mode === 'automatic';
+  // hybrid/automatic fuse two result lists (alpha, rrf_k, lexical
+  // threshold); vector mode still applies the vector threshold.
+  const usesFusion = draft.mode === 'hybrid' || draft.mode === 'automatic';
+  const showTuning = draft.mode !== 'lexical';
 
   // ---- Render -------------------------------------------------
   return (
@@ -203,12 +189,15 @@ export function MemoryRetrievalSettingsForm() {
           )}
 
           {/* ---------- Fusion tuning ---------- */}
-          {showFusionTuning && (
+          {showTuning && (
             <div className="rounded-md border border-border/60 p-3 space-y-3">
               <h4 className="text-[11px] font-semibold uppercase tracking-wider text-foreground">
-                {t('settings.retrieval.fusionTitle', 'Fusion Tuning')}
+                {usesFusion
+                  ? t('settings.retrieval.fusionTitle', 'Fusion Tuning')
+                  : t('settings.retrieval.vectorTuningTitle', 'Vector tuning')}
               </h4>
 
+{usesFusion && (
               <MemoryField
                 label={t('settings.retrieval.vectorAlpha', 'Vector weight (α)')}
                 help={t(
@@ -233,13 +222,15 @@ export function MemoryRetrievalSettingsForm() {
                   </span>
                 </div>
               </MemoryField>
+)}
 
               <div className="grid grid-cols-2 gap-2">
+{usesFusion && (
                 <MemoryField
                   label={t('settings.retrieval.rrfK', 'RRF k')}
                   help={t(
                     'settings.retrieval.rrfKHelp',
-                    'Smoothing constant for Reciprocal Rank Fusion. 60 is standard.',
+                    'Smoothing constant for rank fusion (60 is standard). Used only when the vector weight is exactly 0.5; any other weight uses weighted fusion.',
                   )}
                 >
                   <input
@@ -254,6 +245,8 @@ export function MemoryRetrievalSettingsForm() {
                     className={MEMORY_FIELD_INPUT_CLASS}
                   />
                 </MemoryField>
+)}
+{usesFusion && (
                 <MemoryField
                   label={t(
                     'settings.retrieval.minLexical',
@@ -276,6 +269,7 @@ export function MemoryRetrievalSettingsForm() {
                     className={MEMORY_FIELD_INPUT_CLASS}
                   />
                 </MemoryField>
+)}
                 <MemoryField
                   label={t(
                     'settings.retrieval.minVector',
@@ -330,9 +324,6 @@ export function MemoryRetrievalSettingsForm() {
                     'LLM Reranking',
                   )}
                 </h4>
-                <span className="text-[9px] font-medium text-muted-foreground rounded-sm bg-muted px-1 py-0.5 uppercase tracking-wider">
-                  {t('common.phase5', 'Phase 5')}
-                </span>
               </div>
             </div>
 
@@ -347,7 +338,9 @@ export function MemoryRetrievalSettingsForm() {
                 onChange={(e) =>
                   update('rerank_enabled', e.target.checked)
                 }
-                disabled={draft.mode === 'lexical'}
+                // Lexical mode cannot START reranking, but an already-on
+                // flag must stay switchable off.
+                disabled={draft.mode === 'lexical' && !draft.rerank_enabled}
                 className="h-3.5 w-3.5 rounded border-border text-primary focus:ring-2 focus:ring-primary focus:ring-offset-0 cursor-pointer"
               />
               <span className="font-medium text-foreground">
@@ -458,116 +451,30 @@ export function MemoryRetrievalSettingsForm() {
         </div>
       </MemorySection>
 
-      {/* ---------- Error surface ---------- */}
-      {patchSettings.error && !isSaving && (
-        <div className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/5 px-3 py-2 text-[11px] text-destructive">
-          <XIcon size={14} className="mt-0.5 shrink-0" />
-          <div>
-            <strong className="font-semibold">
-              {t('settings.retrieval.saveFailed', 'Save failed')}
-            </strong>
-            <p className="mt-0.5">{patchSettings.error.message}</p>
-          </div>
-        </div>
-      )}
-
-      {/* ---------- Sticky save bar ---------- */}
-      <div className="sticky bottom-4 z-10 flex items-center justify-between gap-2 rounded-md border border-border bg-card/95 px-3 py-2 shadow-lg backdrop-blur">
-        <span className="text-[10px] text-muted-foreground">
-          {isDirty
-            ? t(
-                'settings.retrieval.dirtyHint',
-                'You have unsaved changes',
-              )
-            : t(
-                'settings.retrieval.cleanHint',
-                'No unsaved changes',
-              )}
-        </span>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={handleReset}
-            disabled={!isDirty || isSaving}
-            className={cn(
-              'inline-flex h-7 items-center gap-1.5 rounded-sm border border-border bg-card px-2.5 text-[11px] font-medium text-foreground transition-colors',
-              'hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50',
-            )}
-          >
-            <RotateCcw size={11} />
-            {t('settings.retrieval.reset', 'Reset')}
-          </button>
-          <button
-            type="button"
-            onClick={handleSave}
-            disabled={!isDirty || isSaving}
-            className={cn(
-              'inline-flex h-7 items-center gap-1.5 rounded-sm bg-primary px-2.5 text-[11px] font-medium text-primary-foreground transition-colors',
-              'hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50',
-            )}
-          >
-            {isSaving ? (
-              <>
-                <Loader2 size={11} className="animate-spin" />
-                {t('settings.retrieval.saving', 'Saving...')}
-              </>
-            ) : (
-              <>
-                <Save size={11} />
-                {t('settings.retrieval.save', 'Save changes')}
-              </>
-            )}
-          </button>
-        </div>
-      </div>
+      <SettingsSaveBar
+        isDirty={hasChanges}
+        isSaving={isSaving}
+        error={patchSettings.error}
+        onSave={handleSave}
+        onReset={reset}
+      />
     </div>
   );
 }
 
 // ---------------------------------------------------------------------------
-// Helpers
+// Ownership
 // ---------------------------------------------------------------------------
 
-function deepClone<T>(v: T): T {
-  if (v === null || typeof v !== 'object') return v;
-  if (Array.isArray(v)) return v.map(deepClone) as T;
-  const out: Record<string, unknown> = {};
-  for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
-    out[k] = deepClone(val);
-  }
-  return out as T;
-}
-
-function computeDiff(
-  base: unknown,
-  draft: unknown,
-): Record<string, unknown> {
-  if (base === draft) return {};
-  if (
-    base === null ||
-    draft === null ||
-    typeof base !== 'object' ||
-    typeof draft !== 'object' ||
-    Array.isArray(base) ||
-    Array.isArray(draft)
-  ) {
-    return { __scalar: draft };
-  }
-  const diff: Record<string, unknown> = {};
-  const keys = new Set([
-    ...Object.keys(base as object),
-    ...Object.keys(draft as object),
-  ]);
-  for (const key of keys) {
-    const b = (base as Record<string, unknown>)[key];
-    const d = (draft as Record<string, unknown>)[key];
-    const sub = computeDiff(b, d);
-    if (Object.keys(sub).length === 0) continue;
-    if (Object.keys(sub).length === 1 && '__scalar' in sub) {
-      diff[key] = sub.__scalar;
-    } else {
-      diff[key] = sub;
-    }
-  }
-  return diff;
-}
+/** The `MemoryRetrievalSettings` keys this form is the single owner of. */
+const OWNED_KEYS = [
+  'mode',
+  'vector_alpha',
+  'min_lexical_score',
+  'min_vector_similarity',
+  'rrf_k',
+  'rerank_enabled',
+  'rerank_max_candidates',
+  'rerank_timeout_seconds',
+  'rerank_batch_size',
+] as const satisfies readonly (keyof MemoryRetrievalSettings)[];

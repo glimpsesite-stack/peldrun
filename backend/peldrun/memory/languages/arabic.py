@@ -55,6 +55,48 @@ keyboard. Grouping them with the Arabic pack keeps the English
 pack purely English and the Arabic pack "the complete Arabic
 dictionary" (Arabic script plus its Latin-script
 transliterations).
+
+Post-migration expansion
+------------------------
+The patterns below have been EXPANDED beyond the original
+byte-for-byte port with additional modern-standard-Arabic
+(MSA) coverage. Each addition addresses a concrete gap
+observed in operator logs (see the P1.5 memory-search fallback
+fix):
+
+  * ``type_hints[PREFERENCE]`` -- added first-person forms
+    (``أحب``, ``احب``, ``أكره``, ``اكره``, ``أرغب``, ``ارغب``,
+    ``يعجبني``, ``تعجبني``) and their non-hamza variants.
+    Without these, the most natural way a user expresses a
+    preference ("I love X", "I hate Y") was not classified,
+    so it was never extracted.
+
+  * ``type_hints[EPISODIC]`` -- added common past-tense verbs
+    (``زرت``, ``ذهبت``, ``رحت``, ``سافرت``, ``قابلت``,
+    ``عملت``, ``عشت``, ``ولدت``, ``تخرجت``, ``بدأت``,
+    ``انتهيت``). These are the verbs that produce
+    biographical events; without them, "I visited Egypt last
+    August" -- the exact phrasing of the operator's stored
+    memory -- was not extracted.
+
+  * ``directed_patterns`` -- added recall phrasings
+    (``قل لي عني``, ``أخبرني عني``, ``حدثني عني``,
+    ``معلوماتي``, ``بياناتي``, ``ذكرياتك عني``, and variants).
+    These are the recall requests the router must recognize
+    to trigger memory search; without them the router's
+    DIRECTED decision fell through and the agent had to rely
+    solely on the tool description.
+
+  * ``greeting_patterns`` -- added time-of-day greetings
+    (``صباح الخير``, ``صباح النور``, ``مساء الخير``,
+    ``مساء النور``).
+
+Dialect coverage (Egyptian, Gulf, Levantine, Maghrebi) is
+deliberately OUT OF SCOPE for this file. It will be added as
+a separate ``arabic_dialects.py`` pack once golden tests are
+in place, so that ``arabic.py`` remains the canonical MSA
+reference and dialect false positives cannot contaminate
+MSA behavior.
 """
 
 from __future__ import annotations
@@ -107,22 +149,48 @@ PACK = LanguagePack(
     # non-letter. The original inline patterns omitted ``\b`` for
     # this reason and the port preserves that choice exactly.
     #
-    # Both hamza and non-hamza forms are NOT duplicated here --
-    # the classifier runs on RAW text but ``re.IGNORECASE`` does
-    # not help with hamza. The original source listed only the
-    # hamza form for PREFERENCE/EPISODIC; port it verbatim.
+    # The original port listed only the hamza form for
+    # PREFERENCE/EPISODIC (that was byte-identical to the
+    # pre-refactor source). Post-migration expansion adds BOTH
+    # hamza and non-hamza forms for the same verbs, because
+    # Arabic speakers routinely omit the initial hamza on mobile
+    # keyboards. ``re.IGNORECASE`` does not help with hamza
+    # (they are distinct codepoints, not case variants), so the
+    # duplication is necessary, not redundant.
     # ------------------------------------------------------------------
     type_hints={
         MemoryType.PREFERENCE: [
-            r"أفضل",       # "prefer" (1st person)
+            r"أفضل",       # "prefer" (1st person, hamza)
+            r"افضل",       # "prefer" (1st person, no hamza)
             r"يفضل",       # "prefer" (3rd masc.)
             r"تفضل",       # "prefer" (3rd fem. / 2nd masc.)
+            r"أحب",        # "love / like" (1st person, hamza)
+            r"احب",        # "love / like" (1st person, no hamza)
             r"يحب",        # "like" (3rd masc.)
             r"تحب",        # "like" (3rd fem.)
+            r"أكره",       # "hate" (1st person, hamza)
+            r"اكره",       # "hate" (1st person, no hamza)
             r"يكره",       # "hate" (3rd masc.)
             r"تكره",       # "hate" (3rd fem.)
-            r"دائماً",     # "always"
-            r"أبداً",      # "never"
+            r"أرغب",       # "desire / prefer" (1st, hamza)
+            r"ارغب",       # "desire / prefer" (1st, no hamza)
+            r"يعجبني",     # "I like it" (3rd masc. to 1st)
+            r"تعجبني",     # "I like it" (3rd fem. to 1st)
+            # BARE ADVERBS REMOVED (bug caught by the dialect safety
+            # audit's TestDialectSafetyAudit::test_msa_remain_is_not_preference):
+            #   "دائماً" (always) and "أبداً" (never) are adverbs,
+            #   not preferences. In isolation they matched neutral
+            #   statements:
+            #     "أبقى معك دائماً"    (I remain with you always)
+            #     "دائماً أنسى مفاتيحي" (I always forget my keys)
+            #     "لن أعود أبداً"       (I will never come back)
+            #   All were classified PREFERENCE and auto-extracted --
+            #   noise pollution in the memory store.
+            #
+            #   The preference-verb patterns above already cover
+            #   legitimate uses ("أفضل القهوة دائماً" matches "أفضل"
+            #   first). The bare adverbs added NO signal, only
+            #   false positives. Removed.
         ],
         MemoryType.DECISION: [
             r"قررنا",              # "we decided"
@@ -141,12 +209,26 @@ PACK = LanguagePack(
             r"أخيراً",             # "finally"
         ],
         MemoryType.EPISODIC: [
+            # --- temporal markers ---
             r"أمس",                    # "yesterday"
             r"اليوم",                  # "today"
             r"الأسبوع\s+الماضي",       # "last week"
+            # --- event-result verbs ---
             r"حدث",                    # "happened"
             r"فشل",                    # "failed"
             r"نجح",                    # "succeeded"
+            # --- common past-tense verbs (biographical events) ---
+            r"زرت",                    # "I visited"
+            r"ذهبت",                   # "I went"
+            r"رحت",                    # "I went" (colloquial / regional)
+            r"سافرت",                  # "I traveled"
+            r"قابلت",                  # "I met"
+            r"عملت",                   # "I worked / made"
+            r"عشت",                    # "I lived"
+            r"ولدت",                   # "I was born / gave birth"
+            r"تخرجت",                  # "I graduated"
+            r"بدأت",                   # "I started"
+            r"انتهيت",                 # "I finished"
         ],
     },
 
@@ -168,6 +250,10 @@ PACK = LanguagePack(
         r"أهلا",                   # "welcome" (hamza form)
         r"اهلا",                   # "welcome" (non-hamza)
         r"السلام\s*عليكم",         # "peace be upon you"
+        r"صباح\s+الخير",           # "good morning"
+        r"صباح\s+النور",           # "good morning" (reply form)
+        r"مساء\s+الخير",           # "good evening"
+        r"مساء\s+النور",           # "good evening" (reply form)
         r"salam",
         r"assalam",
         r"salaam",
@@ -184,6 +270,7 @@ PACK = LanguagePack(
     # was needed).
     # ------------------------------------------------------------------
     directed_patterns=[
+        # --- existing recall / decision verbs ---
         r"تذكر",                         # "remember" (2nd masc.)
         r"تتذكر",                        # "do you remember"
         r"هل\s+تذكر",                    # "do you remember" (quest.)
@@ -194,6 +281,19 @@ PACK = LanguagePack(
         r"ماذا\s+تعرف\s+عني",            # "what do you know about me"
         r"ما\s+دوري",                    # "what is my role"
         r"ما\s+خلفيتي",                  # "what is my background"
+        # --- recall phrasings (self-inquiry) ---
+        r"قل\s+لي\s+عني",                # "tell me about me"
+        r"حدثني\s+عني",                  # "tell me about me" (variant)
+        r"أخبرني\s+عني",                 # "inform me about me" (hamza)
+        r"اخبرني\s+عني",                 # "inform me about me" (no hamza)
+        r"ذكرياتك\s+عني",                # "your memories of me"
+        # --- possessive info nouns (self-inquiry) ---
+        r"معلوماتي",                     # "my information"
+        r"بياناتي",                      # "my data"
+        # --- question forms of "do you know me" ---
+        r"هل\s+تعرف\s+عني",              # "do you know about me"
+        r"ما\s+تعرفه\s+عني",             # "what you know about me"
+        r"ماذا\s+تعرفين\s+عني",          # "what do you know about me" (fem.)
     ],
 
     # ------------------------------------------------------------------

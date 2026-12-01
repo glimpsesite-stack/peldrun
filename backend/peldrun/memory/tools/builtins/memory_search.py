@@ -62,6 +62,18 @@ Design invariants
    matches. It is NOT an error. The agent decides whether to
    proceed without memory.
 
+   NOTE: with ``allow_recency_fallback=True`` (the default),
+   a keyword query that matches nothing now falls back to
+   listing recent memories instead of returning empty. A
+   zero-result response therefore means the applicable scope
+   is genuinely empty -- not merely that the query phrasing
+   missed the stored entries. This is the fix for the
+   "I don't know you" failure mode reported by operators:
+   the agent's semantic query misses the stored facts (which
+   are phrased differently), the fallback surfaces the
+   recency list, and the agent sees the actual content
+   instead of a misleading empty result.
+
 8. **Scope resolution supports both explicit and contextual.**
    Callers either pass ``scope_type`` + ``scope_id`` (search a
    specific scope — used by "search only project memory" UI
@@ -164,9 +176,19 @@ class MemorySearchTool:
     name: str = "memory_search"
     description: str = (
         "Search the user's and project's memory for entries relevant "
-        "to a query. Use when you need to recall facts, preferences, "
-        "or decisions that may have been stored earlier in this "
-        "conversation or by previous sessions."
+        "to a query. ALWAYS call this tool when the user asks what "
+        "you know about them, their preferences, projects, or past "
+        "decisions. Never answer 'I don't know you' or 'I don't have "
+        "any information about you' without calling this tool first. "
+        "For open-ended personal questions ('what do you know about "
+        "me?', 'tell me about myself'), pass an empty query string "
+        "to list the most recent memories. For specific questions "
+        "('what did we decide about X?'), pass a focused keyword "
+        "query. When a keyword query returns zero matches, the tool "
+        "automatically retries with an empty query (recency listing) "
+        "so a zero-result response from this tool genuinely means "
+        "the applicable scope is empty, not merely that the query "
+        "phrasing missed the stored entries."
     )
 
     def __init__(
@@ -213,6 +235,7 @@ class MemorySearchTool:
         project_id: Optional[str] = None,
         user_id: Optional[str] = None,
         limit: Optional[int] = None,
+        allow_recency_fallback: bool = True,
     ) -> Dict[str, Any]:
         """Search memory entries and return a formatted result.
 
@@ -256,6 +279,30 @@ class MemorySearchTool:
             programmer parameter, not user input, so a caller
             passing ``limit=9999`` has a bug that should surface
             loudly.
+
+        allow_recency_fallback
+            Controls the empty-result recency fallback. When
+            ``True`` (the default), a keyword query that returns
+            zero matches automatically retries with an empty
+            query (a recency listing) before reporting a
+            zero-count success. When ``False``, the tool
+            preserves strict keyword-only semantics: zero
+            matches means zero results, even when the scope
+            contains recent memories.
+
+            The default is ``True`` because the alternative
+            produces worse behavior in practice: a user asking
+            "what do you know about me?" with a phrasal query
+            ("who am I, personal info, projects, preferences")
+            gets zero matches (the stored facts are phrased
+            differently), and the agent then either reports
+            "I don't know you" or invents an answer. The
+            fallback surfaces the recent memories so the agent
+            can read the actual content and decide relevance.
+
+            Callers who need the old strict behavior (agent
+            intends to report "no matching memories found"
+            rather than receive a recent list) pass ``False``.
 
         Returns
         -------
@@ -424,6 +471,7 @@ class MemorySearchTool:
                 route=route,
                 provider=self._port,
                 settings=effective_settings,
+                allow_recency_fallback=allow_recency_fallback,
             )
         except MemoryUnavailableError as exc:
             logger.error(

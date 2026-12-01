@@ -29,7 +29,6 @@ export const GlobalTooltip: React.FC = () => {
   const hideTooltip = () => {
     const target = currentTargetRef.current;
     if (target) {
-      // Restore native title attribute if it was intercepted
       const originalTitle = target.getAttribute("data-peldrun-title");
       if (originalTitle) {
         target.setAttribute("title", originalTitle);
@@ -59,7 +58,7 @@ export const GlobalTooltip: React.FC = () => {
     const spaceRight = viewportWidth - rect.right;
 
     const MIN_VERTICAL_SPACE = 40;
-    const MIN_HORIZONTAL_SPACE = 120; // Estimated safe width for horizontal tooltips
+    const MIN_HORIZONTAL_SPACE = 120;
 
     let resolvedPlacement: TooltipPlacement;
 
@@ -72,7 +71,6 @@ export const GlobalTooltip: React.FC = () => {
     } else if (requestedPosition === "top") {
       resolvedPlacement = spaceTop >= MIN_VERTICAL_SPACE ? "top" : "bottom";
     } else {
-      // Automatic detection based on element screen anchors
       if (spaceLeft < 70 && spaceRight >= MIN_HORIZONTAL_SPACE) {
         resolvedPlacement = "right";
       } else if (spaceRight < 70 && spaceLeft >= MIN_HORIZONTAL_SPACE) {
@@ -218,12 +216,28 @@ export const GlobalTooltip: React.FC = () => {
         left: `${tooltip.x}px`,
         top: `${tooltip.y}px`,
         transform: getTransformOriginAndOffset(tooltip.placement),
+        maxWidth: "min(320px, calc(100vw - 16px))",
       }}
-      className="fixed z-[9999] pointer-events-none select-none whitespace-nowrap rounded-md
-        bg-zinc-950/95 px-2.5 py-1 text-xs font-medium text-zinc-200
-        shadow-[0_4px_20px_rgba(0,0,0,0.55)] border border-zinc-800/80
-        backdrop-blur-md transition-opacity duration-150 ease-out
-        animate-in fade-in zoom-in-95"
+      className="
+        fixed z-[9999] pointer-events-none select-none
+        w-max whitespace-normal break-words
+        rounded-md px-2.5 py-1.5
+        text-xs font-medium leading-snug text-left
+        transition-opacity duration-150 ease-out
+        animate-in fade-in zoom-in-95
+
+
+        bg-white/95 text-zinc-900
+        border border-zinc-200
+        shadow-[0_4px_20px_rgba(0,0,0,0.15)]
+
+
+        dark:bg-zinc-950/95 dark:text-zinc-200
+        dark:border-zinc-800/80
+        dark:shadow-[0_4px_20px_rgba(0,0,0,0.55)]
+
+        backdrop-blur-md
+      "
     >
       {tooltip.text}
     </div>,

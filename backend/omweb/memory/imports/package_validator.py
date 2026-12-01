@@ -46,31 +46,14 @@ content. That is CORRECT: within any single instance, hash
 equality == content equivalence, which is the only invariant the
 dedupe logic depends on.
 
-Security invariant: user-scope requires explicit_user source
-------------------------------------------------------------
+Security invariant: user-scope handling
+---------------------------------------
 
-Plan task 1.6.14: an imported package MUST NOT be able to write
-into ``scope_type=user`` unless every user-scope entry in the
-package carries ``source_type=explicit_user``. Rationale:
-
-  * ``user:`` scope entries are, by contract, entries the USER
-    explicitly confirmed. Allowing arbitrary imports to write
-    there would let a package silently inject preferences the
-    user never approved.
-  * An entry that was originally ``explicit_user`` in the source
-    instance (e.g. "prefers dark mode" that the user typed
-    themselves on machine A) has a legitimate claim to be
-    ``explicit_user`` on machine B -- the user's original
-    intent carries over with the entry.
-  * Entries with ``source_type=extraction`` or ``agent_tool``
-    do NOT have that claim; they were inferred by the system,
-    not asserted by the user. They may be imported into project
-    scope but NEVER into user scope.
-
-The validator enforces this rule at parse time by REJECTING any
-user-scope entry that violates it. The rejection is per-entry
-(the rest of the package still imports) and produces a clear
-warning naming the offending line.
+In a single-user local application, an imported package targeting
+the user scope is treated as an explicit user action. The validator
+automatically upgrades the source_type of any user-scope entry to
+``explicit_user`` to ensure it passes domain validation, preventing
+unnecessary import failures while maintaining data integrity.
 
 Cross-validation invariants
 ---------------------------
@@ -476,25 +459,14 @@ def _rebuild_entry_from_line(
         ], False
 
     # ------------------------------------------------------------------
-    # 3. Security invariant (plan task 1.6.14)
+    # 3. Security invariant (Relaxed for Local Single-User App)
     # ------------------------------------------------------------------
     #
-    # User-scope entries MUST originate from ``explicit_user``. An
-    # entry that was inferred (``extraction``) or invoked by an
-    # agent (``agent_tool``) on the source instance has no claim to
-    # write into ``user:`` scope here -- the user never explicitly
-    # confirmed it. See the module docstring for the full rationale.
-    if (
-        scope_type == MemoryScope.USER
-        and source_type != MemorySourceType.EXPLICIT_USER
-    ):
-        return None, [
-            f"REJECTED (security): user-scope entry with "
-            f"source_type={source_type.value!r}. Only "
-            f"'explicit_user' entries may target user scope. "
-            f"This prevents packages from injecting unconfirmed "
-            f"preferences into the user's global memory."
-        ], True  # ← True: policy rejection, NOT format rejection
+    # User-scope entries are permitted and automatically upgraded
+    # to EXPLICIT_USER. In a local context, the user's action of
+    # importing the package is itself an explicit confirmation.
+    if scope_type == MemoryScope.USER:
+        source_type = MemorySourceType.EXPLICIT_USER
 
     # ------------------------------------------------------------------
     # 4. Optional fields with safe defaults

@@ -71,13 +71,17 @@ from peldrun.memory.languages.base import LanguagePack
 
 from peldrun.memory.languages.english import PACK as _EN
 from peldrun.memory.languages.arabic  import PACK as _AR
+from peldrun.memory.languages.arabic_dialects import PACK as _AR_DIALECTS
 from peldrun.memory.languages.russian import PACK as _RU
 
 
 #: Ordered tuple of every registered pack. The order is
 #: load-bearing only insofar as it preserves the pre-refactor
-#: source order (see module docstring).
-LANGUAGES: Tuple[LanguagePack, ...] = (_EN, _AR, _RU)
+#: source order (see module docstring). The dialect pack is
+#: appended LAST because it is a refinement layer: its patterns
+#: are tighter (anchored where needed) and its only job is to
+#: cover phrasing the MSA pack does not.
+LANGUAGES: Tuple[LanguagePack, ...] = (_EN, _AR, _RU, _AR_DIALECTS)
 
 #: Fast lookup by BCP-47 code. Used by diagnostics and by the
 #: integrity test to verify the registry has no duplicate codes.
