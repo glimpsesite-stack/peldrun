@@ -39,17 +39,50 @@ def get_sidecar_path(session_dir: Union[str, Path]) -> Path:
 def resolve_model_budget_profile(
     model_id: Optional[str],
     storage_root: Optional[Path] = None,
+    strict: bool = False,
 ) -> Tuple[int, int, BudgetRatios]:
     """
     Resolve context_window, max_output_tokens, and section ratios for a model.
     Reads persisted configurations from models_budget.json, falling back
     gracefully to standard defaults if the profile is not yet configured.
+
+    Parameters
+    ----------
+    model_id
+        The model whose budget should be looked up.
+    storage_root
+        Optional root directory containing models_budget.json /
+        models_metadata.json. When omitted, the resolver scans the
+        default storage/data locations.
+    strict
+        [FIX-NO-HARDCODED-FALLBACK] When ``True``, this function
+        REFUSES to return the built-in (8192, 1500) defaults and
+        raises ``ValueError`` instead. Used by callers that MUST
+        operate on the model's real context window -- specifically
+        ``ContextManager._default_budget_metadata`` when it is
+        resolving a fallback budget for a sidecar-less caller.
+
+        Why this flag exists: a silent 8192/1500 fallback is a
+        production hazard. A 1M-token Gemini model would be
+        provisioned with an 8k window (128x under-budget, forcing
+        massive truncation), and a small local model would be
+        over-provisioned, wasting quota. Callers that cannot tolerate
+        this ambiguity -- such as the context builder when no sidecar
+        carries a real budget -- pass ``strict=True`` to fail loudly
+        rather than silently mis-sizing the prompt.
     """
     default_context = 8192
     default_output = 1500
     default_ratios = BudgetRatios()
 
     if not model_id:
+        if strict:
+            raise ValueError(
+                "resolve_model_budget_profile was called with "
+                "strict=True but model_id is None. A concrete model "
+                "ID is required for a strict lookup (no fallback "
+                "defaults are permitted on this path)."
+            )
         return default_context, default_output, default_ratios
 
     candidate_paths: List[Path] = []
@@ -184,6 +217,20 @@ def resolve_model_budget_profile(
     # Context" and fill in the authoritative values (or use Auto-Detect
     # which fetches from the provider's API).
     # ------------------------------------------------------------------
+    # [FIX-NO-HARDCODED-FALLBACK] When the caller demands a strict
+    # lookup, the unknown-model case must fail loudly instead of
+    # silently returning the built-in defaults. See the function
+    # docstring for the full rationale.
+    if strict:
+        raise ValueError(
+            f"No context-window metadata found for model {model_id!r} "
+            f"in models_budget.json or models_metadata.json. "
+            f"Configure it in Model Budgets & Context, or run "
+            f"Auto-Detect from the provider's API. (strict=True was "
+            f"requested by the caller; the resolver would otherwise "
+            f"return {default_context}/{default_output}.)"
+        )
+
     logger.warning(
         "No context-window metadata found for model %r in models_budget.json "
         "or models_metadata.json. Falling back to conservative default "

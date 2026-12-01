@@ -33,7 +33,7 @@ export function LiveStatusIndicator({
   elapsedSeconds,
 }: LiveStatusIndicatorProps) {
   return (
-    <div className="flex items-center justify-between px-3.5 py-2.5 bg-muted/40 text-foreground transition-all rounded-md border border-border/40">
+    <div className="flex items-center justify-between px-3.5 py-2.5  text-black transition-all">
       <div className="flex items-center gap-2.5 text-xs">
         <AIThinkingLoader
           message={message}

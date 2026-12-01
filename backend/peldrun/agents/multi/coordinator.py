@@ -458,6 +458,134 @@ class MultiAgentCoordinator:
 
         return core_tools
 
+    def _build_child_sidecar(self, child_run_id: Any) -> Optional[Any]:
+        """
+        [FIX-CHILD-BUDGET] Build a minimal ContextSidecar for a delegated
+        child run that inherits the PARENT's BudgetMetadata verbatim.
+
+        Why this exists
+        ---------------
+        The child run issued by MultiAgentCoordinator has no natural
+        conversation history of its own -- its prompt is fully
+        synthesized from the parent's instruction + context_data via
+        ContextBridge. It DOES, however, need a valid budget spec so
+        that ``ContextManager.build_messages`` can enforce section
+        quotas:
+
+            budget_spec = sidecar.budget if sidecar else None
+            controller = TokenBudgetController(budget_spec)
+
+        Without this propagation the child would either crash (pre
+        fix) or fall back to a defensive default budget (post-fix),
+        which would silently under- or over-provision the child's
+        context window versus the active model's REAL capacity (e.g.
+        an 8k default instead of the 1M tokens that Gemini/Claude-
+        family models actually support, or a 1M default instead of
+        the 64k DeepSeek actually supports).
+
+        What gets propagated
+        --------------------
+        * ``budget``        -- the EXACT parent BudgetMetadata object,
+                               already resolved for the active model
+                               via ``resolve_model_budget_profile``
+                               when the parent run was started. No
+                               hardcoded numbers, no re-resolution,
+                               no second source of truth.
+        * ``model_id``      -- parent's model ID (telemetry only).
+        * ``summary``       -- empty SummaryState (child has no
+                               compaction history).
+        * ``conversation``  -- [] (parent's turns MUST NOT leak into
+                               the child prompt; the child receives
+                               only its synthesized instruction from
+                               ``ContextBridge.format_child_prompt``).
+        * ``current_execution`` -- None (child starts a fresh turn;
+                               no parent telemetry bleeds into the
+                               child's system block).
+
+        Returns
+        -------
+        ContextSidecar
+            When the parent has a sidecar carrying a budget.
+        None
+            When parent_request is absent, carries no sidecar, or the
+            sidecar has no budget -- the caller then falls through to
+            the defensive fallback in ``ContextManager`` (which itself
+            is expected to warn rather than silently apply a magic
+            number; see ``builder.py``'s ``_default_budget_metadata``).
+
+        Notes
+        -----
+        Both channels are inspected for the parent sidecar:
+          1. ``parent_request.metadata["sidecar"]``  -- the channel
+             ``peldrun_engine`` currently uses.
+          2. ``parent_request.context_sidecar`` field -- the typed
+             field on RunRequest, used by tests and any caller that
+             prefers the typed API.
+        """
+        if self._parent_request is None:
+            return None
+
+        parent_meta = getattr(self._parent_request, "metadata", None)
+        if not isinstance(parent_meta, dict):
+            parent_meta = {}
+
+        # Channel 1: metadata (peldrun_engine's wiring).
+        parent_sidecar = (
+            parent_meta.get("sidecar")
+            or parent_meta.get("context_sidecar")
+        )
+        # Channel 2: the typed field on RunRequest.
+        if parent_sidecar is None:
+            parent_sidecar = getattr(
+                self._parent_request, "context_sidecar", None
+            )
+
+        if parent_sidecar is None:
+            logger.debug(
+                "No parent sidecar found for child run %s (parent %s). "
+                "Child will rely on defensive fallback budget.",
+                child_run_id,
+                getattr(self._parent_request, "run_id", "?"),
+            )
+            return None
+
+        parent_budget = getattr(parent_sidecar, "budget", None)
+        if parent_budget is None:
+            logger.debug(
+                "Parent sidecar for run %s has no budget attached; "
+                "child %s will rely on defensive fallback budget.",
+                getattr(self._parent_request, "run_id", "?"),
+                child_run_id,
+            )
+            return None
+
+        try:
+            from datetime import datetime, timezone
+
+            from peldrun.context.schema import (
+                ContextSidecar,
+                SummaryState,
+            )
+
+            return ContextSidecar(
+                session_id=str(child_run_id),
+                schema_version=1,
+                built_at=datetime.now(timezone.utc).isoformat(),
+                model_id=getattr(parent_sidecar, "model_id", None),
+                summary=SummaryState(),
+                conversation=[],
+                current_execution=None,
+                budget=parent_budget,
+            )
+        except Exception as sidecar_err:
+            logger.warning(
+                "Failed to construct child sidecar for run %s: %s. "
+                "Child will rely on defensive fallback budget.",
+                child_run_id,
+                sidecar_err,
+            )
+            return None
+
     @staticmethod
     def _extract_result_text(state: ExecutionState) -> str:
         """Extract final assistant message text from execution state."""
@@ -661,30 +789,55 @@ class MultiAgentCoordinator:
 
         # 3. Enforce Branching Ceiling (max_child_runs)
         #
-        # [P2 FIX — child_run_count release]
-        # The historical implementation incremented
-        # ``_child_run_count`` on admission but NEVER decremented
-        # it, regardless of the child's outcome. After
-        # ``max_child_runs`` delegations — successful, failed,
-        # cancelled, or crashed — the counter stayed saturated and
-        # every subsequent delegation returned
-        # ``CHILD_RUN_LIMIT_EXCEEDED`` for the rest of the parent
-        # run, even though all prior children had long since
-        # finished.
+        # [FIX-CUMULATIVE-CHILD-LIMIT] ``_child_run_count`` is a
+        # CUMULATIVE counter of children SPAWNED by this parent run.
+        # It is NEVER decremented -- not on success, failure,
+        # cancellation, timeout, or any early exit. Once the counter
+        # reaches ``budget.max_child_runs``, further delegations are
+        # rejected with ``CHILD_RUN_LIMIT_EXCEEDED`` for the rest of
+        # the parent run.
         #
-        # The fix wraps the ENTIRE work after the counter increment
-        # in a try/finally that decrements unconditionally. Every
-        # return path (success, failure, cancellation, early exit)
-        # now releases the slot. The concurrency semaphore already
-        # handles the parallel-limit case; the branch counter is a
-        # cumulative limit and needs the release-on-finish
-        # semantics.
+        # Why this MUST be cumulative, not decremented
+        # --------------------------------------------
+        # The previous revision wrapped this block in a
+        # ``try/finally`` that decremented the counter unconditionally
+        # after each child completed. That inadvertently turned
+        # ``max_child_runs`` into a CONCURRENCY limit -- which is
+        # ALREADY enforced by ``self._concurrency_semaphore`` (sized
+        # by ``max_parallel_children``). The combined effect was:
+        #
+        #   Parent spawns child 1 -> counter=1 -> child fails -> counter=0
+        #   Parent spawns child 2 -> counter=1 -> child fails -> counter=0
+        #   Parent spawns child 3 -> counter=1 -> child fails -> counter=0
+        #   Parent spawns child 4 -> counter=1 -> child fails -> counter=0
+        #   ...  infinite loop (bounded only by the parent's
+        #        max_steps, which is exactly the runaway we're trying
+        #        to prevent)
+        #
+        # Observed in job_ffd97734c0c7: three children failed on a
+        # spurious 12,000-token ceiling, and the parent kept spawning
+        # more because the counter reset after each failure.
+        #
+        # The two counters are intentionally orthogonal:
+        #
+        #   * ``_child_run_count``  -> CUMULATIVE (this method)
+        #                              governs ``max_child_runs``.
+        #   * ``_concurrency_semaphore`` -> CONCURRENCY (below)
+        #                              governs ``max_parallel_children``.
+        #
+        # Do NOT reintroduce a decrement here without ALSO either
+        # (a) introducing a separate cumulative counter, or (b)
+        # confirming with the plan that ``max_child_runs`` has
+        # officially changed semantics to a parallel cap. It has not.
         max_allowed_children = budget.max_child_runs if budget else 3
         async with self._lock:
             if self._child_run_count >= max_allowed_children:
                 err_msg = (
                     f"Delegation rejected: Spawning limit exceeded. "
-                    f"Maximum allowed child runs is {max_allowed_children}."
+                    f"Maximum allowed child runs is {max_allowed_children}. "
+                    f"Total spawned so far: {self._child_run_count}. "
+                    f"This is a CUMULATIVE limit for the parent run -- "
+                    f"further delegations will also be rejected."
                 )
                 logger.warning(err_msg)
                 return DelegationResult(
@@ -699,27 +852,24 @@ class MultiAgentCoordinator:
                     duration_seconds=round(time.time() - start_time, 3),
                 )
             self._child_run_count += 1
-
-        try:
-            return await self._delegate_inner(
-                task=task,
-                child_run_id=child_run_id,
-                specialist_key=specialist_key,
-                budget=budget,
-                parent_id_str=parent_id_str,
-                root_id_str=root_id_str,
-                start_time=start_time,
-            )
-        finally:
-            # Always release the slot, regardless of outcome.
-            async with self._lock:
-                self._child_run_count = max(
-                    0, self._child_run_count - 1
-                )
-            logger.debug(
-                "Delegation slot released (active children: %d)",
+            logger.info(
+                "Delegation slot reserved (spawned %d/%d children so far)",
                 self._child_run_count,
+                max_allowed_children,
             )
+
+        # NOTE: no try/finally decrement here. The counter is
+        # cumulative by design; see the comment block above.
+        return await self._delegate_inner(
+            task=task,
+            child_run_id=child_run_id,
+            specialist_key=specialist_key,
+            budget=budget,
+            effective_instruction=effective_instruction,
+            parent_id_str=parent_id_str,
+            root_id_str=root_id_str,
+            start_time=start_time,
+        )
 
     async def _delegate_inner(
         self,
@@ -728,6 +878,7 @@ class MultiAgentCoordinator:
         child_run_id: Any,
         specialist_key: str,
         budget: Any,
+        effective_instruction: str,
         parent_id_str: str,
         root_id_str: str,
         start_time: float,
@@ -740,24 +891,6 @@ class MultiAgentCoordinator:
         duplicating the decrement across the ~15 return paths inside
         this method.
         """
-        # 4. Acquire Concurrency Semaphore
-        async with self._concurrency_semaphore:
-            child_agent = self._resolve_specialist_instance(specialist_key)
-            if not child_agent and self._execute_fn is None:
-                err_msg = f"Target specialist agent '{task.target_agent_id}' could not be cleanly initialized."
-                logger.error(err_msg)
-                return DelegationResult(
-                    task_id=task.task_id,
-                    child_run_id=child_run_id,
-                    parent_run_id=task.parent_run_id,
-                    root_run_id=task.root_run_id or task.parent_run_id,
-                    success=False,
-                    status=DelegationStatus.FAILED,
-                    error=err_msg,
-                    error_code="SPECIALIST_INITIALIZATION_FAILED",
-                    duration_seconds=round(time.time() - start_time, 3),
-                )
-
         # 4. Acquire Concurrency Semaphore
         async with self._concurrency_semaphore:
             child_agent = self._resolve_specialist_instance(specialist_key)
@@ -895,6 +1028,37 @@ class MultiAgentCoordinator:
                 if effective_search_cfg is not None:
                     child_metadata["search_config"] = effective_search_cfg
 
+                # [FIX-CHILD-BUDGET] Propagate the parent's
+                # BudgetMetadata to the child via a minimal
+                # ContextSidecar.
+                #
+                # Rationale (in brief; full detail in the helper's
+                # docstring):
+                #   * The child runs with ``llm_config = parent.llm_config``
+                #     (see below), so the parent's budget -- which
+                #     encodes the ACTIVE model's real context window
+                #     -- is authoritative for the child as well.
+                #   * ``ContextManager.build_messages`` needs a
+                #     non-None ``sidecar.budget`` to construct
+                #     ``TokenBudgetController``. Without it the child
+                #     crashes (pre-fix) or falls back to a defensive
+                #     default (post-fix), both of which are wrong
+                #     because they mis-size the child's window.
+                #   * The child's conversation is [] -- only the
+                #     ContextBridge-synthesized instruction survives
+                #     into the child prompt; no parent turn leaks.
+                #
+                # The sidecar is exposed on BOTH channels for
+                # robustness across consumers:
+                #   1. ``context_sidecar`` typed field (executor's
+                #      priority path).
+                #   2. ``metadata["sidecar"]`` (legacy channel read
+                #      by older executor versions and any wrapper
+                #      that bypasses the typed field).
+                _child_sidecar = self._build_child_sidecar(child_run_id)
+                if _child_sidecar is not None:
+                    child_metadata["sidecar"] = _child_sidecar
+
                 child_req = RunRequest(
                     run_id=child_run_id,
                     job_id=child_job_id,
@@ -910,6 +1074,7 @@ class MultiAgentCoordinator:
                     delegation_depth=task.delegation_depth,
                     delegation_allowed=False,
                     budget=budget,
+                    context_sidecar=_child_sidecar,
                     metadata=child_metadata,
                 )
 

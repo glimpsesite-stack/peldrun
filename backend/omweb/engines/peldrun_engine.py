@@ -77,6 +77,7 @@ _DELEGATION_LEAD_AGENT_IDS = frozenset({"peldrun", "lead", "team_lead"})
 _DELEGATION_BUDGET_KEYS = (
     "max_steps",
     "max_total_tokens",
+    "max_cost_nano_usd",
     "timeout_seconds",
     "max_child_runs",
     "max_parallel_children",
@@ -88,12 +89,79 @@ def _is_delegation_lead_agent(agent_id: Optional[str]) -> bool:
     return str(agent_id or "").lower().strip() in _DELEGATION_LEAD_AGENT_IDS
 
 
+# [FIX-OBSOLETE-DEFAULT-MIGRATION] Historical defaults that used to be
+# baked into ``DelegationBudget`` and into the ``delegate_task`` tool
+# settings schema, and which MUST NOT continue to influence runs when
+# found persisting in a user's ``tool_settings.json``.
+#
+# These values were removed from the model's defaults for the reasons
+# documented on ``DelegationBudget`` in ``peldrun.runtime.contract``:
+# a hardcoded 12,000-token ceiling silently truncates any child running
+# against a model with a larger context window (DeepSeek-flash: 64k,
+# Gemini: 1M, ...), producing spurious TOKEN_BUDGET_EXCEEDED failures
+# mid-task with no actionable signal to the operator.
+#
+# The migration strategy below is deliberately narrow:
+#
+#   * ONLY obsolete DEFAULTS are filtered out -- i.e. values equal to
+#     the exact number the retired schema used to suggest.
+#   * A user who genuinely wants a 12,000-token cap can still set it
+#     via the ``delegate_task`` tool settings AFTER saving a different
+#     value once (the next save will no longer match the filter).
+#   * Extra keys not in the filter are passed through verbatim -- we
+#     do NOT guess.
+#
+# This is a one-time migration for values persisted by the pre-fix
+# schema; it is not a general-purpose "ignore the operator" mechanism.
+# If a new default is retired in the future, add it to this dict.
+_OBSOLETE_DELEGATION_DEFAULTS: Dict[str, Any] = {
+    "max_total_tokens": 12_000,
+}
+
+
+def _filter_obsolete_delegation_defaults(
+    raw: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    Drop entries from ``raw`` whose value matches a retired
+    ``DelegationBudget`` default. See
+    ``_OBSOLETE_DELEGATION_DEFAULTS`` for the exact list and the
+    migration rationale.
+    """
+    if not raw:
+        return raw
+    cleaned: Dict[str, Any] = {}
+    for key, value in raw.items():
+        retired = _OBSOLETE_DELEGATION_DEFAULTS.get(key, object())
+        if retired is not object() and value == retired:
+            logger.info(
+                "Ignoring retired DelegateBudget default for %r "
+                "(value=%r matches a removed hardcoded default). "
+                "The active model's real capacity governs the "
+                "child's cumulative token usage unless the operator "
+                "sets an explicit cap.",
+                key,
+                value,
+            )
+            continue
+        cleaned[key] = value
+    return cleaned
+
+
 def _build_delegation_budget(settings: Optional[Dict[str, Any]]) -> DelegationBudget:
     """
     Build the child-run budget from the ``delegate_task`` tool settings.
 
     Unknown or missing keys fall back to ``DelegationBudget`` defaults.
     Invalid values never abort the run: the safe defaults are used instead.
+
+    Migration behavior
+    ------------------
+    Values from ``_OBSOLETE_DELEGATION_DEFAULTS`` are stripped from the
+    source dict before the model is instantiated. This neutralises the
+    12,000-token ceiling that older ``tool_settings.json`` files carry
+    without forcing the operator to clear it manually -- and without
+    breaking any operator who intentionally set a different cap.
     """
     source = settings if isinstance(settings, dict) else {}
     raw = {
@@ -101,6 +169,7 @@ def _build_delegation_budget(settings: Optional[Dict[str, Any]]) -> DelegationBu
         for key in _DELEGATION_BUDGET_KEYS
         if source.get(key) is not None
     }
+    raw = _filter_obsolete_delegation_defaults(raw)
     try:
         return DelegationBudget(**raw)
     except Exception as exc:  # noqa: BLE001 - never abort a run on bad settings

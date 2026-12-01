@@ -1295,7 +1295,7 @@ export function ChatLanding({
                 pendingImageAttachments.length === 0 &&
                 activeSkills.length === 0
               }
-              className="h-8 w-8 rounded-full bg-black dark:bg-white text-white dark:text-black flex items-center justify-center transition-all disabled:opacity-40 disabled:cursor-not-allowed shadow-peldrun-xs cursor-pointer hover:opacity-90"
+              className="h-8 w-8 rounded-full bg-black  text-card flex items-center justify-center transition-all disabled:opacity-40 disabled:cursor-not-allowed shadow-peldrun-xs cursor-pointer hover:opacity-90"
               title="Dispatch Task (Enter)"
             >
               <ArrowUp size={15} />

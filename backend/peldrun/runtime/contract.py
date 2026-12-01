@@ -123,13 +123,61 @@ class AgentSpec(BaseModel):
 
 class DelegationBudget(BaseModel):
     """
-    Typed budget and resource execution ceilings enforced across child delegation runs.
-    Defends against infinite delegation cascades and runaway LLM invocation costs.
+    Typed budget and resource execution ceilings enforced across child
+    delegation runs. Defends against infinite delegation cascades and
+    runaway LLM invocation costs.
+
+    [FIX-NO-HARDCODED-TOKEN-CEILING] ``max_total_tokens`` and
+    ``max_cost_nano_usd`` both default to ``None`` -- meaning NO
+    cumulative ceiling is enforced unless the operator explicitly
+    configures one via the ``delegate_task`` tool settings.
+
+    The pre-fix default of 12,000 tokens was a hard-coded value that:
+      * forced a child to die after ~2-3 LLM calls on any model with
+        a real context window larger than 12k (essentially every
+        modern model), producing spurious
+        ``TOKEN_BUDGET_EXCEEDED`` failures mid-task, and
+      * had no relationship to the active model's actual context
+        capacity or per-token pricing -- the same class of bug as a
+        hard-coded "8192 context" default.
+
+    The remaining governors are honest and orthogonal:
+
+      * ``max_steps``            -- step ceiling per child (10 default).
+      * ``timeout_seconds``      -- wall-clock ceiling (300s default).
+      * ``max_child_runs``       -- CUMULATIVE cap on total children
+                                    spawned by the parent (3 default;
+                                    enforced by MultiAgentCoordinator
+                                    via a never-decremented counter).
+      * ``max_parallel_children``-- CONCURRENCY cap on simultaneous
+                                    children (2 default; enforced by
+                                    the coordinator's semaphore).
+
+    When an operator wants a cumulative token cap or a cost cap for
+    cost-control reasons, they should set ``max_total_tokens`` and/or
+    ``max_cost_nano_usd`` in the ``delegate_task`` tool settings --
+    the values will then propagate through
+    ``PeldrunEngine._build_delegation_budget`` to every child.
     """
     model_config = ConfigDict(extra="allow", populate_by_name=True)
 
     max_steps: int = Field(default=10, ge=1, le=50, description="Step count ceiling for child run")
-    max_total_tokens: Optional[int] = Field(default=12_000, ge=1, description="Cumulative token limit across all child steps")
+    max_total_tokens: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Cumulative token limit across all child steps. "
+            "None (the default) means NO ceiling is enforced -- the "
+            "child is governed only by max_steps and "
+            "timeout_seconds, plus any optional cost cap in "
+            "max_cost_nano_usd. Set this explicitly only when you "
+            "need a hard upper bound on cumulative tokens, e.g. for "
+            "cost control on expensive providers. No hardcoded "
+            "default is provided because the right value depends "
+            "entirely on the active model's context window and "
+            "pricing."
+        ),
+    )
     max_cost_nano_usd: Optional[int] = Field(default=None, ge=1, description="Maximum cost ceiling in nano-USD (1e-9 USD)")
     timeout_seconds: float = Field(default=300.0, gt=0, le=1800.0, description="Hard wall-clock timeout in seconds")
     max_child_runs: int = Field(default=3, ge=0, le=10, description="Maximum number of child runs spawned by parent")

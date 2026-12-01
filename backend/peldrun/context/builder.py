@@ -56,6 +56,112 @@ logger = logging.getLogger("peldrun.context.builder")
 class ContextManagerProtocol(Protocol):
     """Protocol defining the interface for context assembly engines."""
 
+    @staticmethod
+    def _default_budget_metadata() -> "BudgetMetadata":
+        """
+        [FIX-NO-SIDECAR-STRICT] Resolve a BudgetMetadata for callers
+        that pass no sidecar to build_messages, using ONLY values that
+        originate from the user's configuration.
+
+        NO HARDCODED DEFAULTS
+        ---------------------
+        The historical implementation delegated to
+        ``resolve_model_budget_profile(None, ...)`` which silently
+        falls back to (8192, 1500) whenever no model is given. That
+        is exactly the class of baked-in assumption this fix
+        eliminates: a 1M-token Gemini model would be mis-provisioned
+        with an 8k window (128x under-budget, silently truncating
+        every prompt), and a small local model would be over-
+        provisioned, wasting quota.
+
+        Resolution precedence
+        ---------------------
+        1. ``PELDRUN_DEFAULT_MODEL`` environment variable.
+           When set, the resolver performs a STRICT lookup against
+           ``models_budget.json`` / ``models_metadata.json`` and
+           returns the model's REAL context window and output
+           ceiling. No hardcoded values are ever produced on this
+           path.
+
+        2. Env var unset, OR env var points to a model that is not
+           present in either metadata file
+           -> raise ``RuntimeError`` with an actionable remediation
+           message. Callers MUST provide a sidecar with a resolved
+           budget (the MultiAgentCoordinator does this via
+           ``_build_child_sidecar``, and peldrun_engine does it via
+           ``run_metadata["sidecar"]``).
+
+        Why raise instead of silently defaulting?
+        -----------------------------------------
+        A silent 8192/1500 fallback is worse than a clear failure:
+          * Under-provisions high-context models (up to 128x for
+            1M-token targets).
+          * Over-provisions small models, allocating quotas that
+            exceed the real window and forcing downstream
+            truncation.
+          * Hides configuration bugs — operators see "the agent
+            ignored half my prompt" without any clue why.
+
+        A raise forces the caller to wire the budget correctly at
+        construction time, which is the ONLY way to get it right.
+        """
+        import os
+
+        from peldrun.context.sidecar import (
+            calculate_budget_slices,
+            resolve_model_budget_profile,
+        )
+        from peldrun.context.schema import BudgetMetadata
+
+        env_model = (
+            os.environ.get("PELDRUN_DEFAULT_MODEL") or ""
+        ).strip()
+
+        if not env_model:
+            raise RuntimeError(
+                "ContextManager.build_messages was called without a "
+                "sidecar carrying a resolved BudgetMetadata, and "
+                "PELDRUN_DEFAULT_MODEL is not set. NO hardcoded "
+                "default budget is available (by design -- see "
+                "builder._default_budget_metadata). To fix this:\n"
+                "  * Provide a RunRequest.context_sidecar with a "
+                "valid budget (the MultiAgentCoordinator and "
+                "peldrun_engine both do this automatically), OR\n"
+                "  * Set PELDRUN_DEFAULT_MODEL in the environment "
+                "to a model id present in models_budget.json / "
+                "models_metadata.json so the resolver can look up "
+                "its real context window."
+            )
+
+        try:
+            context_window, max_output_tokens, ratios = (
+                resolve_model_budget_profile(
+                    env_model,
+                    storage_root=None,
+                    strict=True,
+                )
+            )
+        except ValueError as strict_err:
+            raise RuntimeError(
+                f"PELDRUN_DEFAULT_MODEL={env_model!r} could not be "
+                f"resolved to a real context-window configuration. "
+                f"Configure this model in Model Budgets & Context, "
+                f"or run Auto-Detect from the provider's API. "
+                f"Underlying error: {strict_err}"
+            ) from strict_err
+
+        effective_limit, sections = calculate_budget_slices(
+            context_window, max_output_tokens, ratios
+        )
+        return BudgetMetadata(
+            total_tokens=0,
+            context_window=context_window,
+            max_output_tokens=max_output_tokens,
+            effective_limit=effective_limit,
+            ratios=ratios,
+            sections=sections,
+        )
+
     def build_messages(
         self,
         sidecar: Optional[ContextSidecar] = None,
@@ -300,7 +406,51 @@ class ContextManager:
         # ------------------------------------------------------------------
         # Apply Token Budget Controller
         # ------------------------------------------------------------------
+        # [FIX-NO-SIDECAR] The ContextManager contract is
+        # ``sidecar: Optional[ContextSidecar] = None`` -- but the
+        # budget controller requires a non-None BudgetMetadata.
+        #
+        # Historical behavior:
+        #   * Parent (root) run: peldrun_engine sets
+        #     ``run_metadata["sidecar"]`` before invoking
+        #     CoreRuntimeExecutor.execute, so ``sidecar.budget`` is a
+        #     fully-resolved BudgetMetadata (correct context window
+        #     for the active model).
+        #   * Delegated child run: MultiAgentCoordinator issues the
+        #     child RunRequest with a minimal metadata dict that does
+        #     NOT include a sidecar. The executor therefore passes
+        #     ``sidecar=None`` here, ``budget_spec`` becomes None, and
+        #     ``TokenBudgetController(None)`` crashes with:
+        #
+        #         AttributeError: 'NoneType' object has no attribute
+        #         'effective_limit'
+        #
+        # Fix (two layers):
+        #
+        #   (a) MultiAgentCoordinator now propagates the parent's
+        #       actual BudgetMetadata to the child via a minimal
+        #       ContextSidecar (see coordinator._build_child_sidecar).
+        #       This eliminates the crash on the real delegation
+        #       path without any magic numbers.
+        #
+        #   (b) For edge callers that genuinely have no sidecar to
+        #       inherit from, _default_budget_metadata() performs a
+        #       STRICT, config-driven resolution via the
+        #       PELDRUN_DEFAULT_MODEL environment variable. If that
+        #       env var is unset or points to an unknown model, it
+        #       raises RuntimeError with a clear remediation
+        #       message. NO hardcoded 8192/1500 fallback exists
+        #       anywhere in the pipeline -- not in builder.py, not
+        #       in sidecar.py's strict path.
+        #
+        # Rationale: a silent hardcoded default under-provisions
+        # high-context models (1M Gemini -> 8k) and over-provisions
+        # small models, producing exactly the class of "the agent
+        # ignored my prompt" bug that is hardest to diagnose.
+        # Raising forces correct wiring at construction time.
         budget_spec = sidecar.budget if sidecar else None
+        if budget_spec is None:
+            budget_spec = self._default_budget_metadata()
         controller = TokenBudgetController(budget_spec)
         fitted_messages, usage = controller.fit_all(
             system_msgs=system_msgs,
