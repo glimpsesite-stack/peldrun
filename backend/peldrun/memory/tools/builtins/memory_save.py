@@ -520,8 +520,24 @@ class MemorySaveTool:
             return resolved_type, scope_id.strip()
 
         # Branch 2: contextual.
+        #
+        # Normalize empty/whitespace-only ids to None before
+        # delegating. A caller passing project_id="" should
+        # fall through to the chat branch (or fail fast) rather
+        # than resolving to a project scope with an empty id.
+        # Mirrors the defensive .strip() checks in
+        # memory_search._resolve_scope_refs.
+        normalized_chat_id = (
+            chat_id.strip() if chat_id is not None else None
+        ) or None
+        normalized_project_id = (
+            project_id.strip() if project_id is not None else None
+        ) or None
         try:
-            ref = resolve_scope(chat_id=chat_id, project_id=project_id)
+            ref = resolve_scope(
+                chat_id=normalized_chat_id,
+                project_id=normalized_project_id,
+            )
         except ValueError as exc:
             raise ValueError(
                 f"no explicit scope provided, and no usable "

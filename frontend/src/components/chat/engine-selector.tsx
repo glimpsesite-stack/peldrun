@@ -2,7 +2,7 @@
 
 "use client";
 
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useLayoutEffect, useRef } from "react";
 import Link from "next/link";
 import {
   Cloud,
@@ -20,6 +20,21 @@ import { inferModelCapabilities, fetchServerMetadata } from "@/lib/modelMetadata
 import { fetchVault } from "@/lib/vault";
 import { useAppStorage } from "@/hooks/use-app-storage";
 import { storage } from "@/lib/storage";
+
+// Dropdown geometry constants. Kept in sync with Tailwind w-96 /
+// max-h-96 so behavior matches the previous visual size on wide
+// screens, while allowing dynamic clamping on narrow ones.
+const DROPDOWN_WIDTH = 384;
+const DROPDOWN_MAX_HEIGHT = 384;
+const VIEWPORT_MARGIN = 8;
+const TRIGGER_GAP = 6;
+
+// useLayoutEffect runs only on the client. The dropdown starts
+// closed, so this hook never executes during SSR in practice;
+// falling back to useEffect on the server silences React's SSR
+// warning without affecting runtime behavior.
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 export interface EngineOption {
   id: string;
@@ -92,7 +107,24 @@ function isEmbeddingModelKey(
 
 export function EngineSelector({ direction = "auto" }: EngineSelectorProps) {
   const [isOpen, setIsOpen] = useState(false);
-  const [openUpward, setOpenUpward] = useState(false);
+  // Initial vertical direction honors an explicit `direction` prop;
+  // "auto" resolves at open time based on available viewport space.
+  const [openUpward, setOpenUpward] = useState(direction === "up");
+
+  // Geometry computed on open / resize / scroll. `left` is relative
+  // to the trigger wrapper (which is `relative` and shares its
+  // physical left edge with the button), so a negative value simply
+  // shifts the dropdown left of the trigger while keeping it inside
+  // the viewport.
+  const [dropdownLayout, setDropdownLayout] = useState<{
+    left: number;
+    width: number;
+    maxHeight: number;
+  }>({
+    left: 0,
+    width: DROPDOWN_WIDTH,
+    maxHeight: DROPDOWN_MAX_HEIGHT,
+  });
 
   // Both values are sourced from `useAppStorage`, whose schema allows
   // `null` to represent the "no selection" state. Every downstream
@@ -359,26 +391,133 @@ export function EngineSelector({ direction = "auto" }: EngineSelectorProps) {
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
 
+  // Compute dropdown geometry right after DOM mutations, before the
+  // browser paints, so the dropdown is never visible at its default
+  // position. Recomputes on window resize and on any scroll (capture
+  // phase, so nested scroll containers also trigger a re-clamp).
+  //
+  // Horizontal strategy:
+  //   1. Start-align (dropdown's inline-start edge aligned with the
+  //      trigger's inline-start edge) — in LTR that means both start
+  //      at the same physical left; in RTL both end at the same
+  //      physical right. This is the preferred visual anchor.
+  //   2. If start-align overflows the right edge, fall back to
+  //      end-align.
+  //   3. Clamp the resulting absolute left into [margin, vw - margin
+  //      - width] so the dropdown never leaves the viewport.
+  //
+  // Vertical strategy:
+  //   1. Explicit `direction="up"` / `"down"` wins.
+  //   2. Otherwise prefer the side that fully fits DROPDOWN_MAX_HEIGHT.
+  //   3. If neither fits, use the side with more available space.
+  //   4. Clamp maxHeight to the available space (min 120px) so the
+  //      dropdown scrolls internally instead of overflowing.
+  useIsomorphicLayoutEffect(() => {
+    if (!isOpen || !buttonRef.current) return;
+
+    const compute = () => {
+      const btn = buttonRef.current;
+      if (!btn) return;
+
+      const rect = btn.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+
+      // Detect text direction from the document root. Computed
+      // style is the most reliable source (it reflects applied CSS
+      // and inherited attributes), with `dir` as a fallback.
+      const htmlEl = document.documentElement;
+      const isRtl =
+        (typeof window !== "undefined" &&
+          window.getComputedStyle &&
+          window.getComputedStyle(htmlEl).direction === "rtl") ||
+        htmlEl.dir === "rtl";
+
+      // --- Horizontal ---
+      const dropdownWidth = Math.min(
+        DROPDOWN_WIDTH,
+        vw - 2 * VIEWPORT_MARGIN
+      );
+
+      // Start-align attempt.
+      let absLeft = isRtl ? rect.right - dropdownWidth : rect.left;
+
+      // If start-align overflows the right edge, try end-align.
+      if (absLeft + dropdownWidth > vw - VIEWPORT_MARGIN) {
+        absLeft = rect.right - dropdownWidth;
+      }
+      // Final clamp to viewport bounds.
+      if (absLeft < VIEWPORT_MARGIN) {
+        absLeft = VIEWPORT_MARGIN;
+      }
+      if (absLeft + dropdownWidth > vw - VIEWPORT_MARGIN) {
+        absLeft = vw - VIEWPORT_MARGIN - dropdownWidth;
+      }
+
+      // Convert to an offset relative to the trigger wrapper's
+      // physical left edge. The wrapper shares its left edge with
+      // the button, so this is equivalent to `absLeft - rect.left`.
+      const left = absLeft - rect.left;
+
+      // --- Vertical ---
+      const spaceBelow = vh - rect.bottom - TRIGGER_GAP - VIEWPORT_MARGIN;
+      const spaceAbove = rect.top - TRIGGER_GAP - VIEWPORT_MARGIN;
+
+      let openUp: boolean;
+      if (direction === "up") {
+        openUp = true;
+      } else if (direction === "down") {
+        openUp = false;
+      } else if (spaceBelow >= DROPDOWN_MAX_HEIGHT) {
+        openUp = false;
+      } else if (spaceAbove >= DROPDOWN_MAX_HEIGHT) {
+        openUp = true;
+      } else {
+        openUp = spaceAbove > spaceBelow;
+      }
+
+      const availableSpace = openUp ? spaceAbove : spaceBelow;
+      const maxHeight = Math.min(
+        DROPDOWN_MAX_HEIGHT,
+        Math.max(120, availableSpace)
+      );
+
+      // Bail out when nothing changed to avoid re-renders triggered
+      // by scrolls inside the dropdown itself.
+      setOpenUpward((prev) => (prev === openUp ? prev : openUp));
+      setDropdownLayout((prev) =>
+        prev.left === left &&
+        prev.width === dropdownWidth &&
+        prev.maxHeight === maxHeight
+          ? prev
+          : { left, width: dropdownWidth, maxHeight }
+      );
+    };
+
+    compute();
+
+    window.addEventListener("resize", compute);
+    // Capture phase so scrolls in nested containers (e.g. a
+    // scrollable parent panel) also re-clamp the dropdown.
+    window.addEventListener("scroll", compute, true);
+
+    return () => {
+      window.removeEventListener("resize", compute);
+      window.removeEventListener("scroll", compute, true);
+    };
+  }, [isOpen, direction]);
+
   const handleToggle = () => {
     if (!isOpen) {
       // Refresh every data source on open so the dropdown never shows
-      // a stale snapshot after an out-of-band vault change.
+      // a stale snapshot after an out-of-band vault change. Actual
+      // positioning is handled by the layout effect below so that
+      // resizes and scrolls always re-clamp the dropdown inside the
+      // viewport, regardless of RTL/LTR.
       loadRealProviders();
       void loadProviderPackages();
       fetchVault().then(() => loadRealProviders());
       fetchServerMetadata().then((data) => setMetadataVault(data || {}));
-
-      if (direction === "up") {
-        setOpenUpward(true);
-      } else if (direction === "down") {
-        setOpenUpward(false);
-      } else if (buttonRef.current) {
-        // Auto direction: open upward when there is not enough space
-        // below the trigger to render the full dropdown (~380px).
-        const rect = buttonRef.current.getBoundingClientRect();
-        const spaceBelow = window.innerHeight - rect.bottom;
-        setOpenUpward(spaceBelow < 380);
-      }
     }
     setIsOpen(!isOpen);
   };
@@ -587,10 +726,15 @@ export function EngineSelector({ direction = "auto" }: EngineSelectorProps) {
 
       {isOpen && (
         <div
-          className={`absolute left-0 w-96 bg-muted border border-card rounded-lg shadow-md p-2 z-50 space-y-2.5
-            max-h-96 overflow-y-auto font-sans animate-in fade-in ${
+          className={`absolute bg-muted border border-card rounded-lg shadow-md p-2 z-50 space-y-2.5
+            overflow-y-auto font-sans animate-in fade-in ${
             openUpward ? "bottom-full mb-1.5" : "top-full mt-1.5"
           }`}
+          style={{
+            left: dropdownLayout.left,
+            width: dropdownLayout.width,
+            maxHeight: dropdownLayout.maxHeight,
+          }}
         >
           <div className="px-2 py-1 text-[10px] font-semibold text-muted-foreground uppercase tracking-wider border-b border-border/60 flex items-center justify-between">
             <span>Verified AI Providers & Models</span>

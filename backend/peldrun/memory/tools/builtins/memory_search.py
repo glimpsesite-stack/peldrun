@@ -74,13 +74,18 @@ Design invariants
    recency list, and the agent sees the actual content
    instead of a misleading empty result.
 
-8. **Scope resolution supports both explicit and contextual.**
+8. **Scope resolution supports explicit and contextual, with
+   contextual isolation.**
    Callers either pass ``scope_type`` + ``scope_id`` (search a
    specific scope — used by "search only project memory" UI
-   actions) or pass ``chat_id`` / ``project_id`` / ``user_id``
-   (search all applicable scopes — the default for agent
-   retrieval). See ``_resolve_scope_refs`` for the exact
-   precedence and the multi-scope semantics.
+   actions) or pass ``chat_id`` / ``project_id`` / ``user_id``.
+   When ``project_id`` is supplied, the search is restricted to
+   that project's memory only — user-scoped memories and
+   memories from other projects are excluded. When only
+   ``chat_id`` is supplied, the search is restricted to that
+   chat. Only when neither project nor chat context is present
+   does the resolver fall back to user-level scoping. See
+   ``_resolve_scope_refs`` for the exact precedence.
 
 Examples
 --------
@@ -259,14 +264,21 @@ class MemorySearchTool:
             Optional explicit scope owner. See ``scope_type``.
 
         chat_id, project_id, user_id
-            Contextual hints. When explicit scope is NOT
-            provided, these are passed to
-            ``resolve_scope_refs`` (P1.1) to build the multi-
-            scope list. The resulting refs are ordered by
-            precedence (user > project > chat > agent) — see
-            ``MemoryScope.precedence``. All three are optional;
-            ``resolve_scope_refs`` guarantees at least
-            ``user:default``.
+            Contextual hints used when explicit scope is NOT
+            provided. Precedence is project > chat > user:
+
+              * When ``project_id`` is supplied, the search is
+                restricted to ``project:<project_id>`` only —
+                user-scoped memories and memories from other
+                projects are excluded. This is the operator-
+                facing isolation rule: inside a project, the
+                agent sees only that project's memory.
+              * When only ``chat_id`` is supplied (no project),
+                the search is restricted to
+                ``chat:<chat_id>``.
+              * When neither is supplied, the resolver falls
+                back to user-level scoping
+                (``user:<user_id>`` or ``user:default``).
 
         limit
             Optional override for the maximum number of results.
@@ -647,31 +659,38 @@ class MemorySearchTool:
     ) -> List[str]:
         """Return the list of ``"<scope_type>:<scope_id>"`` refs to search.
 
-        Two modes, in priority order:
+        Four modes, in priority order:
 
           1. **Explicit.** Both ``scope_type`` and ``scope_id``
              supplied. Search is restricted to EXACTLY this
              scope. Used by UI actions like "find in this
              project only".
 
-          2. **Contextual.** No explicit scope; ``chat_id`` /
-             ``project_id`` / ``user_id`` supplied (any subset).
-             Delegates to ``resolve_scope_refs`` (P1.1), which
-             returns the multi-scope list ordered by precedence
-             (user > project > chat > agent). This is the normal
-             path for agent-driven retrieval.
+          2. **Project context.** No explicit scope, but
+             ``project_id`` supplied. Search is restricted to
+             EXACTLY ``project:<project_id>``. This is the
+             operator-facing isolation rule: a run that is
+             inside a project must NOT see user-scoped
+             memories or memories from other projects.
+
+          3. **Chat context.** No explicit scope and no
+             ``project_id``, but ``chat_id`` supplied. Search
+             is restricted to EXACTLY ``chat:<chat_id>`` —
+             same isolation reasoning as project context.
+
+          4. **User fallback.** No explicit scope, project, or
+             chat. Delegates to ``resolve_scope_refs`` (P1.1),
+             which yields ``user:<user_id>`` or
+             ``user:default``.
 
         Note on the difference from ``memory_save``'s resolver:
         save uses ``resolve_scope`` (returns ONE scope — the
-        innermost), search uses ``resolve_scope_refs`` (returns
-        ALL applicable scopes). The asymmetry is intentional:
-
-          * A save targets ONE specific destination — writing
-            the same fact into multiple scopes would be a bug
-            (you'd have duplicates in retrieval results).
-          * A search reads across every scope the caller is
-            authorized to see — missing a scope means missing
-            relevant facts.
+        innermost). Search also produces ONE scope in the
+        explicit, project, and chat branches above; only the
+        user fallback may yield more than one ref. Retrieval
+        and persistence must agree on where a memory lives,
+        otherwise a save followed by a search would silently
+        miss.
 
         Raises
         ------
@@ -701,7 +720,21 @@ class MemorySearchTool:
                 raise ValueError("scope_id must be non-empty")
             return [f"{resolved_type.value}:{scope_id.strip()}"]
 
-        # Branch 2: contextual (multi-scope).
+        # Branch 2: project context (search ONLY this project).
+        #
+        # Isolation rule: a run that is inside a project must
+        # not see user-level memories or memories from other
+        # projects. Returning the single project ref is
+        # intentional -- see the docstring's note on the
+        # ``memory_save`` resolver asymmetry.
+        if project_id is not None and project_id.strip():
+            return [f"project:{project_id.strip()}"]
+
+        # Branch 3: chat context (search ONLY this chat).
+        if chat_id is not None and chat_id.strip():
+            return [f"chat:{chat_id.strip()}"]
+
+        # Branch 4: user fallback.
         #
         # ``resolve_scope_refs`` always returns at least
         # ``["user:default"]``, so this never returns []. The

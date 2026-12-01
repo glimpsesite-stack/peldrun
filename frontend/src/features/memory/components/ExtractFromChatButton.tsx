@@ -158,9 +158,9 @@ export function ExtractFromChatButton({
         disabled={isDisabled}
         title={tooltip}
         className={cn(
-          'inline-flex items-center gap-1.5 rounded-sm border border-border/60',
-          'bg-background px-2.5 py-1 text-[11px]',
-          'hover:bg-muted/40 transition-colors',
+          'inline-flex items-center gap-1.5 rounded-sm border border-rb',
+          'bg-rb text-[#fff] px-2.5 py-1 text-[11px]',
+          'hover:bg-[#101010] transition-colors',
           'disabled:opacity-50 disabled:cursor-not-allowed',
           'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary',
         )}
