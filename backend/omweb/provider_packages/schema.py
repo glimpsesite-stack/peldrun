@@ -979,6 +979,10 @@ class ProviderManifest(BaseModel):
     homepage: Optional[str] = None
     license: Optional[str] = None
     icon: Optional[str] = None
+    #: Primary brand color as a hex string (e.g. '#FFD21E'). Rendered
+    #: as the icon's accent color in the Store. Optional — packages
+    #: that omit it fall back to the Store's default palette.
+    brand_color: Optional[str] = None
     tags: List[str] = Field(default_factory=list)
 
     # --- Connection fields (per-package form) ---
@@ -1144,6 +1148,26 @@ class ProviderManifest(BaseModel):
                 f"{_PROVIDER_ID_PATTERN.pattern}."
             )
         return v
+
+    @field_validator("brand_color")
+    @classmethod
+    def _validate_brand_color(cls, v: Optional[str]) -> Optional[str]:
+        """Accept only '#RRGGBB' hex strings.
+
+        The value is rendered directly in CSS, so a malformed value
+        must fail at parse time rather than break the Store UI at
+        runtime.
+        """
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise ValueError("brand_color must be a string.")
+        if not re.match(r"^#[0-9A-Fa-f]{6}$", v):
+            raise ValueError(
+                f"brand_color '{v}' must be a hex string of the form "
+                f"'#RRGGBB' (6 hex digits, e.g. '#FFD21E')."
+            )
+        return v.upper()
 
     @model_validator(mode="after")
     def _validate_transport_contract(self) -> "ProviderManifest":

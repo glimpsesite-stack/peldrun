@@ -1,9 +1,9 @@
 {
   "_cache_meta": {
     "schema_version": 1,
-    "fetched_at": 1796149461.6064255,
+    "fetched_at": 1796208122.279056,
     "source_url": "https://peldrunai.github.io/peldrun-provider-catalog/catalog.json",
-    "item_count": 2
+    "item_count": 3
   },
   "_items": {
     "gigachat": {
@@ -228,7 +228,7 @@
       "name": "Cloudflare Workers AI",
       "display_name": "Cloudflare AI",
       "description": "Cloudflare Workers AI provides serverless GPU inference for 50+ open-source models (Llama, Mistral, Qwen, DeepSeek, Kimi, Gemma) on Cloudflare's global network. Billed per neuron; free tier includes 10,000 neurons/day.",
-      "version": "1.0.6",
+      "version": "1.0.8",
       "transport": "native",
       "features": {
         "model_discovery": true,
@@ -251,8 +251,8 @@
         "workspace_access": false,
         "shell_execute": false
       },
-      "download_url": "https://github.com/peldrunai/peldrun-provider-cloudflare-ai/releases/download/v1.0.6/cloudflare-ai-1.0.6.zip",
-      "checksum_sha256": "2716472128cf11654074eb1d6a9447969fcd68d6376d3b5cfc614a6d88cd9fbe",
+      "download_url": "https://github.com/peldrunai/peldrun-provider-cloudflare-ai/releases/download/v1.0.8/cloudflare-ai-1.0.8.zip",
+      "checksum_sha256": "1a7a95e1e6786d9c00e56b93877d636f393e5138b94807652287079c310816cf",
       "brand_color": "#F38020",
       "icon": "cloudflare",
       "icon_type": "name",
@@ -331,6 +331,227 @@
         }
       ],
       "certificates": []
+    },
+    "huggingface": {
+      "id": "huggingface",
+      "name": "Hugging Face Inference Providers",
+      "display_name": "Hugging Face",
+      "description": "Hugging Face Inference Providers route chat completions and text-to-image generation across 15+ inference providers (Together, Groq, Cerebras, Fal AI, Nscale, HF Inference, and more) through a single OpenAI-compatible endpoint. One token, one router, one bill.",
+      "version": "1.1.0",
+      "transport": "native",
+      "features": {
+        "model_discovery": true,
+        "native_streaming": true,
+        "buffered_streaming": true,
+        "tool_calling": true,
+        "parallel_tool_calls": false,
+        "forced_tool_choice": false,
+        "vision": true,
+        "audio": false,
+        "structured_output": true,
+        "usage_reporting": true,
+        "reasoning": true
+      },
+      "permissions": {
+        "network": "connection_endpoint",
+        "secrets": [
+          "connection.api_key"
+        ],
+        "workspace_access": false,
+        "shell_execute": false
+      },
+      "download_url": "https://github.com/peldrun-providers/peldrun-provider-huggingface/releases/download/v1.1.0/huggingface-1.1.0.zip",
+      "checksum_sha256": "e9abb94e1d908546fd368c4180158c0e2ad0b24e5dc5f4063c4caf72f8f8b2aa",
+      "brand_color": "#FFD21E",
+      "icon": "huggingface",
+      "icon_type": "name",
+      "author": "PELDRUN Community",
+      "author_url": "https://github.com/peldrun/peldrun-providers",
+      "homepage": "https://huggingface.co/docs/inference-providers",
+      "developer": null,
+      "repository_url": null,
+      "license": "MIT",
+      "docs_url": null,
+      "changelog_url": null,
+      "screenshots": [],
+      "tags": [
+        "huggingface",
+        "inference-providers",
+        "router",
+        "llama",
+        "qwen",
+        "deepseek",
+        "glm",
+        "gemma",
+        "flux",
+        "stable-diffusion"
+      ],
+      "connection_fields": [
+        {
+          "key": "api_key",
+          "label": "Hugging Face Token",
+          "type": "password",
+          "required": true,
+          "default": null,
+          "placeholder": null,
+          "description": "Create a fine-grained token with the 'Make calls to Inference Providers' permission at huggingface.co/settings/tokens. Sent as Authorization: Bearer.",
+          "options": null,
+          "visible_if": null,
+          "accept": null,
+          "min_length": null,
+          "max_length": null,
+          "pattern": null
+        },
+        {
+          "key": "base_url",
+          "label": "Router Endpoint",
+          "type": "string",
+          "required": true,
+          "default": "https://router.huggingface.co/v1",
+          "placeholder": null,
+          "description": "Leave as default. Only change this if you are using a corporate proxy that re-exposes the Hugging Face router.",
+          "options": null,
+          "visible_if": null,
+          "accept": null,
+          "min_length": null,
+          "max_length": null,
+          "pattern": null
+        }
+      ],
+      "certificates": [],
+      "api_contract": "peldrun.llm.provider.v1",
+      "dependencies": [
+        "openai>=2.50.0,<3.0.0",
+        "httpx>=0.27,<0.28"
+      ],
+      "runtime": {
+        "type": "python",
+        "python": ">=3.12,<3.13"
+      },
+      "runtime_hints": {
+        "requires_token_refresh": false,
+        "docs_url": "https://huggingface.co/docs/inference-providers/tasks/chat-completion"
+      },
+      "model_facts": {
+        "google/gemma-2-2b-it": {
+          "max_context_length": 8192,
+          "max_output_tokens": 4096,
+          "vision": false,
+          "tools": false,
+          "reasoning": false
+        },
+        "Qwen/Qwen3-Coder-480B-A35B-Instruct": {
+          "max_context_length": 262144,
+          "max_output_tokens": 65536,
+          "vision": false,
+          "tools": true,
+          "reasoning": true
+        },
+        "openai/gpt-oss-120b": {
+          "max_context_length": 131072,
+          "max_output_tokens": 32768,
+          "vision": false,
+          "tools": true,
+          "reasoning": true
+        },
+        "zai-org/GLM-4.5": {
+          "max_context_length": 131072,
+          "max_output_tokens": 16384,
+          "vision": false,
+          "tools": true,
+          "reasoning": true
+        },
+        "Qwen/Qwen3-4B-Thinking-2507": {
+          "max_context_length": 262144,
+          "max_output_tokens": 32768,
+          "vision": false,
+          "tools": false,
+          "reasoning": true
+        },
+        "Qwen/Qwen2.5-7B-Instruct-1M": {
+          "max_context_length": 1010000,
+          "max_output_tokens": 8192,
+          "vision": false,
+          "tools": true,
+          "reasoning": false
+        },
+        "Qwen/Qwen2.5-Coder-32B-Instruct": {
+          "max_context_length": 32768,
+          "max_output_tokens": 8192,
+          "vision": false,
+          "tools": true,
+          "reasoning": false
+        },
+        "deepseek-ai/DeepSeek-R1": {
+          "max_context_length": 163840,
+          "max_output_tokens": 32768,
+          "vision": false,
+          "tools": false,
+          "reasoning": true
+        },
+        "zai-org/GLM-4.5V": {
+          "max_context_length": 65536,
+          "max_output_tokens": 16384,
+          "vision": true,
+          "tools": true,
+          "reasoning": true
+        },
+        "Qwen/Qwen2.5-VL-3B-Instruct": {
+          "max_context_length": 32768,
+          "max_output_tokens": 8192,
+          "vision": true,
+          "tools": false,
+          "reasoning": false
+        },
+        "black-forest-labs/FLUX.1-Krea-dev": {
+          "max_context_length": null,
+          "max_output_tokens": null,
+          "vision": false,
+          "tools": false,
+          "reasoning": false,
+          "image_generation": true
+        },
+        "Qwen/Qwen-Image": {
+          "max_context_length": null,
+          "max_output_tokens": null,
+          "vision": false,
+          "tools": false,
+          "reasoning": false,
+          "image_generation": true
+        },
+        "ByteDance/Hyper-SD": {
+          "max_context_length": null,
+          "max_output_tokens": null,
+          "vision": false,
+          "tools": false,
+          "reasoning": false,
+          "image_generation": true
+        },
+        "black-forest-labs/FLUX.1-dev": {
+          "max_context_length": null,
+          "max_output_tokens": null,
+          "vision": false,
+          "tools": false,
+          "reasoning": false,
+          "image_generation": true
+        },
+        "black-forest-labs/FLUX.1-schnell": {
+          "max_context_length": null,
+          "max_output_tokens": null,
+          "vision": false,
+          "tools": false,
+          "reasoning": false,
+          "image_generation": true
+        },
+        "stabilityai/stable-diffusion-3.5-large": {
+          "max_context_length": null,
+          "max_output_tokens": null,
+          "vision": false,
+          "tools": false,
+          "reasoning": false,
+          "image_generation": true
+        }
+      }
     }
   }
 }
