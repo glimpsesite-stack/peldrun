@@ -1,9 +1,9 @@
 {
   "_cache_meta": {
     "schema_version": 1,
-    "fetched_at": 1796208122.279056,
+    "fetched_at": 1796213155.2153869,
     "source_url": "https://peldrunai.github.io/peldrun-provider-catalog/catalog.json",
-    "item_count": 3
+    "item_count": 4
   },
   "_items": {
     "gigachat": {
@@ -544,6 +544,237 @@
           "image_generation": true
         },
         "stabilityai/stable-diffusion-3.5-large": {
+          "max_context_length": null,
+          "max_output_tokens": null,
+          "vision": false,
+          "tools": false,
+          "reasoning": false,
+          "image_generation": true
+        }
+      }
+    },
+    "openrouter": {
+      "id": "openrouter",
+      "name": "OpenRouter",
+      "display_name": "OpenRouter",
+      "description": "OpenRouter provides one API for hundreds of models from dozens of providers (OpenAI, Anthropic, Google, Meta, DeepSeek, Qwen, and more). Includes zero-cost ':free' variants with rate limits, and a unified image generation API.",
+      "version": "1.0.1",
+      "transport": "native",
+      "features": {
+        "model_discovery": true,
+        "native_streaming": true,
+        "buffered_streaming": true,
+        "tool_calling": true,
+        "parallel_tool_calls": false,
+        "forced_tool_choice": false,
+        "vision": true,
+        "audio": false,
+        "structured_output": true,
+        "usage_reporting": true,
+        "reasoning": true
+      },
+      "permissions": {
+        "network": "connection_endpoint",
+        "secrets": [
+          "connection.api_key"
+        ],
+        "workspace_access": false,
+        "shell_execute": false
+      },
+      "download_url": "https://github.com/peldrun-providers/peldrun-provider-openrouter/releases/download/v1.0.1/openrouter-1.0.1.zip",
+      "checksum_sha256": "67013eab98b896392877bd23064c96857e3ca61fdf8004eff166276bd219cb3c",
+      "brand_color": "#6366F1",
+      "icon": "openrouter",
+      "icon_type": "name",
+      "author": "PELDRUN Community",
+      "author_url": "https://github.com/peldrun/peldrun-providers",
+      "homepage": "https://openrouter.ai",
+      "developer": null,
+      "repository_url": null,
+      "license": "MIT",
+      "docs_url": null,
+      "changelog_url": null,
+      "screenshots": [],
+      "tags": [
+        "openrouter",
+        "router",
+        "openai",
+        "anthropic",
+        "google",
+        "meta",
+        "deepseek",
+        "qwen",
+        "free-models",
+        "image-generation"
+      ],
+      "connection_fields": [
+        {
+          "key": "api_key",
+          "label": "OpenRouter API Key",
+          "type": "password",
+          "required": true,
+          "default": null,
+          "placeholder": null,
+          "description": "Create an API key at openrouter.ai/keys. Sent as Authorization: Bearer.",
+          "options": null,
+          "visible_if": null,
+          "accept": null,
+          "min_length": null,
+          "max_length": null,
+          "pattern": null
+        },
+        {
+          "key": "base_url",
+          "label": "API Endpoint",
+          "type": "string",
+          "required": true,
+          "default": "https://openrouter.ai/api/v1",
+          "placeholder": null,
+          "description": "Leave as default. Only change this if you are using a corporate proxy that re-exposes the OpenRouter API.",
+          "options": null,
+          "visible_if": null,
+          "accept": null,
+          "min_length": null,
+          "max_length": null,
+          "pattern": null
+        },
+        {
+          "key": "http_referer",
+          "label": "HTTP-Referer (optional)",
+          "type": "string",
+          "required": false,
+          "default": null,
+          "placeholder": null,
+          "description": "Your site URL for OpenRouter leaderboard attribution. Optional but recommended.",
+          "options": null,
+          "visible_if": null,
+          "accept": null,
+          "min_length": null,
+          "max_length": null,
+          "pattern": null
+        },
+        {
+          "key": "x_title",
+          "label": "X-OpenRouter-Title (optional)",
+          "type": "string",
+          "required": false,
+          "default": null,
+          "placeholder": null,
+          "description": "Your site name for OpenRouter leaderboard attribution. Optional but recommended.",
+          "options": null,
+          "visible_if": null,
+          "accept": null,
+          "min_length": null,
+          "max_length": null,
+          "pattern": null
+        }
+      ],
+      "certificates": [],
+      "api_contract": "peldrun.llm.provider.v1",
+      "dependencies": [
+        "openai>=2.50.0,<3.0.0",
+        "httpx>=0.27,<0.28"
+      ],
+      "runtime": {
+        "type": "python",
+        "python": ">=3.12,<3.13"
+      },
+      "runtime_hints": {
+        "requires_token_refresh": false,
+        "docs_url": "https://openrouter.ai/docs",
+        "custom_headers_from_fields": {
+          "http_referer": "HTTP-Referer",
+          "x_title": "X-OpenRouter-Title"
+        }
+      },
+      "model_facts": {
+        "openai/gpt-4o": {
+          "max_context_length": 128000,
+          "max_output_tokens": 16384,
+          "vision": true,
+          "tools": true,
+          "reasoning": false
+        },
+        "anthropic/claude-3.5-sonnet": {
+          "max_context_length": 200000,
+          "max_output_tokens": 8192,
+          "vision": true,
+          "tools": true,
+          "reasoning": false
+        },
+        "google/gemini-2.0-flash-001": {
+          "max_context_length": 1048576,
+          "max_output_tokens": 8192,
+          "vision": true,
+          "tools": true,
+          "reasoning": false
+        },
+        "meta-llama/llama-3.3-70b-instruct": {
+          "max_context_length": 131072,
+          "max_output_tokens": 4096,
+          "vision": false,
+          "tools": true,
+          "reasoning": false
+        },
+        "deepseek/deepseek-r1": {
+          "max_context_length": 163840,
+          "max_output_tokens": 32768,
+          "vision": false,
+          "tools": false,
+          "reasoning": true
+        },
+        "qwen/qwen-2.5-72b-instruct": {
+          "max_context_length": 32768,
+          "max_output_tokens": 8192,
+          "vision": false,
+          "tools": true,
+          "reasoning": false
+        },
+        "google/gemma-4-26b-a4b-it:free": {
+          "max_context_length": 262144,
+          "max_output_tokens": 8192,
+          "vision": false,
+          "tools": true,
+          "reasoning": false
+        },
+        "google/gemma-4-31b-it:free": {
+          "max_context_length": 262144,
+          "max_output_tokens": 8192,
+          "vision": false,
+          "tools": true,
+          "reasoning": false
+        },
+        "deepseek/deepseek-chat:free": {
+          "max_context_length": 65536,
+          "max_output_tokens": 8192,
+          "vision": false,
+          "tools": true,
+          "reasoning": false
+        },
+        "openai/gpt-4o:free": {
+          "max_context_length": 128000,
+          "max_output_tokens": 16384,
+          "vision": true,
+          "tools": true,
+          "reasoning": false
+        },
+        "openai/gpt-image-1": {
+          "max_context_length": null,
+          "max_output_tokens": null,
+          "vision": false,
+          "tools": false,
+          "reasoning": false,
+          "image_generation": true
+        },
+        "black-forest-labs/flux-1.1-pro": {
+          "max_context_length": null,
+          "max_output_tokens": null,
+          "vision": false,
+          "tools": false,
+          "reasoning": false,
+          "image_generation": true
+        },
+        "recraft/recraft-v4.1-flash-v2:free": {
           "max_context_length": null,
           "max_output_tokens": null,
           "vision": false,
