@@ -392,3 +392,494 @@ Four reasons, in order of weight:
 
 - ADR-001 (mappers) -- same reasoning: explicit > implicit.
 - ADR-002 (ports) -- same reasoning: boundaries are structural.
+
+
+# Phase 5 Incident Log
+
+## Scope
+
+Phase 5 delivers the Scheduler: the `Scheduler` port, the
+`SqliteScheduler` adapter, the `dispatch_due_schedules` intake use
+case, and the `SchedulerWorker` background loop. This log records
+the design decisions and the two bugs fixed during the phase.
+
+## Verified Assumptions
+
+- `AutomationStatus.ENABLED` exists (from `test_domain_automation.py`,
+  confirmed in `domain/automation/entity.py`).
+- `create_run(..., trigger_kind="schedule", scheduled_for=...)` is
+  the intended contract (Phase 3 `test_create_run.py`).
+- `croniter 2.0.7` and `zoneinfo` cover our cron + DST needs.
+- `RevisionMixin` supplies the `revision` column that
+  `automations` and `schedules` both need (from `shared/db/base.py`).
+
+## Design Decisions
+
+### D-1: Session-per-pass in `SchedulerWorker`
+
+Every `run_once` opens a fresh session, performs claim + create +
+complete in one transaction, and commits at exit. A crash between
+the three steps rolls back the whole pass: the claim is reverted,
+the Run does not exist, `next_fire_at` is unchanged. Idempotency
+keys make retry safe.
+
+Rationale: the alternative -- three sessions with claim expiry --
+adds a recovery worker and a timeout scanner for a benefit that
+only materializes on multi-worker deployments (out of scope here).
+
+### D-2: Misfire policy lives in the use case, not the adapter
+
+`claim_due_schedules` returns one `ScheduledRunRequest` per due
+schedule, carrying `misfire_policy` and `max_catch_up` as plain
+data. `dispatch_due_schedules` interprets them. Rationale: cron
+math and SQL belong in the adapter; policy decisions belong where
+they can be tested without a database.
+
+### D-3: `next_fire_at` is the source of truth
+
+No `last_run_at` column on schedules. `complete_fire` sets
+`last_fire_at = now_iso` and `next_fire_at = next slot`. The
+intake use case derives "did we miss slots?" by comparing
+`next_fire_at` against `now_iso` at claim time.
+
+### D-4: Timezone-aware cron
+
+`croniter` fires in the schedule's local timezone, converted to
+UTC on emit. Africa/Cairo at 09:00 local fires at 07:00 UTC in
+January (UTC+2). DST is handled by `zoneinfo` transparently.
+
+### D-5: One worker, one scheduler pass
+
+Phase 5 does not coordinate multiple `SchedulerWorker` instances.
+The atomic `UPDATE ... WHERE state='pending' ... RETURNING`
+claim is sufficient for one worker at a time. Multi-worker
+coordination would need a claim-expiry scanner; deferred to
+Phase 16 (Operations).
+
+## Bugs Found
+
+### Bug #1: `ScheduleModel` did not inherit `RevisionMixin`
+
+The migration created a `revision` column on `schedules` (the
+project's convention for aggregates that support optimistic
+concurrency). The ORM model did NOT declare `RevisionMixin`,
+so SQLAlchemy rejected `revision=1` in the constructor.
+
+**Caught by**: every test that inserted a `ScheduleModel` row
+(21 failures across scheduler and intake tests).
+
+**Fix**: add `RevisionMixin` to the model's bases. The column
+already exists; no migration change was needed.
+
+**Pattern**: "migration declares a column the model lacks". This
+is ADR-001's `test_orm_has_*` class of bug at the model level
+rather than the mapper level. Future models that mix in
+`RevisionMixin` MUST import it in the model file.
+
+### Bug #2: `_seed_workflow` missed the automations insert
+
+The intake tests use a fake `AutomationRepository`, so the
+in-memory `Automation` object was enough to satisfy the use case.
+But `create_run` writes to the real `runs` table, whose
+`automation_id` column FK-references `automations.id`. With no
+row in `automations`, the INSERT failed with FOREIGN KEY.
+
+**Caught by**: 6 intake tests.
+
+**Fix**: `_seed_workflow` now inserts the automations row first,
+mirroring `test_end_to_end.py`'s `_seed_automation_and_workflow`.
+
+**Pattern**: "fake repository, real side-effect table". Tests
+that fake the repository but use a real queue/repo for the side
+effect need BOTH the fake domain object AND the real DB row.
+
+
+
+# Phase 6 Incident Log
+
+## Scope
+
+Phase 6 delivers the Backend Integration Bridge: four adapters
+that read PELDRUN project resources (Tasks, Knowledge,
+Instructions, Memory) plus the `ContextResolver` use case that
+aggregates them. All adapters are read-only; write operations
+land in Phase 9 behind the Policy Broker.
+
+No new database tables are introduced. Phase 6 is pure
+integration -- the automation platform starts consuming the
+existing PELDRUN subsystems via their Python APIs, not via HTTP,
+mirroring the v3.0 report's explicit decision.
+
+## Verified Assumptions
+
+### TaskManager API
+
+From `backend/omweb/projects/task_manager.py`:
+
+- `get_project_tasks(project_id, status_filter=None)` returns
+  `list[dict]` where each dict carries `id, project_id, title,
+  description, status, priority, assignee, created_at, updated_at,
+  metadata, relationships`.
+- `metadata` is a parsed dict (json.loads applied internally).
+- Valid statuses: `todo`, `in_progress`, `review`, `done`,
+  `blocked`.
+
+### Knowledge folder layout
+
+From `backend/omweb/projects/project_prompting.py` and
+`backend/omweb/routers/project_knowledge.py`:
+
+- Knowledge lives at `<workspace>/.peldrun/knowledge/`.
+- `list_knowledge_files(workspace)` returns `[{name, path, size}]`.
+- Hidden files (leading dot) are excluded by the listing helper.
+- `resolve_safe_path` (imported from `omweb.projects`) blocks
+  path traversal.
+
+### Instructions contract
+
+From `build_instructions_block`:
+
+- Enable check is strict: `project_instructions_enabled is True`.
+- `MAX_INSTRUCTIONS_CHARS = 8_000` is the cap.
+- Empty / whitespace-only instructions behave as disabled.
+
+### MemoryService.retrieve signature
+
+From `backend/omweb/memory/manager/memory_service.py`:
+
+- `await service.retrieve(query=..., chat_id=..., project_id=...,
+  user_id=..., run_id=...) -> MemoryContext`
+- `MemoryContext.is_empty` and `.memories` are the observable
+  surface.
+- Each entry exposes `memory_id, content, memory_type.value,
+  scope_type.value, scope_id, importance, is_pinned, created_at,
+  last_used_at`.
+- `chat_id` accepts `None` -- required for Automation since we
+  never create chat sessions.
+
+## Design Decisions
+
+### D-1: Memory read goes through `retrieve`, not the tools
+
+`memory_search.py` and `memory_save.py` exist to be invoked by
+the agent runtime inside a chat turn. Plan §3 rule 5 forbids
+using Agent Tools as Automation's primary execution layer.
+`MemoryService.retrieve()` is the sanctioned programmatic entry
+point used by every non-tool consumer in PELDRUN, so behavior
+stays consistent between chat auto-retrieval and Automation.
+
+### D-2: `chat_id=None` is a hard requirement
+
+The MemoryAdapter MUST pass `chat_id=None`. Passing a real chat
+id would let an Automation run accidentally read memories that
+belong to a user's chat session -- exactly the failure mode
+plan §3 rule 1 forbids ("Automation does not create Chat
+Session").
+
+The test suite asserts this explicitly
+(`test_chat_id_none_and_limit_respected`) so a future refactor
+cannot silently remove the guarantee.
+
+### D-3: Resolver returns DTOs, not formatted prompt blocks
+
+The resolver returns raw `InstructionsResult`, `KnowledgeFile`,
+`ProjectTask`, `MemoryEntryRef`. Formatting is deferred to the
+WorkflowExecutor (Phase 7), because the same resolver will
+serve multiple step types with different prompt shapes. Doing
+formatting here would force every step type into one template.
+
+### D-4: Failures are isolated per source
+
+If instructions fails (broken project config), the resolver
+still returns the knowledge files, tasks, and memories. Only
+that one source's contribution is empty. This mirrors the
+existing chat dispatcher's resilience -- an automation step
+must run (with less context) when one subsystem is down.
+
+Contrast with `run_id` / `project_id` validation, which DOES
+raise because those are programming errors, not runtime
+failures.
+
+### D-5: Token budgets deferred to Phase 7
+
+`ContextConfig.max_context_tokens` is accepted but not
+enforced. This lets Phase 7 add token accounting without an
+API break, and lets tests already assert the field flows
+through. A caller that sets it today gets no enforcement --
+documented in the field's docstring.
+
+### D-6: Sequential source reads
+
+Phase 6 reads the four sources in sequence. SQLite + FTS
+queries are single-digit milliseconds; parallelizing them
+before we have metrics would add complexity for no proven
+gain. Phase 7's token budgeting may motivate parallel reads
+once we know which sources actually matter.
+
+### D-7: Adapters duck-type their dependencies
+
+`TasksAdapter` takes an object with `get_project_tasks`.
+`MemoryAdapter` takes an object with `retrieve`. No concrete
+class is imported at module load. Two benefits:
+
+1. Tests substitute fakes without touching `omweb.projects`
+   or `omweb.memory` import graphs.
+2. A future refactor of `TaskManager` or `MemoryService`
+   that preserves the public method keeps the adapters
+   working.
+
+The only exception is `KnowledgeAdapter`, which imports
+`project_prompting.list_knowledge_files` lazily inside each
+method -- acceptable because that module has no heavy
+dependencies and no circular-import risk.
+
+## Known Gaps (deferred to Phase 7+)
+
+- **Notebook source** -- the plan lists Notebooks as a Phase 6
+  source, but Phase 6 ships without it. Reason: the Notebook
+  API surface (`notebook/index.json`, `workspace` API) is not
+  exposed through a stable Python interface yet -- the
+  frontend accesses it via REST, and there is no
+  `omweb.notebooks` module with a `list_notebooks()` helper.
+  Adding it in Phase 7 alongside the token-budget work keeps
+  the two changes coordinated.
+
+- **Token budget enforcement** -- accepted in `ContextConfig`
+  but not applied. Phase 7 will pass each source through a
+  budget-aware trimming pass.
+
+- **Provenance persistence** -- `ResolvedContext.references`
+  is built but not yet persisted to `run_context_refs`. Phase
+  7 wires it into the executor's step persistence so a Run
+  audit trail can prove exactly what the model saw.
+
+- **Knowledge file content retrieval** -- Phase 6 exposes
+  `read_knowledge_file` on the port but the resolver does not
+  call it. Content reading needs a chunking + token-counting
+  strategy that belongs with the budget work. The list-only
+  behavior is enough to prove the plumbing.
+
+
+# Phase 7 Incident Log
+
+## Scope
+
+Phase 7 delivers the Context Resolver Hardening and the derived
+knowledge index:
+
+- Notebook adapter + port (batch 1).
+- Token budget trimming (batch 1).
+- FTS5-backed knowledge index: 4 tables + ORM models + Arabic
+  normalization + Markdown chunking + search adapter (batch 2).
+- Ingestion pipeline + project sync (batch 3).
+
+No new tables were needed in batch 3 -- the migration from batch 2
+already covers them.
+
+## Verified Assumptions
+
+### FTS5 availability
+
+`sqlite3` shipped with Python 3.12 on Windows includes FTS5. The
+migration's `_ensure_fts5_available` probe confirmed it at upgrade
+time.
+
+### SQLite RETURNING and FTS5 INSERT
+
+Both work through SQLAlchemy `text()` with named bind parameters.
+`INSERT INTO knowledge_fts (...) VALUES (...)` and
+`DELETE FROM knowledge_fts WHERE doc_id = ?` execute without
+requiring `MATCH` syntax or a JOIN.
+
+## Design Decisions
+
+### D-1: Regular FTS5, not external-content
+
+External content requires an INTEGER `content_rowid` on the
+content table. The project's `IdMixin` gives every row a TEXT
+primary key (UUIDv7). Adding an INTEGER autoincrement column
+alongside would break the convention and confuse the ORM mapper.
+Duplicate storage (chunk text lives in both `knowledge_chunks`
+and `knowledge_fts`) costs ~2x disk for the content field, which
+is negligible for typical project sizes (< 5 MB total).
+
+### D-2: Denormalized metadata in FTS rows
+
+`project_id`, `doc_id`, `source_id`, and `heading` are carried
+into `knowledge_fts` as UNINDEXED columns. Search becomes a
+single-table query with no JOIN back to `knowledge_chunks`.
+This is the standard FTS5 pattern for "results carry everything
+the caller needs."
+
+### D-3: Arabic normalization is explicit, not tokenizer-based
+
+FTS5's `unicode61 remove_diacritics 2` handles some Arabic
+variants but its behavior differs between SQLite versions.
+The pipeline normalizes with `normalize_arabic` (a pure,
+idempotent function) BEFORE both ingest and query. This
+guarantees identical behavior across environments and across
+Arabic/Latin mixes.
+
+### D-4: Hash compares RAW content, not normalized
+
+`file_hash` records the raw SHA-256 of the file bytes. This
+detects every on-disk change, including whitespace-only edits
+that normalization would erase. A future change to
+`normalize_arabic` requires a manual reindex -- that's an
+explicit operator action, not a silent rebuild on every sync.
+
+### D-5: Sync is one transaction, caller owns commit
+
+`sync_project_knowledge` performs every read, every chunk
+delete, and every chunk insert inside the caller's transaction.
+A crash mid-sync rolls back everything; the index remains at
+its previous state and the next call retries cleanly. The
+caller commits after the function returns.
+
+### D-6: Disk errors logged, DB errors propagate
+
+A single unreadable file must not abort the whole sync. The
+function records the error in `SyncResult.errors` and continues.
+Database errors, by contrast, propagate -- they usually signal
+a deeper problem (missing table, corrupt index) that the caller
+should see.
+
+### D-7: Search adapter does NOT raise on MATCH syntax errors
+
+`SqliteKnowledgeSearch.search` catches FTS5 MATCH failures and
+returns `[]`. A user query with unusual punctuation can trigger
+a syntax error in the FTS5 parser; failing the whole step over
+that would be wrong, since the query was the problem, not the
+system.
+
+## Known Gaps (deferred)
+
+- **Vector / hybrid search** -- Phase 7 ships FTS5 only. The
+  embedding pipeline and hybrid fusion are Phase 8 work.
+- **Resolver integration for content search** -- the resolver
+  lists knowledge files but does not call `SqliteKnowledgeSearch`.
+  Content search is exposed as a standalone adapter; integration
+  with `ContextResolver` will land when an AI step actually
+  needs it, together with the token budget accounting for the
+  retrieved hits.
+- **Incremental sync optimization** -- the sync reads every
+  disk file's hash on each pass. For small projects this is
+  negligible; for large ones a mtime-first check would help.
+  Not needed at current scale.
+- **PDF and Office extraction** -- only Markdown files are
+  chunked. Binary formats would need a text-extraction layer
+  (Phase 8+).
+
+## Bugs Found
+
+None. The Phase 7 implementation was written against the
+migration's exact schema, and every FTS5 statement was tested
+against SQLite's actual behavior before landing. The test
+suite exercises ingest, search, Arabic variants, sync
+idempotency, and deletion.
+
+
+# Phase 8 Incident Log
+
+## Scope
+
+Phase 8 delivers budget enforcement. Every AI step in an
+automation can now reserve its token estimate before the model
+call, settle with actuals afterwards, and reject calls that
+would exceed the run's `max_run_tokens` or the day's
+`max_daily_tokens`.
+
+Two tables back this: `budget_reservations` (pre-call
+reservations) and `usage_ledger` (append-only consumption
+record). Both are append-only; neither is deleted by code, only
+by a future retention pass.
+
+## Verified Assumptions
+
+- `Automation.budgets` is a `dict[str, Any]` (confirmed in
+  `domain/automation/entity.py`).
+- The plan (§40) requires `budget_service.within_limits(run_id)`
+  as a Policy Broker primitive. `BudgetPort.within_run_limit`
+  is that primitive.
+- The plan (§69) requires `budget_exceeded_total` metric. The
+  `ExecutionError(code="budget_exceeded")` raised by
+  `BudgetedModelGateway` provides the signal a future metrics
+  layer will count.
+
+## Design Decisions
+
+### D-1: Wrapper, not use case
+
+`BudgetedModelGateway` is a decorator around any `ModelGateway`.
+There is no `application/actions/budget.py` use case. Rationale:
+
+- The reservation pattern has exactly two touchpoints: before
+  the model call, after it. A wrapper owns both naturally.
+- Phase 9's Policy Broker will call
+  `BudgetPort.within_run_limit` directly (it needs the check,
+  not a use-case façade).
+- Fewer layers means fewer places for the pattern to drift.
+
+### D-2: Reserve before call, settle after, release on failure
+
+The three-state machine (`pending -> settled | released`) is
+what makes concurrent-step safety possible:
+
+- A concurrent step in the same run sees the pending
+  reservation in `_pending_sum` and cannot over-reserve.
+- A crashed worker leaves a `pending` row whose `expires_at`
+  is in the past; the next `reserve` call's stale-cleanup
+  pass transitions it to `released`.
+- `settle` on a non-pending row raises `ValidationError` --
+  double-consumption is a bug worth surfacing.
+
+### D-3: Settle failures do not fail the step
+
+Tokens were already spent. If `settle` raises (a DB hiccup, a
+concurrent cleanup that raced), the wrapper logs and returns
+the result anyway. The step succeeds. The pending reservation
+that failed to settle stays `pending`, so the run's next step
+still sees it in `_pending_sum` and cannot over-reserve --
+the accounting is slightly delayed, not broken.
+
+### D-4: Daily limit is an outer guard
+
+`within_daily_limit` reads `usage_ledger` aggregated by
+`recorded_at`. It is checked BEFORE the reservation. A run
+whose earlier steps already consumed the day's budget is
+rejected before attempting reservation. This gives two
+independent layers: daily (outer, based on actuals), run
+(inner, based on pending + consumed).
+
+### D-5: Token estimate over-counts deliberately
+
+`estimate_tokens_for_request` = `prompt_chars / 3 + max_output_tokens`.
+The real input might be 2x that for Arabic or Russian (denser
+in tokens per character). Over-counting means the reservation
+is always sufficient; settle overwrites with the actual number
+from the provider. Under-counting would let the ledger's
+`total_tokens` exceed the reservation -- not fatal, but it
+would make the next step's reservation check less reliable.
+
+## Known Gaps (deferred)
+
+- **Daily limit is not computed automatically.** The caller
+  must pass `daily_start_iso` and `daily_end_iso`. Phase 9 will
+  compute these from the configured timezone; Phase 8 exposes
+  the primitive.
+- **`budget_exceeded_total` metric not wired.** The
+  `ExecutionError(code="budget_exceeded")` is the signal; a
+  metrics layer will count it in Phase 16 (Operations).
+- **No proactive alerts.** When a run exceeds 80% of its
+  budget, no warning is emitted. Phase 9's Policy Broker will
+  be the natural place to add it.
+- **Retention policy not implemented.** Both tables grow
+  indefinitely. Phase 16 adds retention.
+
+## Bugs Found
+
+None. Every branch was pre-designed against the plan's
+requirements and exercised by the test suite. The stale-cleanup
+pass was the trickiest to get right -- it must run BEFORE the
+availability check so an expired reservation does not block a
+legitimate new reservation on the same run.

@@ -23,8 +23,21 @@ application code would type-check against a protocol that nothing
 implements.
 """
 
+from omweb.automation.ports.approval import (
+    Approval,
+    ApprovalPort,
+)
 from omweb.automation.ports.automation_repository import (
     AutomationRepository,
+)
+from omweb.automation.ports.policy import (
+    ActionRequest,
+    Decision,
+    PolicyBrokerPort,
+)
+from omweb.automation.ports.memory_source import (
+    MemoryEntryRef,
+    MemorySourcePort,
 )
 from omweb.automation.ports.model_gateway import (
     ModelGateway,
@@ -32,24 +45,53 @@ from omweb.automation.ports.model_gateway import (
     StructuredGenerationRequest,
     StructuredGenerationResult,
 )
+from omweb.automation.ports.notebook_source import (
+    NotebookEntry,
+    NotebookSourcePort,
+)
+from omweb.automation.ports.project_context import (
+    InstructionsResult,
+    KnowledgeFile,
+    ProjectContextPort,
+    ProjectTask,
+)
 from omweb.automation.ports.queue import (
     DurableQueue,
     LeasedItem,
     QueueSnapshot,
 )
 from omweb.automation.ports.run_repository import RunRepository
+from omweb.automation.ports.scheduler import (
+    ScheduledRunRequest,
+    Scheduler,
+)
 from omweb.automation.ports.step_run_repository import (
     StepRunRepository,
 )
 
 __all__ = [
+    "ActionRequest",
+    "Approval",
+    "ApprovalPort",
     "AutomationRepository",
+    "Decision",
     "DurableQueue",
+    "InstructionsResult",
+    "KnowledgeFile",
     "LeasedItem",
+    "MemoryEntryRef",
+    "MemorySourcePort",
     "ModelGateway",
     "ModelSelection",
+    "NotebookEntry",
+    "NotebookSourcePort",
+    "PolicyBrokerPort",
+    "ProjectContextPort",
+    "ProjectTask",
     "QueueSnapshot",
     "RunRepository",
+    "ScheduledRunRequest",
+    "Scheduler",
     "StepRunRepository",
     "StructuredGenerationRequest",
     "StructuredGenerationResult",

@@ -50,10 +50,26 @@ from omweb.automation.adapters.persistence.models import execution  # noqa: F401
 # Phase 3 -- batch 1 (durable queue).
 from omweb.automation.adapters.persistence.models import queue  # noqa: F401
 
+# Phase 5 -- batch 1 (schedules).
+from omweb.automation.adapters.persistence.models import schedule  # noqa: F401
+
+# Phase 7 -- batch 2 (knowledge index).
+from omweb.automation.adapters.persistence.models import knowledge  # noqa: F401
+
+# Phase 8 -- batch 1 (accounting).
+from omweb.automation.adapters.persistence.models import accounting  # noqa: F401
+
+# Phase 9 -- batch 1 (policy broker).
+from omweb.automation.adapters.persistence.models import policy  # noqa: F401
+
 __all__ = [
     "Base",
+    "accounting",
     "automation",
-    "workflow",
     "execution",
+    "knowledge",
+    "policy",
     "queue",
+    "schedule",
+    "workflow",
 ]

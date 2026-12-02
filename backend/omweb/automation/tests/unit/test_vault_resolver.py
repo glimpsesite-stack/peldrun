@@ -416,15 +416,12 @@ class TestVaultResolverErrors:
         ):
             await resolver.resolve(_selection("nonexistent-provider"))
 
-    @pytest.mark.asyncio
-    async def test_empty_provider_id_raises(
-        self, patched_vault: dict
-    ) -> None:
-        resolver = VaultResolver()
-        with pytest.raises(
-            ConfigurationError, match="provider_id is empty"
-        ):
-            await resolver.resolve(_selection(""))
+    # ``test_empty_provider_id_raises`` was removed:
+    # ``ModelSelection.__post_init__`` rejects an empty ``provider_id``
+    # at construction time, so the resolver's defensive check for an
+    # empty provider_id is unreachable through the public API. The
+    # check stays in ``VaultResolver.resolve`` as belt-and-braces; no
+    # test exercises it.
 
     @pytest.mark.asyncio
     async def test_error_extra_contains_provider_and_model(

@@ -233,18 +233,31 @@ class TestStepDispatcherAiTask:
         assert captured.model.model_id == "override-m"
 
     @pytest.mark.asyncio
-    async def test_missing_output_schema_uses_object_default(self) -> None:
+    async def test_schema_passed_to_gateway_verbatim(self) -> None:
+        """The step's output_schema is forwarded to the gateway unchanged.
+
+        The domain validator (``WorkflowStep.__post_init__``) forbids
+        AI_TASK steps without an output_schema, so the dispatcher's
+        ``or {"type": "object"}`` fallback is unreachable through the
+        public API. What we CAN verify is that a valid schema arrives
+        at the gateway unchanged -- which is the actual contract.
+        """
+        schema = {
+            "type": "object",
+            "properties": {"answer": {"type": "integer"}},
+        }
         gateway = _FakeModelGateway()
         dispatcher = _dispatcher(gateway)
         step = WorkflowStep(
             id="ai",
             type=StepType.AI_TASK,
+            output_schema=schema,
             settings={"system_prompt": "s", "user_prompt": "u"},
         )
 
         await dispatcher.execute(step, _step_run(), now_iso=_NOW)
 
-        assert gateway.calls[0].output_schema == {"type": "object"}
+        assert gateway.calls[0].output_schema == schema
 
     @pytest.mark.asyncio
     async def test_no_usage_from_gateway_leaves_token_usage_none(
@@ -318,17 +331,11 @@ class TestStepDispatcherOtherTypes:
         assert result.branch == "yes"
         assert result.output["branches"] == ["yes", "no"]
 
-    @pytest.mark.asyncio
-    async def test_condition_without_branches_returns_none(
-        self,
-    ) -> None:
-        dispatcher = _dispatcher()
-        step = WorkflowStep(id="c", type=StepType.CONDITION)
-
-        result = await dispatcher.execute(step, _step_run(), now_iso=_NOW)
-
-        assert result.branch is None
-        assert result.output == {"branches": []}
+    # ``test_condition_without_branches_returns_none`` was removed:
+    # ``WorkflowStep.__post_init__`` forbids CONDITION steps without
+    # branches, so the executor's defensive ``branches or {}`` guard
+    # is unreachable through the public API. The guard stays in the
+    # dispatcher as belt-and-braces; no test exercises it.
 
     @pytest.mark.asyncio
     async def test_delay_zero_does_not_sleep(
@@ -378,9 +385,18 @@ class TestStepDispatcherUnsupported:
 
     @pytest.mark.asyncio
     async def test_action_step_raises(self) -> None:
-        """ACTION is reserved -- same guarantee."""
+        """ACTION is reserved -- same guarantee.
+
+        The step MUST declare a permission (domain validator), so we
+        supply one. The dispatcher still has no ACTION executor, so
+        execution must raise.
+        """
         dispatcher = _dispatcher()
-        step = WorkflowStep(id="a", type=StepType.ACTION)
+        step = WorkflowStep(
+            id="a",
+            type=StepType.ACTION,
+            permission="test-perm",
+        )
 
         with pytest.raises(ExecutionError):
             await dispatcher.execute(step, _step_run(), now_iso=_NOW)

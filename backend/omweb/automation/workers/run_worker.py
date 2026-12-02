@@ -62,6 +62,9 @@ from omweb.automation.application.workflows.execute import (
     WorkflowExecutor,
     WorkflowLoader,
 )
+from omweb.automation.application.workflows.step_dispatcher import (
+    StepDispatcher,
+)
 from omweb.automation.shared.clock import SystemClock
 from omweb.automation.shared.db.session import DatabaseConfig
 
@@ -78,6 +81,7 @@ class RunWorker:
         worker_id: str,
         workflow_loader: WorkflowLoader,
         *,
+        dispatcher: StepDispatcher | None = None,
         lease_duration_seconds: int = 60,
         idle_sleep_seconds: float = 0.5,
     ) -> None:
@@ -86,6 +90,16 @@ class RunWorker:
         self._db_config = db_config
         self._worker_id = worker_id
         self._workflow_loader = workflow_loader
+        # Optional: when present, the executor dispatches steps
+        # through it (Phase 4 AI / transform / condition / delay
+        # handlers). When None, the executor behaves as in Phase 3
+        # (every step is a no-op success). Kept as dependency
+        # injection rather than constructed here so that:
+        #   * Tests can supply a FakeModelGateway without touching
+        #     provider_factory or models_vault.json.
+        #   * Production wiring decides when to enable real AI
+        #     execution (e.g., once Phase 5+ guards are in place).
+        self._dispatcher = dispatcher
         self._lease_duration_seconds = lease_duration_seconds
         self._idle_sleep_seconds = idle_sleep_seconds
         self._clock = SystemClock()
@@ -115,6 +129,7 @@ class RunWorker:
                 run_repo=run_repo,
                 step_run_repo=step_repo,
                 workflow_loader=self._workflow_loader,
+                dispatcher=self._dispatcher,
             )
 
             # Execute. Any exception here is caught so we can

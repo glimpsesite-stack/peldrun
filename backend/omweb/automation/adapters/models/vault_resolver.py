@@ -119,13 +119,26 @@ class _ResolvedEntry:
     domain never sees it. ``ConnectionContext`` (from ``peldrun.llm``)
     is constructed from it at the very end, after the vault read
     completes.
+
+    ``extra_params`` is coerced to ``{}`` in ``__post_init__``.
+    Rationale: ``ConnectionContext.extra_params`` is typed as
+    ``dict`` and Pydantic rejects ``None``. Passing ``None`` from
+    the non-package resolvers would raise a ``ValidationError``
+    before the caller ever sees a ``ConnectionContext`` -- which
+    the Phase 4 test suite surfaced with 26 failures. Coercing once
+    here keeps every resolver branch schema-valid without
+    duplicating the ``or {}`` fixup at each call site.
     """
 
     provider_id: str
     connection_id: Optional[str]
     base_url: Optional[str]
     api_key: Optional[str]
-    extra_params: Optional[dict]
+    extra_params: Optional[dict] = None
+
+    def __post_init__(self) -> None:
+        if self.extra_params is None:
+            object.__setattr__(self, "extra_params", {})
 
 
 class VaultResolver:
