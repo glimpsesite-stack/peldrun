@@ -555,8 +555,97 @@ async def lifespan(app: FastAPI):
         app.state.automation_db = _automation_db
         app.state.automation_paths = _automation_paths
 
+        # --- Phase 10: connector runtime + channels + outbox worker ---
+        #
+        # The outbox worker runs as a long-lived background task
+        # within the backend's event loop. It polls the outbox
+        # table for pending items and delivers them via the
+        # channel adapters, which forward to the connector
+        # process over JSON-RPC.
+        #
+        # Failure isolation: a broken connector channel (e.g.
+        # Telegram API down) does NOT crash the backend -- the
+        # worker's per-item error handling transitions the item
+        # to retry/dead/uncertain and moves on. The startup
+        # block only fails when the wiring itself is malformed
+        # (an import error, a missing class), which is a
+        # programming bug worth surfacing immediately.
+        from omweb.automation.adapters.connector_runtime.subprocess_runtime import (
+            SubprocessRuntime,
+        )
+        from omweb.automation.adapters.channels.telegram import (
+            TelegramChannel,
+        )
+        from omweb.automation.adapters.channels.email import (
+            EmailChannel,
+        )
+        from omweb.automation.connectors.supervisor import (
+            ConnectorSupervisor,
+        )
+        from omweb.automation.workers.outbox_worker import OutboxWorker
+        from omweb.automation.adapters.persistence.repositories.connector_repo import (
+            SqlConnectorRepository,
+        )
+
+        _connector_runtime = SubprocessRuntime()
+        _connector_supervisor = ConnectorSupervisor(
+            runtime=_connector_runtime
+        )
+
+        async def _resolve_package(
+            connection_id: str,
+        ) -> tuple[str, str]:
+            """Map a connection_id to (package_key, version)."""
+            async with _automation_db.session_factory() as _sess:
+                _repo = SqlConnectorRepository(_sess)
+                _conn = await _repo.get_connection(connection_id)
+                if _conn is None:
+                    raise ValueError(
+                        f"connection {connection_id} not found"
+                    )
+                _pkg = await _repo.get_package(_conn.package_id)
+                if _pkg is None:
+                    raise ValueError(
+                        f"package {_conn.package_id} not found"
+                    )
+                return _pkg.package_key, _pkg.version
+
+        _telegram_channel = TelegramChannel(
+            runtime=_connector_runtime,
+            package_resolver=_resolve_package,
+        )
+        _email_channel = EmailChannel(
+            runtime=_connector_runtime,
+            package_resolver=_resolve_package,
+        )
+
+        def _resolve_channel(kind: str):
+            """Map a channel_kind to its ChannelPort instance."""
+            if kind == "telegram":
+                return _telegram_channel
+            if kind == "email":
+                return _email_channel
+            raise ValueError(f"unknown channel_kind: {kind}")
+
+        _outbox_worker = OutboxWorker(
+            db_config=_automation_db,
+            worker_id="outbox-worker-main",
+            channel_resolver=_resolve_channel,
+        )
+        _outbox_stop_event = asyncio.Event()
+        _outbox_task = asyncio.create_task(
+            _outbox_worker.run(_outbox_stop_event)
+        )
+
+        app.state.connector_runtime = _connector_runtime
+        app.state.connector_supervisor = _connector_supervisor
+        app.state.outbox_worker = _outbox_worker
+        app.state.outbox_stop_event = _outbox_stop_event
+        app.state.outbox_task = _outbox_task
+
         logger.info(
-            "Automation platform initialized: db=%s",
+            "Automation platform initialized: db=%s "
+            "(outbox worker running)",
             _automation_paths.db_path,
         )
     except Exception as exc:
@@ -749,6 +838,53 @@ async def lifespan(app: FastAPI):
     # disposes the AsyncEngine. The pattern is identical to the
     # future worker-supervisor stop and must remain here.
     try:
+        # Stop the outbox worker FIRST -- it reads and writes the
+        # DB. If we dispose the engine before this, the worker's
+        # in-flight ``claim_next`` / ``complete`` calls raise
+        # "engine is disposed" and the item is stuck in SENDING
+        # until its lease expires (which is worse than a clean
+        # shutdown).
+        _outbox_stop = getattr(app.state, "outbox_stop_event", None)
+        _outbox_task = getattr(app.state, "outbox_task", None)
+        if _outbox_stop is not None and _outbox_task is not None:
+            _outbox_stop.set()
+            try:
+                await asyncio.wait_for(_outbox_task, timeout=15.0)
+                logger.info("Outbox worker stopped cleanly.")
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "Outbox worker shutdown exceeded 15s; "
+                    "in-flight items will be recovered by lease "
+                    "expiry on the next startup."
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Outbox worker shutdown failed: %s", exc
+                )
+            app.state.outbox_task = None
+            app.state.outbox_stop_event = None
+
+        # Stop every running connector process. This kills
+        # child processes and reaps their PIDs -- without it,
+        # Windows holds the child's file handles and uvicorn
+        # cannot exit the event loop cleanly.
+        _connector_runtime = getattr(
+            app.state, "connector_runtime", None
+        )
+        if _connector_runtime is not None:
+            try:
+                await _connector_runtime.stop_all()
+                logger.info(
+                    "Connector runtime stopped cleanly."
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Connector runtime shutdown failed: %s", exc
+                )
+            app.state.connector_runtime = None
+            app.state.connector_supervisor = None
+
+        # Dispose the DB engine LAST.
         _auto_db = getattr(app.state, "automation_db", None)
         if _auto_db is not None:
             await dispose_database(_auto_db)

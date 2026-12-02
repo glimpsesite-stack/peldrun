@@ -83,6 +83,7 @@ from omweb.automation.ports.step_run_repository import (
     StepRunRepository,
 )
 from omweb.automation.shared.errors import ExecutionError
+from omweb.automation.shared.signals import RunPausedForApproval
 
 
 logger = logging.getLogger("omweb.automation.execute")
@@ -173,9 +174,28 @@ class WorkflowExecutor:
             )
 
         # Execute steps.
+        #
+        # ``RunPausedForApproval`` is a control-flow signal, NOT
+        # an error. It is caught FIRST, before the generic
+        # exception handler, and transitions the run to
+        # ``WAITING_APPROVAL`` -- the approval UI drives the
+        # resume. All other exceptions continue to fail the run.
         try:
             for step in workflow.steps:
                 await self._execute_step(run, step, now_iso=now_iso)
+        except RunPausedForApproval as pause:
+            logger.info(
+                "execute.run_paused_for_approval",
+                extra={
+                    "run_id": run.id,
+                    "step_id": pause.step_id,
+                    "approval_id": pause.approval_id,
+                    "decision_id": pause.decision_id,
+                },
+            )
+            return await self._pause_run(
+                run, now_iso=now_iso, signal=pause
+            )
         except Exception as exc:
             logger.exception(
                 "execute.step_failed",
@@ -302,6 +322,37 @@ class WorkflowExecutor:
         return await self.dispatcher.execute(
             step, step_run, now_iso=now_iso
         )
+
+    async def _pause_run(
+        self,
+        run: Run,
+        *,
+        now_iso: str,
+        signal: RunPausedForApproval,
+    ) -> Run:
+        """Transition RUNNING -> WAITING_APPROVAL after a pause signal.
+
+        Only transitions when the run is still RUNNING. A run that
+        is already terminal (another worker advanced it) is
+        returned unchanged -- idempotency across concurrent
+        workers is preserved without a lock.
+
+        The ``error`` field carries the approval metadata so the
+        UI can surface the pending approval without a second
+        query. Field names match ``RunPausedForApproval``'s
+        attributes exactly (see ``signals.as_error_payload``).
+        """
+        if run.status is not RunStatus.RUNNING:
+            return run
+        waiting = run.with_status(
+            RunStatus.WAITING_APPROVAL,
+            now_iso=now_iso,
+            error=signal.as_error_payload(),
+        )
+        await self.run_repo.update_status(
+            waiting, expected_status=RunStatus.RUNNING
+        )
+        return waiting
 
     async def _fail_run(
         self,

@@ -62,10 +62,18 @@ from omweb.automation.adapters.persistence.models import accounting  # noqa: F40
 # Phase 9 -- batch 1 (policy broker).
 from omweb.automation.adapters.persistence.models import policy  # noqa: F401
 
+# Phase 10 -- batch 1 (connectors).
+from omweb.automation.adapters.persistence.models import connector  # noqa: F401
+
+# Phase 10 -- batch 2 (delivery / outbox).
+from omweb.automation.adapters.persistence.models import delivery  # noqa: F401
+
 __all__ = [
     "Base",
     "accounting",
     "automation",
+    "connector",
+    "delivery",
     "execution",
     "knowledge",
     "policy",

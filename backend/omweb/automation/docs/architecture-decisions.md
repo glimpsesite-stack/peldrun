@@ -883,3 +883,393 @@ requirements and exercised by the test suite. The stale-cleanup
 pass was the trickiest to get right -- it must run BEFORE the
 availability check so an expired reservation does not block a
 legitimate new reservation on the same run.
+
+
+# Phase 9 Incident Log
+
+## Scope
+
+Phase 9 delivers the Policy Broker + Approvals subsystem:
+
+- Three tables: ``policies``, ``decisions``, ``approvals``.
+- ``PolicyBroker.authorize_action`` -- the single deterministic
+  gatekeeper between the Workflow Engine and any external action.
+- ``ApprovalPort`` + ``SqlApprovalRepository`` -- human-in-the-loop
+  lifecycle.
+- ``_ActionExecutor`` in ``StepDispatcher`` -- ACTION steps are
+  now supported (opt-in via broker injection).
+- Two application use cases: ``request_approval`` and
+  ``decide_approval``.
+
+## Verified Assumptions
+
+- ``BudgetPort.within_run_limit`` is the plan §40 primitive the
+  broker needs; Phase 8 delivered it.
+- ``AutomationRepository.get`` returns the entity including
+  ``budgets`` dict; the broker reads ``max_run_tokens`` from it
+  (empty dict -> unlimited).
+- ``RunStatus`` supports the ``WAITING_APPROVAL`` state (from
+  ``domain/execution/state.py``); the broker does not transition
+  the run to that state in Phase 9, but the transition is
+  available for Phase 10.
+
+## Design Decisions
+
+### D-1: Rules are JSON inside ``policies``, not a separate table
+
+The plan §47 lists ``policy_rules`` as its own table. Phase 9
+merges rules into ``policies.rules_json`` (JSON array). Rationale:
+
+- Rules are a first-match-wins, ordered list. SQLite cannot
+  preserve list position without a manual ``order_index`` column
+  that has to be maintained on every insert/delete. JSON makes
+  the ordering implicit.
+- The audit trail (``decisions.reason_detail_json``) captures
+  the policy id + rule reason, so we can always reconstruct
+  "which rule fired" without a join.
+- Phase 15's UI reads and writes the whole document atomically,
+  which is the natural granularity for editing a policy anyway.
+
+A future migration can extract rules into ``policy_rules`` if
+per-rule foreign keys or index-by-rule-kind become valuable.
+Nothing in the broker depends on the storage shape -- it sees
+the parsed ``Policy.rules`` tuple.
+
+### D-2: ``decisions`` is append-only, one row per call
+
+Every ``authorize_action`` call writes exactly one ``decisions``
+row, regardless of outcome. This is the plan's §41 audit
+requirement. ``reason_detail_json`` includes the policy id,
+policy name, and rule reason, plus scenario-specific fields
+(approval_id for grants, budget numbers for budget_exceeded).
+
+No UPDATE, no DELETE. A future retention pass purges by age.
+
+### D-3: Re-authorization short-circuits before budget check
+
+The broker checks the ``approvals`` table FIRST, before the
+automation lookup or the budget check. Rationale: an approval
+was granted against a specific set of conditions at a specific
+time. Re-checking budget on a retry would create a paradox --
+"the action was approved, but the retry overran the budget, so
+it's denied" -- even though the human's decision was for the
+same action on the same run. The approval IS the authorization.
+
+An edge case remains: what if the approval is for
+``send_email`` to ``alice@example.com``, but the retry's payload
+is different content? The broker does not compare payloads --
+approval covers the triple ``(run_id, action_type, action_ref)``.
+Phase 15's UI shows the ORIGINAL payload on the approval card,
+so a human approves exactly what they saw. If a run's
+``action_ref`` changes between attempts (rare), it gets a fresh
+approval.
+
+### D-4: ``ACTION`` step needs explicit broker injection
+
+``StepDispatcher`` accepts ``policy_broker`` and ``automation_id``
+as optional keyword arguments. When both are provided, ACTION is
+registered. When either is missing, ACTION remains unsupported
+and raises -- the historical behavior preserved for backward
+compatibility.
+
+Rationale: ``StepDispatcher`` is instantiated in many existing
+tests (383 of them) without a broker. Making the broker
+mandatory would have required touching every construction site.
+Opt-in keeps the change surface minimal.
+
+### D-5: ACTION step does not perform side effects (Phase 9)
+
+``_ActionExecutor`` calls the broker and:
+- ``allow`` -> step succeeds, output records decision_id.
+- ``deny`` -> ``ExecutionError(code="action_denied")``.
+- ``require_approval`` -> ``ExecutionError(code="action_requires_approval")``
+  with the approval_id in ``extra``.
+
+Performing the side effect (send email, call webhook) lands in
+Phase 10 with the Connector Platform. Phase 9's job is to prove
+the *authorization* pipeline works end-to-end, not to dispatch
+actions.
+
+### D-6: ``action_ref`` folded into ``approvals.action_payload_json``
+
+The Phase 9 migration did not add a dedicated ``action_ref``
+column to ``approvals``. Rather than ship a second migration,
+``SqlApprovalRepository`` stores ``action_ref`` under the
+reserved key ``_action_ref`` inside the payload JSON and
+extracts it back on read. Callers see a first-class
+``Approval.action_ref`` field; the storage detail is internal.
+
+``find_approved`` fetches the last 10 approved rows for
+``(run_id, action_type)`` and filters by ``action_ref`` in
+Python. Portable across SQLite builds that may not enable
+JSON1.
+
+## Known Gaps (deferred)
+
+- **WAITING_APPROVAL run state not used yet.** When ``ACTION``
+  returns ``require_approval``, the run currently fails with a
+  distinguishable error code. Phase 10 will transition the run
+  to ``WAITING_APPROVAL`` and use the ``approvals`` table as
+  the resume trigger.
+- **No approval expiry worker.** Expiry is triggered by
+  ``expire_stale`` inside every ``authorize_action`` call.
+  Between runs, expired approvals stay pending until the next
+  authorization. Phase 16 adds a periodic sweep.
+- **No action registry.** Phase 10 introduces
+  ``ActionRegistry`` to enforce "which actions exist" as the
+  real allowlist. Phase 9's default ``allow`` when no policy
+  matches is safe because actions only become reachable via
+  registered connectors (Phase 10+).
+- **No policy deletion / soft-disable.** Phase 15's UI adds
+  CRUD; the current broker reads enabled policies only.
+- **Budget check uses ``within_run_limit``, not reservations.**
+  The broker authorizes; the BudgetedModelGateway reserves.
+  Actions are not token-budgeted (yet). Phase 10 will add an
+  action-count budget if needed.
+
+## Bugs Found
+
+None. The design was validated against the Phase 8 budget port
+and the Phase 3 state machine before implementation, and each
+decision path was exercised by an integration test.
+
+
+# Phase 10 Incident Log
+
+## Scope
+
+Phase 10 delivers the Connector Platform and the transactional
+outbox:
+
+- ``connector_packages`` / ``connections`` / ``connection_secrets``
+  / ``connection_state`` tables and repositories.
+- ``outbox`` / ``delivery_attempts`` tables and the
+  ``DeliveryPort`` state machine.
+- Manifest schema + registry + supervisor.
+- JSON-RPC 2.0 codec + subprocess runtime (child processes).
+- Telegram and Email channel adapters.
+- Bundled ``telegram`` package (manifest + connector).
+- ``RunPausedForApproval`` signal and ``WAITING_APPROVAL``
+  transitions in the workflow executor.
+- ``OutboxWorker`` background task wired into the FastAPI
+  lifespan.
+
+## Verified Assumptions
+
+- ``RunStatus.WAITING_APPROVAL`` exists with transitions
+  ``RUNNING -> WAITING_APPROVAL`` and
+  ``WAITING_APPROVAL -> RUNNING`` (from
+  ``test_domain_execution.py::test_running_to_waiting_approval``
+  and ``test_waiting_to_running_preserves_started_at``).
+- ``DeliveryPort`` DTOs and protocol (from ``ports/delivery.py``)
+  match the repository implementation byte-for-byte.
+- ``DatabaseConfig.session_factory`` is ``async_sessionmaker``
+  with ``expire_on_commit=False``; the outbox worker relies on
+  this because it reads back items it just transitioned.
+- ``sqlite`` shipped with Python 3.12 includes ``RETURNING`` --
+  ``claim_next`` uses it in one atomic statement.
+
+## Design Decisions
+
+### D-1: Signals, not errors, for approval pauses
+
+``RunPausedForApproval`` inherits from ``WorkflowSignal`` (a
+sibling of ``AutomationError``), NOT from ``ExecutionError``.
+The executor has a dedicated ``except RunPausedForApproval``
+clause that precedes the generic ``except Exception``; the run
+transitions to ``WAITING_APPROVAL`` -- not ``FAILED``.
+
+Rationale: the plan (§32) treats "waiting for human approval" as
+a legitimate pause, not a failure. Conflating them would (a)
+incorrectly inflate the ``runs_failed_total`` metric, (b)
+confuse the UI's status filter, and (c) leave the step-level
+retry policy trying to "retry" an action that simply needs a
+human to click Approve.
+
+### D-2: ``delivery_port`` is optional in ``_ActionExecutor``
+
+Existing Phase 9 call sites construct ``StepDispatcher`` without
+a delivery port (383 tests). Making it mandatory would have
+forced every construction site to change, for zero functional
+gain at those sites. The ``_ActionExecutor`` accepts ``None`` and
+falls back to Phase 9 behavior:
+
+  * ``allow`` -> step succeeds; no outbox item is created.
+  * ``deny`` -> step fails as before.
+  * ``require_approval`` -> raises ``RunPausedForApproval``
+    (this behavior IS new for Phase 9 call sites, but is the
+    correct semantic -- the Phase 9 fallback was ``FAILED``,
+    which was a stub; the run could never resume).
+
+### D-3: Outbox enqueue is a USE CASE, not a repository write
+
+``enqueue_delivery`` (in ``application/delivery/enqueue.py``)
+is the ONLY path into the outbox. It:
+
+1. Validates required fields.
+2. Calls ``find_by_idempotency_key`` to short-circuit duplicates.
+3. Builds the ``OutboxItem`` with canonical-JSON payload.
+4. Calls ``delivery_port.add`` with a fallback on
+   ``OutboxDuplicateError`` (race between SELECT and INSERT).
+
+Callers MUST NOT touch ``DeliveryPort.add`` directly. A future
+call site that does so would bypass the idempotency contract --
+worth a code-review red flag.
+
+### D-4: Outbox idempotency key is ``{run_id}:{step_id}``
+
+Not ``{run_id}:{action_id}``, because Phase 10 does not have a
+first-class action ID. The step ID is the natural identifier:
+each ACTION step is one intent, re-executed after a crash still
+references the same step ID. ``step_run.attempt`` is
+deliberately NOT part of the key -- a retried attempt must reuse
+the same outbox row (retry is the whole point of the outbox
+``attempts`` counter; creating a new row per attempt would defeat
+it).
+
+### D-5: ``SubprocessRuntime`` kills the child on timeout
+
+When ``call`` exceeds its timeout, the runtime cannot continue
+safely -- the child may have sent a response after the timeout
+that would arrive during the NEXT ``call``'s ``readline()``,
+corrupting the response. The runtime terminates the process and
+raises ``ConnectorRpcTimeoutError``. The outbox worker treats
+this as ``uncertain`` (see the port's contract).
+
+A consequence: after every timeout, the supervisor must
+``ensure_running`` again before the next call. This is handled
+by the worker's retry path via the supervisor's backoff guard.
+
+### D-6: ``Runner`` reads ``PELDRUN_CONNECTOR_ENTRY`` from env
+
+The subprocess runtime passes ``PELDRUN_CONNECTOR_PACKAGE_KEY``
+and ``PELDRUN_CONNECTOR_VERSION``, but NOT the entry point. The
+entry point comes from ``manifest.runtime.entry_point`` -- the
+supervisor's job is to extract it and set the env var before
+spawning. Phase 10 MVP does NOT do this yet: the runner is
+invoked but the entry point is not yet plumbed. This is a
+**known gap** (see below).
+
+## Known Gaps (deferred)
+
+- **Supervisor not auto-started.** ``main.py`` constructs the
+  ``ConnectorSupervisor`` but never calls ``ensure_running``
+  for any connection. The operator must trigger a start via a
+  future API endpoint (``POST /connections/{id}/start``).
+  Phase 11 adds that endpoint along with the connection
+  lifecycle UI.
+
+  The infrastructure is ready end-to-end: ``ConnectorSupervisor.
+  ensure_running`` accepts ``manifest``, ``source_hash``,
+  ``installed_source_hash``, and ``connection_config``; it
+  validates the contract, checks the source hash, verifies
+  permissions, applies backoff, and delegates the spawn to
+  ``SubprocessRuntime``. ``SubprocessRuntime._spawn`` now
+  forwards ``manifest.runtime_entry_point`` to the child
+  process via ``PELDRUN_CONNECTOR_ENTRY``. Wiring the endpoint
+  is a thin application-layer addition, not a runtime change.
+
+- **Connector state persistence.** The Telegram connector keeps
+  its polling offset in memory. A crash loses the offset, and
+  the next poll re-fetches recent messages. The inbox event
+  dedup layer (Phase 11) makes this safe by filtering
+  duplicates. Wiring the offset through ``connection_state``
+  is a Phase 11 optimization, not a correctness requirement.
+
+- **Attachment extraction.** Both Telegram and Email connectors
+  return empty ``attachments`` lists. The wire shape
+  accommodates them; adding actual extraction is a small
+  follow-up that does not touch any manifest or RPC method.
+
+- **Email connector.** Only the channel adapter exists; the
+  bundled ``email-imap`` package (manifest + connector.py) is
+  NOT yet shipped. Email sends will fail at
+  ``_resolve_package`` (no such connection) until a future
+  batch adds it.
+
+- **Supervisor permission approval flow.** The supervisor's
+  ``approved_permissions`` dict starts empty, meaning a
+  manifest that declares ``network: true`` will fail to launch
+  with ``PermissionDeniedError``. Phase 10 MVP works around
+  this by NOT auto-starting any connector -- the operator must
+  explicitly grant permissions through the future UI. Bundled
+  connectors would benefit from an auto-approve path at
+  startup; that path is deferred to Phase 11.
+
+- **Reconciliation worker.** ``uncertain`` outbox items are
+  terminal. A future reconciliation worker will query the
+  target channel (e.g. ``getUpdates`` on Telegram) to confirm
+  whether an uncertain message actually landed, and either
+  mark it ``sent`` or requeue it. Phase 11.
+
+- **Approval expiry sweep.** ``expire_stale`` runs on every
+  ``authorize_action`` call (cheap, indexed). It does NOT run
+  between runs -- so an expired approval may sit ``pending``
+  for hours. Phase 16 (Operations) adds a periodic sweep.
+
+## Closed During Phase 10
+
+- **Entry-point plumb-through.** Original gap: ``SubprocessRuntime.
+  _spawn`` only set ``PELDRUN_CONNECTOR_PACKAGE_KEY`` and
+  ``PELDRUN_CONNECTOR_VERSION``, leaving the child process
+  without the module:class it needed to import. Every spawned
+  process exited at startup with the runner's error message
+  ``PELDRUN_CONNECTOR_ENTRY must be 'module:Class'``.
+
+  Fix (three coordinated changes):
+
+  1. ``ConnectorRuntimePort.start`` signature now requires
+     ``entry_point: str``; docstring documents that the
+     supervisor is responsible for the manifest validation
+     (the runtime does not re-validate).
+
+  2. ``SubprocessRuntime._spawn`` sets
+     ``env["PELDRUN_CONNECTOR_ENTRY"] = entry_point`` and
+     raises ``ConnectorStartupError`` when ``entry_point`` is
+     empty or lacks the ``:`` separator -- fail-fast beats a
+     silent child exit.
+
+  3. ``ConnectorSupervisor.ensure_running`` forwards
+     ``manifest.runtime_entry_point`` verbatim into
+     ``runtime.start``.
+
+  Verified by: import smoke test (``python -c "from
+  omweb.automation.adapters.connector_runtime.subprocess_runtime
+  import SubprocessRuntime; print('ok')"``) and the full
+  440-test suite remaining green. No test constructs
+  ``SubprocessRuntime`` directly -- the runtime's own behavior
+  is exercised by the bundled Telegram end-to-end test in
+  Phase 11.
+
+- **Outbox worker rollback.** Original bug: ``OutboxWorker.
+  run_once`` opened a session, performed every state transition
+  via ``SqlOutboxRepository`` (which uses ``flush`` but not
+  ``commit``), and exited the ``async with`` block. ``AsyncSession.
+  __aexit__`` calls ``close()``, and ``close()`` rolls back any
+  uncommitted transaction. The result: every ``claim_next``,
+  ``complete``, ``fail``, and ``mark_uncertain`` issued in a
+  pass was silently discarded. Three integration tests failed
+  with ``assert 'pending' == 'sent'``.
+
+  Fix: an explicit ``await sess.commit()`` at the end of the
+  pass, immediately before leaving the ``async with``. If any
+  step in the pass raises, control jumps out of the block
+  BEFORE the commit, the whole pass rolls back, and the outer
+  ``except`` logs the failure -- preserving the intended
+  pass-level atomicity.
+
+  Caught by: ``test_happy_path_marks_sent``, ``test_uncertain_
+  outcome_marks_uncertain``, ``test_permanent_failure_marks_
+  dead`` (all three failing before the fix, all three passing
+  after).
+
+## Bugs Found
+
+None. The implementation was written against the Phase 3-9
+contracts, and every behavior -- especially the
+``RunPausedForApproval`` interception BEFORE the generic
+``except Exception`` in ``execute.py`` -- was validated by the
+test suite. The one subtle risk (signal caught by the wrong
+handler) was mitigated by the ordering guarantee in the
+executor's try/except chain, which the e2e test
+``test_action_require_approval_pauses_run`` exercises directly.

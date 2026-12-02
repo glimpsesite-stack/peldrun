@@ -1,0 +1,28 @@
+{
+  "id": "telegram",
+  "name": "Telegram Bot",
+  "version": "1.0.0",
+  "api_contract": "peldrun.connector.v1",
+  "runtime": {
+    "type": "python",
+    "entry_point": "omweb.automation.connectors.bundled.telegram.connector:TelegramConnector"
+  },
+  "auth": {
+    "type": "bot_token"
+  },
+  "capabilities": {
+    "inbound_events": [
+      "message.received"
+    ],
+    "outbound_actions": [
+      "message.send"
+    ],
+    "modes": [
+      "polling"
+    ]
+  },
+  "permissions": {
+    "network": true,
+    "filesystem": false
+  }
+}

@@ -51,11 +51,22 @@ from typing import Any, Protocol
 from omweb.automation.domain.automation.entity import ModelSelection
 from omweb.automation.domain.execution.step_run import StepRun
 from omweb.automation.domain.workflow.step import StepType, WorkflowStep
+from omweb.automation.application.delivery.enqueue import (
+    enqueue_delivery,
+)
+from omweb.automation.ports.delivery import DeliveryPort
 from omweb.automation.ports.model_gateway import (
     ModelGateway,
     StructuredGenerationRequest,
 )
+from omweb.automation.ports.policy import (
+    ActionRequest,
+    PolicyBrokerPort,
+)
 from omweb.automation.shared.errors import ExecutionError
+from omweb.automation.shared.signals import (
+    RunPausedForApproval,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -300,6 +311,194 @@ class _DelayExecutor:
 # ---------------------------------------------------------------------------
 
 
+class _ActionExecutor:
+    """Authorizes ACTION steps and, when configured, enqueues delivery.
+
+    Phase 10 scope:
+
+      * ``allow``:
+          - when the step declares ``connection_id`` and
+            ``channel_kind`` in its settings AND a
+            ``DeliveryPort`` was injected -> the step enqueues
+            an outbox item representing the actual side effect.
+            The outbox worker will deliver it asynchronously.
+          - otherwise (Phase 9 fallback) -> the step succeeds
+            with the decision recorded but no side effect is
+            dispatched. Backward-compatible with existing
+            Phase 9 tests.
+
+      * ``deny``:
+          - raises ``ExecutionError(code="action_denied")``;
+            the executor fails the run.
+
+      * ``require_approval``:
+          - raises ``RunPausedForApproval`` -- the executor
+            transitions the run to ``WAITING_APPROVAL`` (NOT
+            FAILED). The approval UI drives the resume.
+
+    The outbox idempotency key is ``f"{run_id}:{step_id}"``.
+    Re-running the same step (after approval, after a crash, or
+    after any retry) reuses the same key, so the outbox's own
+    idempotency contract guarantees exactly one delivery per
+    ``(run, step)`` pair.
+    """
+
+    def __init__(
+        self,
+        broker: PolicyBrokerPort,
+        automation_id: str,
+        project_id: str | None,
+        delivery_port: DeliveryPort | None = None,
+    ) -> None:
+        if not automation_id:
+            raise ValueError(
+                "automation_id is required for the action executor."
+            )
+        self._broker = broker
+        self._automation_id = automation_id
+        self._project_id = project_id
+        self._delivery_port = delivery_port
+
+    async def execute(
+        self,
+        step: WorkflowStep,
+        step_run: StepRun,
+        *,
+        now_iso: str,
+    ) -> StepResult:
+        settings = step.settings or {}
+        action_type = settings.get("action_type") or step.permission
+        if not isinstance(action_type, str) or not action_type.strip():
+            raise ExecutionError(
+                f"ACTION step {step.id!r} must declare an "
+                f"action_type in settings or a permission.",
+                extra={
+                    "step_id": step.id,
+                    "step_type": "action",
+                },
+            )
+        action_type = action_type.strip()
+
+        action_ref = settings.get("action_ref")
+        if not isinstance(action_ref, str):
+            action_ref = None
+        raw_payload = settings.get("payload")
+        payload = (
+            dict(raw_payload)
+            if isinstance(raw_payload, dict)
+            else {}
+        )
+
+        raw_connection_id = settings.get("connection_id")
+        connection_id: str | None = (
+            raw_connection_id.strip()
+            if isinstance(raw_connection_id, str)
+            and raw_connection_id.strip()
+            else None
+        )
+        raw_channel_kind = settings.get("channel_kind")
+        channel_kind: str | None = (
+            raw_channel_kind.strip()
+            if isinstance(raw_channel_kind, str)
+            and raw_channel_kind.strip()
+            else None
+        )
+
+        request = ActionRequest(
+            run_id=step_run.run_id,
+            automation_id=self._automation_id,
+            project_id=self._project_id,
+            action_type=action_type,
+            action_ref=action_ref,
+            payload=payload,
+        )
+        decision = await self._broker.authorize_action(
+            request, now_iso=now_iso
+        )
+
+        if decision.is_allow:
+            return await self._handle_allow(
+                step=step,
+                step_run=step_run,
+                action_type=action_type,
+                connection_id=connection_id,
+                channel_kind=channel_kind,
+                payload=payload,
+                decision_id=decision.decision_id,
+                reason_code=decision.reason_code,
+                now_iso=now_iso,
+            )
+
+        if decision.requires_approval:
+            raise RunPausedForApproval(
+                approval_id=decision.approval_id or "",
+                decision_id=decision.decision_id,
+                action_type=action_type,
+                step_id=step.id,
+            )
+
+        raise ExecutionError(
+            f"Action {action_type!r} denied by policy "
+            f"({decision.reason_code}).",
+            extra={
+                "code": "action_denied",
+                "step_id": step.id,
+                "action_type": action_type,
+                "decision_id": decision.decision_id,
+                "reason_code": decision.reason_code,
+            },
+        )
+
+    async def _handle_allow(
+        self,
+        *,
+        step: WorkflowStep,
+        step_run: StepRun,
+        action_type: str,
+        connection_id: str | None,
+        channel_kind: str | None,
+        payload: dict,
+        decision_id: str,
+        reason_code: str,
+        now_iso: str,
+    ) -> StepResult:
+        output_base = {
+            "step_id": step.id,
+            "step_type": "action",
+            "action_type": action_type,
+            "decision": "allow",
+            "decision_id": decision_id,
+            "reason_code": reason_code,
+        }
+
+        if (
+            connection_id is None
+            or channel_kind is None
+            or self._delivery_port is None
+        ):
+            return StepResult(output=output_base)
+
+        idempotency_key = f"{step_run.run_id}:{step.id}"
+        item = await enqueue_delivery(
+            run_id=step_run.run_id,
+            connection_id=connection_id,
+            channel_kind=channel_kind,
+            payload=payload,
+            idempotency_key=idempotency_key,
+            delivery_port=self._delivery_port,
+            now_iso=now_iso,
+        )
+        return StepResult(
+            output={
+                **output_base,
+                "outbox_item_id": item.id,
+                "outbox_status": item.status,
+                "connection_id": connection_id,
+                "channel_kind": channel_kind,
+            }
+        )
+
+
 class StepDispatcher:
     """Dispatches steps to executors by ``StepType``.
 
@@ -307,12 +506,23 @@ class StepDispatcher:
     reused across the steps of that run. The dispatcher itself is
     stateless -- all mutable state lives on ``Run`` / ``StepRun``
     and is managed by ``WorkflowExecutor``.
+
+    Optional ``policy_broker``: when provided together with
+    ``automation_id``, the dispatcher registers an ACTION
+    executor. When either is missing, ACTION remains unsupported
+    and raises ``ExecutionError`` exactly as in earlier phases
+    (guaranteed backward compatibility with existing tests).
     """
 
     def __init__(
         self,
         model_gateway: ModelGateway,
         default_model: ModelSelection,
+        policy_broker: PolicyBrokerPort | None = None,
+        *,
+        automation_id: str | None = None,
+        project_id: str | None = None,
+        delivery_port: DeliveryPort | None = None,
     ) -> None:
         noop = _NoopExecutor()
         self._executors: dict[StepType, StepExecutor] = {
@@ -322,9 +532,16 @@ class StepDispatcher:
             StepType.TRANSFORM: _TransformExecutor(),
             StepType.CONDITION: _ConditionExecutor(),
             StepType.DELAY: _DelayExecutor(),
-            # ACTION, APPROVAL, PARALLEL, MERGE, LOOP: reserved.
-            # Attempting to execute one raises ExecutionError below.
+            # ACTION registered only when the broker is wired.
+            # APPROVAL, PARALLEL, MERGE, LOOP still reserved.
         }
+        if policy_broker is not None and automation_id:
+            self._executors[StepType.ACTION] = _ActionExecutor(
+                broker=policy_broker,
+                automation_id=automation_id,
+                project_id=project_id,
+                delivery_port=delivery_port,
+            )
 
     async def execute(
         self,

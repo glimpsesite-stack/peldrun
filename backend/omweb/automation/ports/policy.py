@@ -124,6 +124,82 @@ class Decision:
 
 
 # ---------------------------------------------------------------------------
+# Policy DTO + repository protocol
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Policy:
+    """One policy document with its rules parsed from JSON.
+
+    Attributes:
+        policy_id: Row primary key.
+        scope_type: ``"automation"`` | ``"project"`` | ``"global"``.
+        scope_id: The target id; ``None`` for ``global``.
+        name: Human-readable name.
+        enabled: ``True`` when the policy participates in evaluation.
+        rules: Ordered tuple of rule dicts. Each rule is
+            ``{"action_type": str, "decision": "allow"|"deny"|
+            "require_approval", "reason": str}``. The broker
+            evaluates them top-to-bottom, first-match-wins, with
+            ``"*"`` acting as a wildcard for ``action_type``.
+    """
+
+    policy_id: str
+    scope_type: str
+    scope_id: str | None
+    name: str
+    enabled: bool
+    rules: tuple[dict[str, Any], ...]
+
+
+@runtime_checkable
+class PolicyRepositoryProtocol(Protocol):
+    """Read + write access to the ``policies`` table.
+
+    The broker reads via ``find_for_scope``; the API layer
+    (Phase 15) writes via ``add``. No update/delete in Phase 9 --
+    policy mutation lands with the UI.
+    """
+
+    async def find_for_scope(
+        self,
+        *,
+        automation_id: str,
+        project_id: str | None,
+    ) -> list[Policy]:
+        """Return enabled policies for the given scope.
+
+        Ordering contract (the broker depends on it):
+
+          1. ``automation`` scope first (most specific)
+          2. ``project`` scope next (only when ``project_id`` is set)
+          3. ``global`` scope last
+
+        Within each group, newest first (``created_at DESC``).
+        Disabled policies are excluded.
+        """
+        ...
+
+    async def add(
+        self,
+        *,
+        scope_type: str,
+        scope_id: str | None,
+        name: str,
+        rules: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+        now_iso: str,
+    ) -> Policy:
+        """Insert a new enabled policy and return it.
+
+        Raises ``ValidationError`` for invalid ``scope_type``,
+        missing ``scope_id`` on non-global scopes, empty
+        ``name``, or non-list ``rules``.
+        """
+        ...
+
+
+# ---------------------------------------------------------------------------
 # Port
 # ---------------------------------------------------------------------------
 
@@ -161,4 +237,10 @@ class PolicyBrokerPort(Protocol):
         ...
 
 
-__all__ = ["ActionRequest", "Decision", "PolicyBrokerPort"]
+__all__ = [
+    "ActionRequest",
+    "Decision",
+    "Policy",
+    "PolicyBrokerPort",
+    "PolicyRepositoryProtocol",
+]
