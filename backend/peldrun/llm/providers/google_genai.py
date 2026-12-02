@@ -757,41 +757,41 @@ class GoogleGenAIAdapter:
                 # [FIX-CLOUD-BADGES] Google's /models endpoint does not
                 # return capability flags. We infer them from the model name
                 # so the frontend can display Tool/Vision/Reasoning badges.
-            model_name_lower = short.lower()
-            is_gemini = "gemini" in model_name_lower
-            is_vision = is_gemini or "vision" in model_name_lower
-            is_tools = is_gemini
-            caps_dict = {
-                "vision": is_vision,
-                "trained_for_tool_use": is_tools,
-            }
-            caps_sources = {
-                "vision": "provider_catalog",
-                "trained_for_tool_use": "provider_catalog",
-            }
-            # [FIX-REASONING-BADGE] Derive the reasoning badge from the
-            # adapter's own family knowledge instead of a second,
-            # divergent name test.
-            #
-            # The previous inline test ("2.5" / "3." / "thinking") had
-            # two defects:
-            #   1. "gemini-3-pro-preview" contains "3-", NOT "3.", so
-            #      the newest thinking model was published as
-            #      reasoning=False — and the dispatcher then stripped
-            #      its reasoning parameters.
-            #   2. It asserted reasoning=True for any id containing
-            #      "thinking" without declaring a control surface, so
-            #      the metadata fallback could offer an off switch the
-            #      API does not honor.
-            #
-            # When the adapter has no opinion (None), the key is
-            # OMITTED rather than set to False: "unknown" must not
-            # collapse into "unsupported", and a fabricated True must
-            # never reach the UI (plan principle P5).
-            reasoning_desc = self.get_reasoning_options(short)
-            if reasoning_desc is not None:
-                caps_dict["reasoning"] = bool(reasoning_desc.supported)
-                caps_sources["reasoning"] = "provider_catalog"
+                model_name_lower = short.lower()
+                is_gemini = "gemini" in model_name_lower
+                is_vision = is_gemini or "vision" in model_name_lower
+                is_tools = is_gemini
+                caps_dict = {
+                    "vision": is_vision,
+                    "trained_for_tool_use": is_tools,
+                }
+                caps_sources = {
+                    "vision": "provider_catalog",
+                    "trained_for_tool_use": "provider_catalog",
+                }
+                # [FIX-REASONING-BADGE] Derive the reasoning badge from the
+                # adapter's own family knowledge instead of a second,
+                # divergent name test.
+                #
+                # The previous inline test ("2.5" / "3." / "thinking") had
+                # two defects:
+                #   1. "gemini-3-pro-preview" contains "3-", NOT "3.", so
+                #      the newest thinking model was published as
+                #      reasoning=False — and the dispatcher then stripped
+                #      its reasoning parameters.
+                #   2. It asserted reasoning=True for any id containing
+                #      "thinking" without declaring a control surface, so
+                #      the metadata fallback could offer an off switch the
+                #      API does not honor.
+                #
+                # When the adapter has no opinion (None), the key is
+                # OMITTED rather than set to False: "unknown" must not
+                # collapse into "unsupported", and a fabricated True must
+                # never reach the UI (plan principle P5).
+                reasoning_desc = self.get_reasoning_options(short)
+                if reasoning_desc is not None:
+                    caps_dict["reasoning"] = bool(reasoning_desc.supported)
+                    caps_sources["reasoning"] = "provider_catalog"
 
                 results.append(
                     {
@@ -1013,9 +1013,17 @@ class GoogleGenAIAdapter:
     # ------------------------------------------------------------------
 
     async def close(self) -> None:
-        # genai.Client uses an underlying http client that it manages.
-        # The SDK exposes ``close()`` on the sync client; the async
-        # client may not. Try both.
+        # Close async client transport if exposed, then sync client resources.
+        try:
+            aio_client = getattr(self._client, "aio", None)
+            aclose_fn = getattr(aio_client, "aclose", None) if aio_client else None
+            if callable(aclose_fn):
+                ares = aclose_fn()
+                if asyncio.iscoroutine(ares):
+                    await ares
+        except Exception as exc:
+            logger.debug("Gemini async client aclose raised: %s", exc)
+
         try:
             close_fn = getattr(self._client, "close", None)
             if callable(close_fn):
@@ -1092,7 +1100,8 @@ class GoogleGenAIAdapter:
         # --------------------------------------------------------------
         if compiled.reasoning:
             thinking_config = self._build_thinking_config(
-                compiled.reasoning
+                compiled.reasoning,
+                model_id=compiled.model,
             )
             if thinking_config is not None:
                 config_kwargs["thinking_config"] = thinking_config
@@ -1180,13 +1189,22 @@ class GoogleGenAIAdapter:
                 except Exception:
                     response_obj = {"content": text_content}
 
+                # Preserve call correlation id when available for parallel tool calls.
+                fn_response_kwargs: Dict[str, Any] = {
+                    "name": str(tool_name or tool_call_id or "tool"),
+                    "response": (
+                        response_obj
+                        if isinstance(response_obj, dict)
+                        else {"content": str(response_obj)}
+                    ),
+                }
+                if tool_call_id:
+                    fn_response_kwargs["id"] = str(tool_call_id)
+
                 parts = [
                     google_types.Part(
                         function_response=google_types.FunctionResponse(
-                            name=str(tool_name or tool_call_id or "tool"),
-                            response=response_obj
-                            if isinstance(response_obj, dict)
-                            else {"content": str(response_obj)},
+                            **fn_response_kwargs
                         )
                     )
                 ]
@@ -1393,8 +1411,32 @@ class GoogleGenAIAdapter:
     # Tool conversion
     # ------------------------------------------------------------------
 
-    @staticmethod
+    @classmethod
+    def _sanitize_schema(cls, schema: Any) -> Any:
+        """
+        Recursively strip JSON Schema keys unsupported by Gemini Schema.
+        """
+        unsupported_keys = {
+            "additionalProperties",
+            "additional_properties",
+            "$schema",
+            "$id",
+            "title",
+        }
+        if isinstance(schema, dict):
+            cleaned: Dict[str, Any] = {}
+            for key, value in schema.items():
+                if key in unsupported_keys:
+                    continue
+                cleaned[key] = cls._sanitize_schema(value)
+            return cleaned
+        if isinstance(schema, list):
+            return [cls._sanitize_schema(item) for item in schema]
+        return schema
+
+    @classmethod
     def _convert_tools(
+        cls,
         tools: List[Dict[str, Any]]
     ) -> List[Any]:
         """
@@ -1411,11 +1453,12 @@ class GoogleGenAIAdapter:
             if not name:
                 continue
 
-            parameters = fn.get("parameters") or {
+            raw_parameters = fn.get("parameters") or {
                 "type": "object",
                 "properties": {},
                 "required": [],
             }
+            parameters = cls._sanitize_schema(raw_parameters)
             try:
                 result.append(
                     google_types.FunctionDeclaration(
@@ -1491,32 +1534,57 @@ class GoogleGenAIAdapter:
 
     @staticmethod
     def _build_thinking_config(
-        reasoning: Dict[str, Any]
+        reasoning: Dict[str, Any],
+        model_id: str = "",
     ) -> Optional[Any]:
         """
-        Build a ``ThinkingConfig`` from the compiler's reasoning dict.
+        Build a provider-specific ``ThinkingConfig`` for Google Gemini models.
 
-        Two shapes:
-            * ``{"thinking_budget": N}``  → token budget (2.5 series)
-            * ``{"thinking_level": "high"}`` → effort level (3.0+)
-
-        Google's ``ThinkingConfig`` accepts both. Only one is sent
-        based on which key the compiler provided.
-
-        Special case: ``thinking_budget=0`` disables thinking entirely
-        for Gemini 2.5 models. For Gemini 3 models that only accept
-        ``thinking_level``, we fall back to ``MINIMAL`` (the lowest
-        possible value) and log a warning, because Google does not
-        support disabling thinking on those models.
+        Gemini 3.x models use ``thinking_level`` rather than
+        ``thinking_budget``, whereas Gemini 2.5 models use
+        ``thinking_budget``.
         """
         if not isinstance(reasoning, dict):
             return None
 
+        norm_model = (model_id or "").strip().lower()
+        if "/" in norm_model:
+            norm_model = norm_model.rsplit("/", 1)[-1]
+        is_gemini_3 = norm_model.startswith("gemini-3")
+
         budget = reasoning.get("thinking_budget")
         level = reasoning.get("thinking_level")
 
+        # For Gemini 3 models, translate thinking_budget=0 or missing level
+        # into thinking_level="MINIMAL" so budget is not rejected.
+        if is_gemini_3:
+            target_level: Optional[str] = None
+            if isinstance(level, str) and level.strip():
+                normalized_level = level.strip().upper()
+                target_level = (
+                    "MINIMAL"
+                    if normalized_level in ("NONE", "OFF", "0", "FALSE")
+                    else normalized_level
+                )
+            elif isinstance(budget, int) and budget == 0:
+                target_level = "MINIMAL"
+
+            if target_level:
+                try:
+                    return google_types.ThinkingConfig(
+                        thinking_level=target_level
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "GoogleGenAIAdapter: Failed to build ThinkingConfig "
+                        "with thinking_level=%r for model %r: %s.",
+                        target_level,
+                        model_id,
+                        exc,
+                    )
+                    return None
+
         try:
-            # budget=0 is valid and disables thinking for Gemini 2.5
             if isinstance(budget, int) and budget >= 0:
                 return google_types.ThinkingConfig(
                     thinking_budget=budget
@@ -1526,30 +1594,14 @@ class GoogleGenAIAdapter:
                     thinking_level=level.upper()
                 )
         except Exception as exc:
-            # If ThinkingConfig construction fails (e.g., the model
-            # does not accept the field we sent), log it and try the
-            # other field as a fallback.
             logger.warning(
                 "GoogleGenAIAdapter: Failed to build ThinkingConfig "
-                "with budget=%r level=%r: %s. Trying fallback.",
-                budget, level, exc
+                "with budget=%r level=%r for model %r: %s.",
+                budget,
+                level,
+                model_id,
+                exc,
             )
-
-            # Fallback: if budget failed, try level=MINIMAL
-            if isinstance(budget, int):
-                try:
-                    logger.info(
-                        "GoogleGenAIAdapter: Model does not accept "
-                        "thinking_budget. Falling back to "
-                        "thinking_level=MINIMAL. Note: Google Gemini "
-                        "does not support disabling thinking entirely "
-                        "on this model family."
-                    )
-                    return google_types.ThinkingConfig(
-                        thinking_level="MINIMAL"
-                    )
-                except Exception:
-                    pass
 
         return None
 
