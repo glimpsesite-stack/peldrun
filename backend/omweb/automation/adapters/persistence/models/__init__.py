@@ -1,0 +1,59 @@
+# backend/omweb/automation/adapters/persistence/models/__init__.py
+
+"""ORM model registry.
+
+Each submodule declares the tables for one bounded context:
+
+  * ``automation`` -- automations + automation_versions
+  * ``workflow``   -- workflow_definitions + workflow_versions + workflow_steps
+  * ``execution``  -- runs + run_steps + run_context_refs
+  * ``event``      -- inbox_events + event_attempts
+  * ``trigger``    -- triggers + schedules + event_subscriptions
+  * ``connector``  -- connector_packages + connections + connection_secrets
+                       + connection_state
+  * ``policy``     -- policies + policy_rules + decisions + approvals
+  * ``delivery``   -- outbox + delivery_attempts
+  * ``support``    -- contacts + contact_identities + cases + case_messages
+                       + case_links
+  * ``knowledge``  -- knowledge_sources + knowledge_docs + knowledge_chunks
+                       (FTS5 mirror)
+  * ``accounting`` -- usage_ledger + budget_reservations
+  * ``operations`` -- audit_log + service_state + worker_leases
+
+Submodules are imported here so ``Base.metadata`` is fully populated
+when Alembic's env.py imports this package. SQLAlchemy resolves
+foreign keys lazily (at ``metadata.create_all`` or migration time),
+so the import order across modules is not significant -- only that
+every module is imported before Alembic reads the metadata.
+
+Incremental build note (Phase 2E):
+
+The import block grows one line per model module as Phase 2E progresses.
+Each addition is marked with a short comment citing the batch number
+so a reviewer can see which modules have been wired up and which have
+not. Do NOT add a module to this list until its file exists in the
+package -- that would break the import chain and prevent every other
+module from loading.
+"""
+
+from omweb.automation.shared.db.base import Base
+
+# Phase 2E -- batch 1 (automation context).
+from omweb.automation.adapters.persistence.models import automation  # noqa: F401
+
+# Phase 2E -- batch 2 (workflow context).
+from omweb.automation.adapters.persistence.models import workflow  # noqa: F401
+
+# Phase 2E -- batch 3 (execution context).
+from omweb.automation.adapters.persistence.models import execution  # noqa: F401
+
+# Phase 3 -- batch 1 (durable queue).
+from omweb.automation.adapters.persistence.models import queue  # noqa: F401
+
+__all__ = [
+    "Base",
+    "automation",
+    "workflow",
+    "execution",
+    "queue",
+]

@@ -55,6 +55,12 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from omweb.config import STORAGE_ROOT
+from omweb.automation.api.v1.router import router as automation_router
+from omweb.automation.shared.db.session import (
+    create_database,
+    dispose_database,
+)
+from omweb.automation.shared.paths import AutomationPaths
 from integrations.source_control.providers import register_builtin_providers
 
 # Register built-in Git providers globally on startup
@@ -457,6 +463,112 @@ async def lifespan(app: FastAPI):
         )
         _batch_scheduler = None
 
+    # 0f. Automation Platform bootstrap (Phase 1).
+    #
+    # Performs three things in this exact order:
+    #
+    #   1. Resolve automation paths from the central STORAGE_ROOT
+    #      (see omweb.config). The automation module NEVER guesses
+    #      where PELDRUN stores data — it accepts a root as input.
+    #
+    #   2. Run Alembic migrations on automation.db. This is the ONLY
+    #      place migrations run in production. The upgrade is wrapped
+    #      in asyncio.to_thread because the Alembic command API is
+    #      synchronous; running it inline would block the event loop
+    #      for the migration duration (50–150ms on a warm disk, but
+    #      potentially seconds on a cold first boot).
+    #
+    #   3. Build the AsyncEngine + session factory and stash them on
+    #      `app.state.automation_db`. The readiness endpoint reads
+    #      this handle; later phases (workers, API handlers) will
+    #      retrieve the same object via `request.app.state`.
+    #
+    # Why after block 0e? The automation module has no dependency on
+    # the memory batch scheduler, extraction worker, or embedding
+    # worker. Placing its bootstrap after them keeps the memory
+    # subsystem's "did I initialize successfully?" log lines
+    # adjacent to one another for readability.
+    #
+    # Failure handling: a bootstrap failure MUST NOT block the
+    # backend. Per plan §1.4 rule 7: "فشل Automation لا يوقف
+    # Chat/Agent". We log at ERROR, leave `app.state.automation_db`
+    # at None, and continue. The readiness endpoint already handles
+    # the missing state (returns 503 with `database_not_initialized`),
+    # so the UI can surface a proper message without any 500s.
+    try:
+        _automation_paths = AutomationPaths.resolve(STORAGE_ROOT)
+        _automation_paths.ensure_directories()
+
+        _automation_db = create_database(_automation_paths.db_path)
+
+        # Run migrations synchronously in a worker thread.
+        # `alembic.command.upgrade` is sync; wrapping it in
+        # to_thread avoids blocking the event loop.
+        import alembic.command as _alembic_command
+        import alembic.config as _alembic_config
+        import os as _os_mig
+        from pathlib import Path as _Path
+
+        _alembic_ini = (
+            _Path(__file__).resolve().parent / "automation" / "alembic.ini"
+        )
+
+        def _run_automation_migrations() -> None:
+            cfg = _alembic_config.Config(str(_alembic_ini))
+
+            # CRITICAL: tell migrations/env.py to NOT call fileConfig().
+            #
+            # `fileConfig` (from logging.config) swaps the root logger
+            # AND — with its default disable_existing_loggers=True —
+            # disables every already-installed logger, including
+            # uvicorn's access logger and omweb.main's logger. If we
+            # let it run here, the backend loses:
+            #   * "Application startup complete" / "shutdown complete"
+            #   * uvicorn access logs ("GET /api/... 200 OK")
+            #   * every subsystem's "initialized cleanly" line
+            # exactly once per process lifetime — which is precisely
+            # the symptom operators report as "the console went silent".
+            #
+            # Passing configure_logger=False keeps the parent process's
+            # logging topology untouched while still letting Alembic
+            # do everything else (SCRIPT directory, autogenerate,
+            # batching, offline SQL).
+            cfg.attributes["configure_logger"] = False
+
+            # Override the URL explicitly — Alembic env.py honors
+            # AUTOMATION_DB_PATH when set, but we already know the
+            # exact path here and want to avoid a second resolution.
+            _prev = _os_mig.environ.get("AUTOMATION_DB_PATH")
+            _os_mig.environ["AUTOMATION_DB_PATH"] = str(
+                _automation_paths.db_path
+            )
+            try:
+                _alembic_command.upgrade(cfg, "head")
+            finally:
+                if _prev is None:
+                    _os_mig.environ.pop("AUTOMATION_DB_PATH", None)
+                else:
+                    _os_mig.environ["AUTOMATION_DB_PATH"] = _prev
+
+        await asyncio.to_thread(_run_automation_migrations)
+
+        app.state.automation_db = _automation_db
+        app.state.automation_paths = _automation_paths
+
+        logger.info(
+            "Automation platform initialized: db=%s",
+            _automation_paths.db_path,
+        )
+    except Exception as exc:
+        app.state.automation_db = None
+        app.state.automation_paths = None
+        logger.error(
+            "Automation platform bootstrap failed (non-fatal; "
+            "automation unavailable until restart): %s",
+            exc,
+            exc_info=True,
+        )
+
     # 1. Start Resource Monitor subsystem
     try:
         from omweb.services.resource_monitor_service import (
@@ -625,6 +737,29 @@ async def lifespan(app: FastAPI):
         )
 
     yield
+
+    # 0. Shutdown automation platform FIRST on the way down.
+    #
+    # Ordering rationale: automation workers (Phase 3) will hold
+    # references to MemoryService, TaskManager, ProviderFactory,
+    # and the automation AsyncEngine. Stopping them before any of
+    # those subsystems close is critical for a clean shutdown.
+    #
+    # In Phase 1 there are no workers yet, so this block only
+    # disposes the AsyncEngine. The pattern is identical to the
+    # future worker-supervisor stop and must remain here.
+    try:
+        _auto_db = getattr(app.state, "automation_db", None)
+        if _auto_db is not None:
+            await dispose_database(_auto_db)
+            logger.info("Automation database engine disposed cleanly.")
+        app.state.automation_db = None
+    except Exception as exc:
+        logger.warning(
+            "Automation platform shutdown failed (non-fatal): %s",
+            exc,
+            exc_info=True,
+        )
 
     # 1. Terminate active MCP subprocesses BEFORE anything else.
     # On Windows, lingering Node/Python child processes hold file handles
@@ -1146,6 +1281,23 @@ app.include_router(mcp_auth.router)
 # Mount Storage Filesystem for Deliverables and Downloads
 STORAGE_ROOT.mkdir(parents=True, exist_ok=True)
 app.mount("/storage", StaticFiles(directory=str(STORAGE_ROOT)), name="storage")
+
+# Automation Platform router.
+#
+# Mounted under /api/automation/v1. All endpoints inside the module
+# declare paths relative to this prefix. Auth is provided by the
+# existing PELDRUN session middleware — no separate service token.
+#
+# The router is imported at module top so a broken automation import
+# fails at import time, not on the first request. That is the
+# fail-fast contract from the plan: a structural error in the
+# automation package must surface during startup, not silently 404
+# every route.
+app.include_router(
+    automation_router,
+    prefix="/api/automation/v1",
+    tags=["automation"],
+)
 
 
 @app.get("/api/health")

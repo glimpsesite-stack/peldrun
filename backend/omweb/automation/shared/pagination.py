@@ -23,7 +23,7 @@ from __future__ import annotations
 import base64
 import json
 from dataclasses import dataclass
-from typing import Any, Generic, TypeVar
+from typing import Any, ClassVar, Generic, TypeVar
 
 from omweb.automation.shared.errors import ValidationError
 
@@ -104,8 +104,8 @@ class PageParams:
     limit: int = 50
     cursor: Cursor | None = None
 
-    MAX_LIMIT: int = 200
-    DEFAULT_LIMIT: int = 50
+    MAX_LIMIT: ClassVar[int] = 200
+    DEFAULT_LIMIT: ClassVar[int] = 50
 
     @classmethod
     def parse(
