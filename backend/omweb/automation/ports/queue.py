@@ -99,6 +99,7 @@ class QueueSnapshot:
     lease_owner: str | None
     lease_expires_at: str | None
     last_heartbeat_at: str | None
+    last_error_json: str | None
     completed_at: str | None
 
 

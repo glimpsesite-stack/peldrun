@@ -474,5 +474,6 @@ class SqliteDurableQueue:
             lease_owner=row.lease_owner,
             lease_expires_at=row.lease_expires_at,
             last_heartbeat_at=row.last_heartbeat_at,
+            last_error_json=row.last_error_json,
             completed_at=row.completed_at,
         )

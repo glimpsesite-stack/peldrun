@@ -238,3 +238,157 @@ no column the model does not declare.
 ---
 
 ## ADR-004 (reserved for future use)
+# Phase 4 Incident Log
+
+## Scope
+
+Phase 4 delivers the Workflow Engine: the `ModelGateway` port and
+its `PeldrunModelGateway` adapter, the `StepDispatcher`, and the
+`WorkflowExecutor` integration. This log records:
+
+- Assumptions made during development and their verification status.
+- Design decisions with rationale.
+- Known gaps deferred to later phases.
+- Bugs discovered and fixed during the phase.
+
+## Verified Assumptions
+
+### `LLMRequest` and its sub-models
+
+Confirmed in `backend/peldrun/llm/request.py`:
+
+- Required fields: `provider_id`, `model_id`, `messages`, `connection`.
+- Optional fields used by the gateway: `system_prompt`, `generation`,
+  `reasoning`, `response_format`.
+- `GenerationConfig.max_output_tokens` is the canonical output cap.
+- `ResponseFormat` declares `kind`, `schema` (with `schema_` alias),
+  `name`, `strict`, and enables `populate_by_name=True` so either
+  spelling works.
+
+### `ConnectionContext` fields
+
+Confirmed via `config_rtr._discover_via_adapter` and
+`config_rtr._discover_via_external_package`:
+
+- `connection_id`, `provider_id`, `base_url`, `api_key`, `timeout`,
+  `extra_params`.
+
+### `ProviderError` taxonomy
+
+Confirmed in `backend/peldrun/llm/errors.py`:
+
+- `ProviderAuthError` has subclass `ProviderPermissionError`.
+- `ProviderRateLimitError` carries `retry_after_seconds`.
+- `ProviderQuotaExceededError` is a **direct** `ProviderError`
+  subclass — **NOT** a `ProviderRateLimitError` subclass.
+- `ProviderTimeoutError` carries `phase`.
+- `ProviderUnavailableError` has subclass `ProviderConnectionError`.
+- `ProviderInvalidRequestError` has subclass
+  `ProviderContextLengthError`.
+- `is_cancellation(exc)` is available as a helper.
+
+### Vault structure
+
+Confirmed in `backend/omweb/routers/config_rtr.py`:
+
+- Five families: `cloud_vault[]`, `custom_endpoints[]`,
+  `provider_connections[]`, `lmstudio_vault`, `ollama_vault`.
+- `load_vault_from_disk`, `get_provider_connection`, and
+  `get_active_connection_for_package` exist as helpers.
+- Package `_peldrun_plugin` descriptor shape used by discovery is
+  reproducible without duplication (see
+  `VaultResolver._build_package_entry`).
+
+## Pending Assumptions
+
+### `StepRun.with_status` accepts `token_usage`
+
+The Phase 4 executor writes:
+
+```python
+succeeded = running.with_status(
+    StepRunStatus.SUCCEEDED,
+    now_iso=now_iso,
+    output_payload=output_payload,
+    token_usage=token_usage,
+)
+
+
+## ADR-005: Explicit flush order without `relationship()`
+
+**Status**: Accepted (2026-12-02)
+
+### Context
+
+During Phase 3 e2e testing, seeding a workflow with one version
+and one step failed:
+
+    sqlite3.IntegrityError: FOREIGN KEY constraint failed
+    [SQL: INSERT INTO workflow_steps (... workflow_version_id ...)]
+
+Root cause: SQLAlchemy's unit of work did not order the INSERT
+into ``workflow_versions`` before the INSERT into
+``workflow_steps``. Without an explicit ``relationship()``
+declaration, the FK dependency graph between these two models is
+only visible to SQLAlchemy through the FK constraint, not through
+mapper-level introspection -- and in async sessions the unit of
+work does not reliably infer insert order across such a gap.
+
+### Decision
+
+ORM models do NOT declare ``relationship()``. Every multi-entity
+insert MUST explicitly ``await session.flush()`` between the
+parent add and the child add, in FK order.
+
+### Why not declare `relationship()`?
+
+Four reasons, in order of weight:
+
+1. **Domain purity.** Declaring ``relationship()`` pulls the ORM
+   into the domain entity's mental model: queries traverse the
+   relationship, and lazy loading becomes possible -- which
+   silently introduces N+1 patterns that are invisible until
+   production load.
+
+2. **No cross-aggregate reads.** The plan (v2.0 §4) requires that
+   use cases load aggregates explicitly. A ``WorkflowVersion`` is
+   loaded via ``WorkflowLoader``; it does not reach back through
+   ``version.definition.automation`` to touch other aggregates.
+
+3. **Explicit > implicit.** A flush order bug is caught immediately
+   by a test failure (as this incident demonstrates). A lazy
+   loading N+1 pattern is caught in production at 3 AM. Explicit
+   flush is louder.
+
+4. **Async safety.** ``relationship(lazy="selectin")`` forces an
+   extra query on every load; ``relationship(lazy="raise")``
+   forces every caller to declare ``selectinload(...)``. Both are
+   acceptable but both add code the mapper layer already replaces
+   with explicit queries.
+
+### Consequences
+
+**Positive**:
+- Zero possibility of N+1 queries by construction.
+- Every load path is explicit in the repository.
+- Aggregate boundaries are enforced structurally, not by
+  convention.
+
+**Negative**:
+- Every multi-entity insert must be split by ``flush()``.
+- Test seeds grow by one ``await sess.flush()`` per FK hop.
+- New contributors must learn: "no relationship(), flush
+  manually."
+
+### Mitigation
+
+- Test seeds for multi-entity inserts document the ``flush()``
+  call inline (see ``tests/e2e/test_end_to_end.py::
+  _seed_automation_and_workflow``).
+- The pattern is small and consistent: parent add → flush →
+  child add → commit.
+
+### Related
+
+- ADR-001 (mappers) -- same reasoning: explicit > implicit.
+- ADR-002 (ports) -- same reasoning: boundaries are structural.

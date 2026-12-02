@@ -26,6 +26,12 @@ implements.
 from omweb.automation.ports.automation_repository import (
     AutomationRepository,
 )
+from omweb.automation.ports.model_gateway import (
+    ModelGateway,
+    ModelSelection,
+    StructuredGenerationRequest,
+    StructuredGenerationResult,
+)
 from omweb.automation.ports.queue import (
     DurableQueue,
     LeasedItem,
@@ -40,7 +46,11 @@ __all__ = [
     "AutomationRepository",
     "DurableQueue",
     "LeasedItem",
+    "ModelGateway",
+    "ModelSelection",
     "QueueSnapshot",
     "RunRepository",
     "StepRunRepository",
+    "StructuredGenerationRequest",
+    "StructuredGenerationResult",
 ]
