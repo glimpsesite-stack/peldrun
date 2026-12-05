@@ -142,17 +142,25 @@ def bind_run_context(
     run_id: str | None = None,
     step_id: str | None = None,
     worker: str | None = None,
+    correlation_id: str | None = None,
 ) -> None:
     """Bind correlation context that will be attached to every log event.
 
     Call this at the start of a worker iteration or request handler.
     Context is cleared by `clear_context()` at the end of the scope.
+
+    `correlation_id` is the cross-artifact anchor derived by
+    `shared.correlation` (event id for event-triggered runs, run id
+    otherwise). It is optional so existing call sites keep working
+    unchanged; new code (event intake, outbox, support API) should
+    always pass it.
     """
     structlog.contextvars.bind_contextvars(
         automation_id=automation_id,
         run_id=run_id,
         step_id=step_id,
         worker=worker,
+        correlation_id=correlation_id,
     )
 
 

@@ -178,3 +178,45 @@ def new_draft_message(
         created_at=now_iso,
         updated_at=now_iso,
     )
+
+
+def new_outbound_message(
+    *,
+    case_id: str,
+    channel: str,
+    sender: str,
+    content_text: str,
+    now_iso: str,
+    external_message_id: str | None = None,
+    delivery_status: str | None = None,
+    thread_id: str | None = None,
+    related_run_id: str | None = None,
+    context_references: tuple[dict[str, Any], ...] = (),
+) -> CaseMessage:
+    """Create an outbound message that was not promoted from a draft.
+
+    Used by the manual operator reply path (Phase 13), where the
+    text is typed directly in the case view instead of going through
+    a reviewed draft. The draft path keeps using
+    ``CaseMessage.promote_draft_to_outbound`` so the original draft
+    row is mutated in place rather than duplicated.
+
+    ``external_message_id`` is usually the outbox item id at creation
+    time (see ``application/support/reply.py``); the channel id
+    replaces it once a delivery receipt is reconciled.
+    """
+    return CaseMessage(
+        id=new_id(),
+        case_id=case_id,
+        direction=MessageDirection.OUTBOUND,
+        channel=channel,
+        sender=sender,
+        content_text=content_text,
+        external_message_id=external_message_id,
+        thread_id=thread_id,
+        delivery_status=delivery_status,
+        related_run_id=related_run_id,
+        context_references=context_references,
+        created_at=now_iso,
+        updated_at=now_iso,
+    )

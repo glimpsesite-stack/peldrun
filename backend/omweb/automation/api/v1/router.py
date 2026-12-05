@@ -45,6 +45,7 @@ _OPTIONAL_SUBROUTERS: tuple[tuple[str, str], ...] = (
     ("schedules", "/schedules"),
     ("runs", "/runs"),
     ("events", "/events"),
+    ("deliveries", "/deliveries"),
     ("approvals", "/approvals"),
     ("cases", "/cases"),
     ("contacts", "/contacts"),

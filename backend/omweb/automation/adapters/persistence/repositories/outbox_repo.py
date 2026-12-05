@@ -64,6 +64,18 @@ logger = logging.getLogger(
 )
 
 
+#: Statuses a human may reconcile. ``pending``/``sending`` belong to
+#: the worker; ``sent`` is already settled.
+_RECONCILABLE_STATUSES: frozenset[str] = frozenset(
+    {"uncertain", "dead"}
+)
+
+#: Verdicts ``resolve_uncertain`` accepts.
+_RECONCILE_RESOLUTIONS: frozenset[str] = frozenset(
+    {"sent", "retry", "dead"}
+)
+
+
 # ---------------------------------------------------------------------------
 # ISO helpers
 # ---------------------------------------------------------------------------
@@ -118,6 +130,7 @@ class SqlOutboxRepository:
         row = OutboxModel(
             id=item.id or new_id(),
             run_id=item.run_id,
+            case_id=item.case_id,
             connection_id=item.connection_id,
             channel_kind=item.channel_kind,
             payload_json=item.payload_json,
@@ -433,6 +446,144 @@ class SqlOutboxRepository:
         return reclaimed
 
     # ------------------------------------------------------------------
+    # Reconciliation (Phase 12 close-out)
+    # ------------------------------------------------------------------
+
+    async def find_uncertain(
+        self, *, limit: int = 50
+    ) -> list[OutboxItem]:
+        """Return ``uncertain`` items, oldest first."""
+        if limit < 1:
+            raise ValidationError(
+                "limit must be >= 1.", extra={"limit": limit}
+            )
+        stmt = (
+            select(OutboxModel)
+            .where(OutboxModel.status == "uncertain")
+            .order_by(
+                OutboxModel.created_at.asc(),
+                OutboxModel.id.asc(),
+            )
+            .limit(limit)
+            .execution_options(populate_existing=True)
+        )
+        rows = (await self._session.execute(stmt)).scalars().all()
+        return [self._to_dto(r) for r in rows]
+
+    async def resolve_uncertain(
+        self,
+        *,
+        item_id: str,
+        resolution: str,
+        now_iso: str,
+        receipt_id: str | None = None,
+        reason: str | None = None,
+        available_at: str | None = None,
+        reset_attempts: bool = True,
+    ) -> OutboxItem:
+        """Apply an operator's reconciliation verdict to one item.
+
+        Only ``uncertain`` and ``dead`` rows are reconcilable. A
+        ``pending`` / ``sending`` / ``sent`` row is rejected: the
+        first two are owned by the worker (a human verdict would be
+        overwritten on the next poll), and the last is already
+        settled.
+
+        The transition is a single conditional UPDATE, so a worker
+        that claims the row between the SELECT and the UPDATE
+        cannot be overwritten.
+        """
+        if resolution not in _RECONCILE_RESOLUTIONS:
+            raise ValidationError(
+                f"Unknown resolution {resolution!r}.",
+                extra={
+                    "resolution": resolution,
+                    "valid": sorted(_RECONCILE_RESOLUTIONS),
+                },
+            )
+        if resolution == "sent" and not (
+            receipt_id and receipt_id.strip()
+        ):
+            raise ValidationError(
+                "resolution 'sent' requires a non-empty receipt_id.",
+                extra={"item_id": item_id},
+            )
+        if resolution == "dead" and not (
+            reason and reason.strip()
+        ):
+            raise ValidationError(
+                "resolution 'dead' requires a non-empty reason.",
+                extra={"item_id": item_id},
+            )
+
+        # Re-read for the error/audit payload and for a clean
+        # not-found error before the UPDATE.
+        current = await self.find_by_id(item_id)
+        if current is None:
+            raise OutboxNotFoundError(
+                f"Outbox item {item_id!r} not found."
+            )
+
+        values: dict[str, object] = {"updated_at": now_iso}
+        if resolution == "sent":
+            values["status"] = "sent"
+            values["sent_at"] = now_iso
+            values["external_message_id"] = (receipt_id or "").strip()
+            values["lease_owner"] = None
+            values["lease_expires_at"] = None
+        elif resolution == "retry":
+            values["status"] = "pending"
+            values["available_at"] = available_at or now_iso
+            values["lease_owner"] = None
+            values["lease_expires_at"] = None
+            if reset_attempts:
+                values["attempts"] = 0
+        else:  # dead
+            values["status"] = "dead"
+            values["lease_owner"] = None
+            values["lease_expires_at"] = None
+
+        values["last_error_json"] = json.dumps(
+            {
+                "reconcile_resolution": resolution,
+                "reconcile_reason": (reason or "").strip() or None,
+                "reconcile_at": now_iso,
+                "previous_error": (
+                    json.loads(current.last_error_json)
+                    if current.last_error_json
+                    else None
+                ),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+
+        stmt = (
+            update(OutboxModel)
+            .where(
+                OutboxModel.id == item_id,
+                OutboxModel.status.in_(tuple(_RECONCILABLE_STATUSES)),
+            )
+            .values(**values)
+        )
+        result = await self._session.execute(stmt)
+        if result.rowcount == 0:
+            raise OutboxLeaseLostError(
+                f"Outbox item {item_id!r} is in status "
+                f"{current.status!r} and cannot be reconciled."
+            )
+
+        await self._session.flush()
+
+        reloaded = await self.find_by_id(item_id)
+        if reloaded is None:  # defensive -- row existed a line ago
+            raise OutboxNotFoundError(
+                f"Outbox item {item_id!r} vanished after "
+                f"reconciliation."
+            )
+        return reloaded
+
+    # ------------------------------------------------------------------
     # DTO conversion
     # ------------------------------------------------------------------
 
@@ -451,6 +602,7 @@ class SqlOutboxRepository:
             max_attempts=row.max_attempts,
             created_at=row.created_at,
             updated_at=row.updated_at,
+            case_id=row.case_id,
             lease_owner=row.lease_owner,
             lease_expires_at=row.lease_expires_at,
             last_error_json=row.last_error_json,

@@ -39,6 +39,7 @@ from omweb.automation.ports.event_intake import (
 )
 from omweb.automation.shared.errors import (
     ConcurrencyError,
+    NotFoundError,
     ValidationError,
 )
 from omweb.automation.shared.ids import new_id
@@ -374,6 +375,122 @@ class SqlEventRepository:
             )
         await self._session.flush()
         return is_retryable
+
+    # ------------------------------------------------------------------
+    # Read + replay (Phase 11 close-out)
+    # ------------------------------------------------------------------
+
+    async def list_events(
+        self,
+        *,
+        status: str | None = None,
+        connection_id: str | None = None,
+        event_type: str | None = None,
+        limit: int = 50,
+    ) -> list[InboxEvent]:
+        """Return inbox events, newest first.
+
+        Every filter is optional. ``limit`` is clamped by the
+        caller (API layer) -- the repo only enforces a sane
+        upper bound so a hand-written call cannot scan the whole
+        table.
+        """
+        if limit < 1:
+            raise ValidationError(
+                "limit must be >= 1.", extra={"limit": limit}
+            )
+
+        stmt = select(InboxEventModel)
+        if status is not None:
+            stmt = stmt.where(InboxEventModel.status == status)
+        if connection_id is not None:
+            stmt = stmt.where(
+                InboxEventModel.connection_id == connection_id
+            )
+        if event_type is not None:
+            stmt = stmt.where(
+                InboxEventModel.event_type == event_type
+            )
+        stmt = (
+            stmt.order_by(
+                InboxEventModel.created_at.desc(),
+                InboxEventModel.id.desc(),
+            )
+            .limit(limit)
+            .execution_options(populate_existing=True)
+        )
+        rows = (await self._session.execute(stmt)).scalars().all()
+        return [self._to_inbox_dto(r) for r in rows]
+
+    async def requeue(
+        self,
+        *,
+        event_id: str,
+        now_iso: str,
+        reset_attempts: bool = True,
+    ) -> InboxEvent:
+        """Move a non-processing event back to ``pending``.
+
+        Uses ``UPDATE ... WHERE status <> 'processing'`` so a
+        leased event can never be reset underneath a running
+        worker. A zero rowcount is disambiguated with a follow-up
+        read: it is either "not found" or "currently leased".
+
+        ``available_at`` is set to ``now_iso`` so the inbox worker
+        picks the event up on its next poll instead of waiting for
+        the previous backoff to elapse.
+        """
+        if not event_id or not event_id.strip():
+            raise ValidationError("event_id must be non-empty.")
+
+        values: dict[str, object] = {
+            "status": "pending",
+            "available_at": now_iso,
+            "lease_owner": None,
+            "lease_expires_at": None,
+            "processed_at": None,
+            "error_json": None,
+            "updated_at": now_iso,
+        }
+        if reset_attempts:
+            values["attempt"] = 0
+
+        result = await self._session.execute(
+            update(InboxEventModel)
+            .where(
+                InboxEventModel.id == event_id,
+                InboxEventModel.status != "processing",
+            )
+            .values(**values)
+        )
+        if result.rowcount == 0:
+            # Either the row does not exist, or a worker holds the
+            # lease right now. Distinguish the two so the caller
+            # sees 404 vs 409 instead of a generic conflict.
+            current = await self.get_event(event_id)
+            if current is None:
+                raise NotFoundError(
+                    f"Event {event_id!r} not found.",
+                    extra={"event_id": event_id},
+                )
+            raise ConcurrencyError(
+                f"Event {event_id!r} is currently leased by "
+                f"{current.lease_owner!r}; it cannot be requeued.",
+                extra={
+                    "event_id": event_id,
+                    "lease_owner": current.lease_owner,
+                },
+            )
+
+        await self._session.flush()
+
+        stmt = (
+            select(InboxEventModel)
+            .where(InboxEventModel.id == event_id)
+            .execution_options(populate_existing=True)
+        )
+        row = (await self._session.execute(stmt)).scalar_one()
+        return self._to_inbox_dto(row)
 
     # ------------------------------------------------------------------
     # Subscriptions

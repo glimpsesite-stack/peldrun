@@ -341,4 +341,27 @@ class TasksAdapter:
         )
 
 
-__all__ = ["TasksAdapter"]
+def build_tasks_adapter() -> "TasksAdapter":
+    """Construct a ``TasksAdapter`` bound to the canonical TaskManager.
+
+    Imported lazily so that:
+
+      * module import of this adapter never pulls in
+        ``omweb.projects.task_manager`` (and its sqlite bootstrap)
+        during unit tests that only exercise the read path with a
+        fake;
+      * the automation package keeps a one-way dependency on the
+        backend: automation imports backend, never the reverse.
+
+    The TaskManager database path is resolved by ``omweb.config``
+    (``STORAGE_ROOT / "projects_tasks.db"``), which is the same path
+    ``omweb.routers.projects`` uses. Automation must not invent a
+    second Tasks database (plan v2.0 section 33).
+    """
+    from omweb.config import STORAGE_ROOT
+    from omweb.projects.task_manager import TaskManager
+
+    return TasksAdapter(TaskManager(str(STORAGE_ROOT / "projects_tasks.db")))
+
+
+__all__ = ["TasksAdapter", "build_tasks_adapter"]

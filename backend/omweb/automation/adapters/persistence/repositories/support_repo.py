@@ -489,6 +489,109 @@ class SqlSupportRepository:
         await self._session.flush()
 
     # ------------------------------------------------------------------
+    # Listing (Phase 13 -- operator API)
+    # ------------------------------------------------------------------
+
+    async def list_cases(
+        self,
+        *,
+        project_id: str | None = None,
+        status: str | None = None,
+        contact_id: str | None = None,
+        connection_id: str | None = None,
+        limit: int = 50,
+    ) -> list[Case]:
+        """Return cases newest-first, optionally filtered.
+
+        ``status=None`` means "any status"; the operator UI passes
+        an explicit status to build its tabs (open / waiting /
+        resolved / closed). Filters compose with AND.
+
+        Ordering is ``updated_at DESC, id DESC`` rather than
+        ``created_at``: the support desk sorts by "most recently
+        active", which is what an operator actually scans for.
+        """
+        if limit < 1:
+            raise ValidationError(
+                "limit must be >= 1.", extra={"limit": limit}
+            )
+        if status is not None and status not in {
+            s.value for s in CaseStatus
+        }:
+            raise ValidationError(
+                f"Unknown case status {status!r}.",
+                extra={"status": status},
+            )
+
+        stmt = select(CaseModel)
+        if project_id is not None:
+            stmt = stmt.where(CaseModel.project_id == project_id)
+        if status is not None:
+            stmt = stmt.where(CaseModel.status == status)
+        if contact_id is not None:
+            stmt = stmt.where(CaseModel.contact_id == contact_id)
+        if connection_id is not None:
+            stmt = stmt.where(
+                CaseModel.connection_id == connection_id
+            )
+        stmt = (
+            stmt.order_by(
+                CaseModel.updated_at.desc(),
+                CaseModel.id.desc(),
+            )
+            .limit(limit)
+            .execution_options(populate_existing=True)
+        )
+        rows = (await self._session.execute(stmt)).scalars().all()
+        return [self._to_case(r) for r in rows]
+
+    async def list_contacts(
+        self,
+        *,
+        project_id: str | None = None,
+        merged: bool = False,
+        limit: int = 50,
+    ) -> list[Contact]:
+        """Return contacts newest-first, with identities loaded.
+
+        ``merged=False`` is the default because a merged contact is
+        a forwarding stub: it appears only when the caller is
+        chasing an old identity, never in the contacts browser.
+
+        Identities are loaded per contact (one query each -- the
+        contact list is bounded by ``limit`` and the extra queries
+        are trivial on SQLite). A JOIN-based loader would be a
+        premature optimization for a single-operator desk.
+        """
+        if limit < 1:
+            raise ValidationError(
+                "limit must be >= 1.", extra={"limit": limit}
+            )
+
+        stmt = select(ContactModel)
+        if project_id is not None:
+            stmt = stmt.where(ContactModel.project_id == project_id)
+        if merged:
+            stmt = stmt.where(ContactModel.merged_into.is_not(None))
+        else:
+            stmt = stmt.where(ContactModel.merged_into.is_(None))
+        stmt = (
+            stmt.order_by(
+                ContactModel.created_at.desc(),
+                ContactModel.id.desc(),
+            )
+            .limit(limit)
+            .execution_options(populate_existing=True)
+        )
+        rows = (await self._session.execute(stmt)).scalars().all()
+
+        contacts: list[Contact] = []
+        for row in rows:
+            identities = await self._load_identities(row.id)
+            contacts.append(self._to_contact(row, identities))
+        return contacts
+
+    # ------------------------------------------------------------------
     # DTO conversion
     # ------------------------------------------------------------------
 
