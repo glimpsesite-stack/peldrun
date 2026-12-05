@@ -57,11 +57,11 @@ async def _seed_connection(
                 "id, package_key, version, name, manifest_json, "
                 "source, source_hash, status, created_at, updated_at"
                 ") VALUES ("
-                ":pid, 'telegram', '1.0.0', 'Telegram', '{}', "
+                ":pid, :pkey, '1.0.0', 'Telegram', '{}', "
                 "'bundled', 'aaaaaaaaaaaaaaaa', 'active', :now, :now"
                 ")"
             ),
-            {"pid": package_id, "now": _NOW},
+            {"pid": package_id, "pkey": f"key-{package_id}", "now": _NOW},
         )
         await sess.execute(
             text(
@@ -95,14 +95,14 @@ async def _seed_automation(
         await sess.execute(
             text(
                 "INSERT OR REPLACE INTO automations ("
-                "id, scope_type, name, status, workflow_version, "
+                "id, scope_type, project_id, name, status, workflow_version, "
                 "model_provider_id, model_model_id, "
                 "triggers_json, context_json, policies_json, "
                 "budgets_json, concurrency_json, "
                 "failure_policy_json, retention_policy_json, "
                 "created_at, updated_at, revision"
                 ") VALUES ("
-                ":aid, 'project', 'seed', :st, 1, "
+                ":aid, 'project', 'proj-1', 'seed', :st, 1, "
                 "'p', 'm', '[]', '{}', '{}', '{}', '{}', '{}', '{}', "
                 ":now, :now, 1"
                 ")"

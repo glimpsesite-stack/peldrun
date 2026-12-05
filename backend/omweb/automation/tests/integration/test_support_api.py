@@ -161,6 +161,61 @@ async def _seed_case(
     return contact.id, case.id
 
 
+async def _seed_run(
+    db_config: DatabaseConfig,
+    *,
+    run_id: str = "run-1",
+    automation_id: str = "auto-1",
+) -> str:
+    """Seed the automation + run row a draft can reference.
+
+    ``case_messages.related_run_id`` is a real FK to ``runs.id``
+    (ON DELETE SET NULL), so a draft that records which run produced
+    it cannot point at a run that does not exist. The tests seed the
+    pair explicitly rather than dropping the link, because the link
+    is what lets the case timeline explain an AI-authored reply.
+    """
+    async with db_config.session_factory() as sess:
+        await sess.execute(
+            text(
+                "INSERT OR REPLACE INTO automations ("
+                "id, scope_type, project_id, name, status, "
+                "workflow_version, model_provider_id, model_model_id, "
+                "triggers_json, context_json, policies_json, "
+                "budgets_json, concurrency_json, "
+                "failure_policy_json, retention_policy_json, "
+                "created_at, updated_at, revision"
+                ") VALUES ("
+                ":aid, 'project', 'proj-1', 'seed', 'enabled', 1, "
+                "'p', 'm', '[]', '{}', '{}', '{}', '{}', '{}', '{}', "
+                ":now, :now, 1"
+                ")"
+            ),
+            {"aid": automation_id, "now": _NOW},
+        )
+        await sess.execute(
+            text(
+                "INSERT OR REPLACE INTO runs ("
+                "id, automation_id, project_id, workflow_version, "
+                "status, trigger_kind, idempotency_key, "
+                "input_payload_json, output_payload_json, error_json, "
+                "created_at, updated_at"
+                ") VALUES ("
+                ":rid, :aid, 'proj-1', 1, 'succeeded', 'event', :idem, "
+                "'{}', NULL, NULL, :now, :now"
+                ")"
+            ),
+            {
+                "rid": run_id,
+                "aid": automation_id,
+                "idem": f"idem-{run_id}",
+                "now": _NOW,
+            },
+        )
+        await sess.commit()
+    return run_id
+
+
 # ===========================================================================
 # Use cases
 # ===========================================================================
@@ -171,6 +226,7 @@ class TestCreateDraft:
         self, db_config: DatabaseConfig
     ) -> None:
         await _seed_connection(db_config)
+        await _seed_run(db_config)
         _, case_id = await _seed_case(db_config)
 
         async with db_config.session_factory() as sess:

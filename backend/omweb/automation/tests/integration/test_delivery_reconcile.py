@@ -26,6 +26,9 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy import text
 
+from omweb.automation.adapters.persistence.models.delivery import (
+    OutboxModel,
+)
 from omweb.automation.adapters.persistence.repositories.outbox_repo import (
     SqlOutboxRepository,
 )
@@ -67,11 +70,11 @@ async def _seed_connection(
                 "id, package_key, version, name, manifest_json, "
                 "source, source_hash, status, created_at, updated_at"
                 ") VALUES ("
-                ":pid, 'telegram', '1.0.0', 'Telegram', '{}', "
+                ":pid, :pkey, '1.0.0', 'Telegram', '{}', "
                 "'bundled', 'aaaaaaaaaaaaaaaa', 'active', :now, :now"
                 ")"
             ),
-            {"pid": package_id, "now": _NOW},
+            {"pid": package_id, "pkey": f"key-{package_id}", "now": _NOW},
         )
         await sess.execute(
             text(
@@ -101,14 +104,14 @@ async def _seed_run(
         await sess.execute(
             text(
                 "INSERT OR REPLACE INTO automations ("
-                "id, scope_type, name, status, workflow_version, "
+                "id, scope_type, project_id, name, status, workflow_version, "
                 "model_provider_id, model_model_id, "
                 "triggers_json, context_json, policies_json, "
                 "budgets_json, concurrency_json, "
                 "failure_policy_json, retention_policy_json, "
                 "created_at, updated_at, revision"
                 ") VALUES ("
-                ":aid, 'project', 'seed', 'enabled', 1, "
+                ":aid, 'project', 'proj-1', 'seed', 'enabled', 1, "
                 "'p', 'm', '[]', '{}', '{}', '{}', '{}', '{}', '{}', "
                 ":now, :now, 1"
                 ")"
@@ -121,10 +124,10 @@ async def _seed_run(
                 "id, automation_id, project_id, workflow_version, "
                 "status, trigger_kind, idempotency_key, "
                 "input_payload_json, output_payload_json, error_json, "
-                "created_at, updated_at, revision"
+                "created_at, updated_at"
                 ") VALUES ("
                 ":rid, :aid, 'proj-1', 1, 'running', 'manual', :idem, "
-                "'{}', NULL, NULL, :now, :now, 1"
+                "'{}', NULL, NULL, :now, :now"
                 ")"
             ),
             {
@@ -162,8 +165,38 @@ def _uncertain_item(
 
 
 async def _insert(db_config: DatabaseConfig, item: OutboxItem) -> OutboxItem:
+    """Persist ``item`` verbatim, including its status.
+
+    ``SqlOutboxRepository.add`` is the *enqueue* entry point: it
+    always writes ``status="pending"`` with zero attempts, because a
+    brand-new outbox row is born pending. The reconciliation tests
+    need rows that are already ``uncertain`` (a state only the worker
+    can produce), so the seed writes the ORM row directly instead of
+    going through the enqueue contract.
+    """
     async with db_config.session_factory() as sess:
-        await SqlOutboxRepository(sess).add(item)
+        sess.add(
+            OutboxModel(
+                id=item.id,
+                run_id=item.run_id,
+                case_id=item.case_id,
+                connection_id=item.connection_id,
+                channel_kind=item.channel_kind,
+                payload_json=item.payload_json,
+                idempotency_key=item.idempotency_key,
+                status=item.status,
+                available_at=item.available_at,
+                attempts=item.attempts,
+                max_attempts=item.max_attempts,
+                created_at=item.created_at,
+                updated_at=item.updated_at,
+                lease_owner=item.lease_owner,
+                lease_expires_at=item.lease_expires_at,
+                last_error_json=item.last_error_json,
+                external_message_id=item.external_message_id,
+                sent_at=item.sent_at,
+            )
+        )
         await sess.commit()
     return item
 
