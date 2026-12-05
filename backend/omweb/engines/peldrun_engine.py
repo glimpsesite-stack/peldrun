@@ -1909,6 +1909,10 @@ class PeldrunEngine(ExecutionEngine):
             EventType.CHILD_RUN_COMPLETED: SSEEventType.CHILD_RUN_COMPLETED,
             EventType.CHILD_RUN_FAILED: SSEEventType.CHILD_RUN_FAILED,
             EventType.CHILD_RUN_CANCELLED: SSEEventType.CHILD_RUN_CANCELLED,
+            # The delegation approval gate must reach the client, otherwise the
+            # coordinator blocks on an approval card the user can never see.
+            EventType.APPROVAL_REQUIRED: SSEEventType.APPROVAL_REQUIRED,
+            EventType.APPROVAL_RESOLVED: SSEEventType.APPROVAL_RESOLVED,
         }
         # Events produced inside a child run, forwarded under the child's own identity.
         _CHILD_FORWARDED_TYPES = {

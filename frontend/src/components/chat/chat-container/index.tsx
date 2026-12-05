@@ -1310,7 +1310,12 @@ export function ChatContainer({
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            answer: { decision: "approve", instruction: editedInstruction },
+            // The backend contract is ``answer: str``; the coordinator decodes the JSON.
+            answer: JSON.stringify({
+              decision: "approve",
+              instruction: editedInstruction,
+            }),
+            request_id: approvalId,
           }),
         });
         setPendingApprovals((prev) => {
@@ -1332,7 +1337,10 @@ export function ChatContainer({
         await fetch(`/api/run/jobs/${activeJobId}/respond`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ answer: { decision: "reject" } }),
+          body: JSON.stringify({
+            answer: JSON.stringify({ decision: "reject" }),
+            request_id: approvalId,
+          }),
         });
         setPendingApprovals((prev) => {
           const next = { ...prev };

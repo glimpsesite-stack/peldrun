@@ -705,7 +705,19 @@ class MultiAgentCoordinator:
                     decision = str(ans.get("decision", "approve")).lower()
                     edited_inst = str(ans.get("instruction") or task.instruction)
                 elif isinstance(ans, str):
-                    decision = ans.lower().strip()
+                    # The HTTP layer transports the answer as a string; the UI sends
+                    # a JSON document, while plain words ("approve") remain supported.
+                    try:
+                        import json as _json
+
+                        parsed_ans = _json.loads(ans)
+                    except (ValueError, TypeError):
+                        parsed_ans = None
+                    if isinstance(parsed_ans, dict):
+                        decision = str(parsed_ans.get("decision", "approve")).lower()
+                        edited_inst = str(parsed_ans.get("instruction") or task.instruction)
+                    else:
+                        decision = ans.lower().strip()
 
                 is_ok = decision in ("approve", "approved", "yes")
 
