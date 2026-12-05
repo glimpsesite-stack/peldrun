@@ -34,6 +34,9 @@ httpx[http2]>=0.28.1
 httpx2>=2.12.0
 aiohttp>=3.9.0
 beautifulsoup4>=4.12.0
+# soupsieve: transitive via beautifulsoup4. 4.0+ patches CVE-2026-126190
+# (polynomial DoS in descendant combinator). Requires Python >=3.11.5.
+soupsieve>=4.0
 lxml>=5.2.0
 html2text>=2024.2.26
 playwright>=1.44.0
@@ -48,13 +51,18 @@ baidusearch>=1.0.0
 # --- Utilities, Sandbox Execution & File Tools ---
 psutil>=6.0.0
 aiofiles>=23.0.0
-# pillow pinned to 12.3.x to satisfy browser-harness (==12.3.0) and gpt2giga (>=12.3.0,<13)
-pillow>=13.0.0,<13.0.1
+# pillow: keep 12.3.x to satisfy browser-harness (==12.3.0) and gpt2giga (<13).
+# NOTE: 13.x is intentionally excluded by upstream constraints; do not bump to 13.
+pillow>=12.3.0,<13.0.0
 numpy>=1.26.0,<3.0.0
 unidiff>=0.7.5
 docker>=7.0.0
 boto3>=1.34.0
 botocore>=1.34.0
+# pyasn1: transitive via botocore/google-auth. Pin to patched version for
+# CVE-2026-59885 (OID quadratic DoS) and CVE-2026-59884/59886.
+# 0.6.5 also addresses REAL decoding DoS (not yet in Dependabot but public).
+pyasn1>=0.6.5
 jsonschema>=4.22.0
 # Skill Router — deterministic BM25 ranking for Progressive Disclosure
 # (used by omweb.skills.router.bm25_router). numpy is the only transitive
