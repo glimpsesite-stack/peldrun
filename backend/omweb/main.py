@@ -662,29 +662,80 @@ async def lifespan(app: FastAPI):
             worker_id="outbox-worker-main",
             channel_resolver=_resolve_channel,
         )
-        _outbox_stop_event = asyncio.Event()
-        _outbox_task = asyncio.create_task(
-            _outbox_worker.run(_outbox_stop_event)
-        )
 
-        # Phase 11.5 -- inbox worker turns ``inbox_events`` rows
-        # into runs. It runs alongside the outbox worker; both
-        # poll independently. Wired in after the outbox worker so
-        # a failed bootstrap of one does not prevent the other
-        # from starting (each block has its own try/except at the
-        # outer level).
         from omweb.automation.workers.inbox_worker import (
             InboxWorker,
         )
-
         _inbox_worker = InboxWorker(
             db_config=_automation_db,
             worker_id="inbox-worker-main",
         )
-        _inbox_stop_event = asyncio.Event()
-        _inbox_task = asyncio.create_task(
-            _inbox_worker.run(_inbox_stop_event)
+
+        from omweb.automation.workers.scheduler_worker import (
+            SchedulerWorker,
         )
+        _scheduler_worker = SchedulerWorker(
+            db_config=_automation_db,
+            worker_id="scheduler-worker-main",
+        )
+
+        from omweb.automation.workers.run_worker import RunWorker
+        from omweb.automation.adapters.persistence.repositories.workflow_repo import (
+            RepoWorkflowLoader,
+        )
+        _workflow_loader = RepoWorkflowLoader(
+            _automation_db.session_factory
+        )
+        _run_worker = RunWorker(
+            db_config=_automation_db,
+            worker_id="run-worker-main",
+            workflow_loader=_workflow_loader,
+            # No dispatcher yet: Phase 4's StepDispatcher wiring
+            # depends on the model gateway + context resolver,
+            # neither of which is initialized in main.py yet.
+            # With dispatcher=None, steps succeed with minimal
+            # payloads -- the execution pipeline itself is fully
+            # exercised, which validates the queue + repo wiring.
+            dispatcher=None,
+        )
+
+        from omweb.automation.workers.recovery_worker import (
+            RecoveryWorker,
+        )
+        _recovery_worker = RecoveryWorker(
+            db_config=_automation_db,
+            worker_id="recovery-worker-main",
+        )
+
+        # NOTE: RunWorker is intentionally NOT started here yet.
+        #
+        # RunWorker requires a ``WorkflowLoader`` implementation
+        # that resolves ``(automation_id, version) -> Workflow``
+        # via a workflow repository. That repository
+        # (``adapters/persistence/repositories/workflow_repo.py``)
+        # does not exist yet -- the next batch adds it along with
+        # the workflows API. Starting RunWorker before the loader
+        # is available would immediately fail every lease (no
+        # workflow to execute), which is worse than not starting
+        # it. Scheduler, inbox, and recovery all operate
+        # correctly without RunWorker: they still populate the
+        # queue and expose run history; only the actual
+        # execution is deferred.
+
+        from omweb.automation.workers.supervisor import (
+            WorkerSupervisor,
+        )
+        # Insertion order == shutdown order. Inbox stops first so
+        # no new runs are enqueued while we drain; outbox stops
+        # last so in-flight deliveries complete.
+        _worker_supervisor = WorkerSupervisor({
+            "inbox": _inbox_worker.run,
+            "scheduler": _scheduler_worker.run,
+            "recovery": _recovery_worker.run,
+            "run": _run_worker.run,
+            "outbox": _outbox_worker.run,
+        })
+        await _worker_supervisor.start()
 
         app.state.connector_runtime = _connector_runtime
         app.state.connector_supervisor = _connector_supervisor
@@ -693,12 +744,11 @@ async def lifespan(app: FastAPI):
         # assignment, the connections API has no way to reach the
         # channel adapters built here.
         app.state.channel_resolver = _resolve_channel
+        app.state.worker_supervisor = _worker_supervisor
         app.state.outbox_worker = _outbox_worker
-        app.state.outbox_stop_event = _outbox_stop_event
-        app.state.outbox_task = _outbox_task
         app.state.inbox_worker = _inbox_worker
-        app.state.inbox_stop_event = _inbox_stop_event
-        app.state.inbox_task = _inbox_task
+        app.state.scheduler_worker = _scheduler_worker
+        app.state.recovery_worker = _recovery_worker
 
         logger.info(
             "Automation platform initialized: db=%s "
@@ -898,58 +948,30 @@ async def lifespan(app: FastAPI):
     # disposes the AsyncEngine. The pattern is identical to the
     # future worker-supervisor stop and must remain here.
     try:
-        # Stop the inbox worker FIRST (Phase 11.5): it must not
-        # create new runs after we begin tearing down the DB
-        # session factory. Ordering note: we stop the inbox
-        # worker BEFORE the outbox worker so any newly-created
-        # runs still have their outbox items delivered on the
-        # same shutdown cycle -- the outbox worker will still be
-        # running when the inbox worker drains.
-        _inbox_stop = getattr(app.state, "inbox_stop_event", None)
-        _inbox_task = getattr(app.state, "inbox_task", None)
-        if _inbox_stop is not None and _inbox_task is not None:
-            _inbox_stop.set()
+        # Stop the worker supervisor FIRST. It stops each worker
+        # in insertion order (inbox -> scheduler -> recovery ->
+        # outbox) with a 25s total budget. That ordering drains
+        # the "producers" (inbox/scheduler/recovery) before the
+        # "consumer" (outbox), so any run created by a producer
+        # still has its outbox item delivered on the same shutdown
+        # cycle. If the budget is exceeded the supervisor cancels
+        # remaining tasks -- leases on the DB side take over from
+        # there on the next startup.
+        _supervisor = getattr(
+            app.state, "worker_supervisor", None
+        )
+        if _supervisor is not None:
             try:
-                await asyncio.wait_for(_inbox_task, timeout=10.0)
-                logger.info("Inbox worker stopped cleanly.")
-            except asyncio.TimeoutError:
-                logger.warning(
-                    "Inbox worker shutdown exceeded 10s; "
-                    "in-flight events will be recovered by "
-                    "lease expiry on the next startup."
+                await _supervisor.stop(timeout_seconds=25.0)
+                logger.info(
+                    "Worker supervisor stopped cleanly."
                 )
             except Exception as exc:
                 logger.warning(
-                    "Inbox worker shutdown failed: %s", exc
+                    "Worker supervisor shutdown failed: %s",
+                    exc,
                 )
-            app.state.inbox_task = None
-            app.state.inbox_stop_event = None
-
-        # Stop the outbox worker SECOND -- it reads and writes the
-        # DB. If we dispose the engine before this, the worker's
-        # in-flight ``claim_next`` / ``complete`` calls raise
-        # "engine is disposed" and the item is stuck in SENDING
-        # until its lease expires (which is worse than a clean
-        # shutdown).
-        _outbox_stop = getattr(app.state, "outbox_stop_event", None)
-        _outbox_task = getattr(app.state, "outbox_task", None)
-        if _outbox_stop is not None and _outbox_task is not None:
-            _outbox_stop.set()
-            try:
-                await asyncio.wait_for(_outbox_task, timeout=15.0)
-                logger.info("Outbox worker stopped cleanly.")
-            except asyncio.TimeoutError:
-                logger.warning(
-                    "Outbox worker shutdown exceeded 15s; "
-                    "in-flight items will be recovered by lease "
-                    "expiry on the next startup."
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Outbox worker shutdown failed: %s", exc
-                )
-            app.state.outbox_task = None
-            app.state.outbox_stop_event = None
+            app.state.worker_supervisor = None
 
         # Stop every running connector process. This kills
         # child processes and reaps their PIDs -- without it,

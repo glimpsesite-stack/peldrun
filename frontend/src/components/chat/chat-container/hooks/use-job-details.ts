@@ -8,6 +8,7 @@ import { safeRender } from "../utils";
 import type { ChatStatus, TokenUsage, UsageMetrics } from "../types";
 import type { ChildRunState, GeneratedImage } from "@/lib/types";
 import { hydrateChildRunsFromEvents } from "@/lib/hydrate-child-runs";
+import type { DelegationApprovalRequest } from "@/lib/types";
 
 
 /**
@@ -197,6 +198,14 @@ interface UseJobDetailsParams {
    */
   setActiveChildRuns?: React.Dispatch<
     React.SetStateAction<Record<string, ChildRunState>>
+  >;
+  /**
+   * Setter for delegation approval cards. Pending approvals are rebuilt from
+   * the persisted event log because the SSE resume point skips the original
+   * `approval_required` event after a reload.
+   */
+  setPendingApprovals?: React.Dispatch<
+    React.SetStateAction<Record<string, DelegationApprovalRequest>>
   >;
   setCurrentStepNum: (n: number) => void;
   currentStepNumRef: React.MutableRefObject<number>;
@@ -921,6 +930,41 @@ export function useJobDetails(params: UseJobDetailsParams) {
         const hydratedChildRuns = hydrateChildRunsFromEvents(data.events);
         if (Object.keys(hydratedChildRuns).length > 0) {
           p.setActiveChildRuns(hydratedChildRuns);
+        }
+      }
+
+      // Rebuild approval cards that are still waiting for an answer: every
+      // approval_required event without a matching approval_resolved event.
+      if (
+        p.setPendingApprovals &&
+        data.status === "running" &&
+        Array.isArray(data.events)
+      ) {
+        const requested: Record<string, DelegationApprovalRequest> = {};
+        const resolvedIds = new Set<string>();
+        for (const ev of data.events) {
+          const d = ev?.data || {};
+          const approvalId =
+            typeof d.approval_request_id === "string" ? d.approval_request_id : "";
+          if (!approvalId) continue;
+          if (ev.type === "approval_required") {
+            requested[approvalId] = {
+              approvalRequestId: approvalId,
+              taskId: d.task_id || "",
+              parentRunId: d.parent_run_id || "",
+              targetAgentId: d.target_agent_id || "",
+              instruction: d.instruction || "",
+              status: "pending",
+              timeoutSeconds: d.timeout_seconds || 300,
+              createdAt: Date.now(),
+            };
+          } else if (ev.type === "approval_resolved") {
+            resolvedIds.add(approvalId);
+          }
+        }
+        for (const id of resolvedIds) delete requested[id];
+        if (Object.keys(requested).length > 0) {
+          p.setPendingApprovals(requested);
         }
       }
 

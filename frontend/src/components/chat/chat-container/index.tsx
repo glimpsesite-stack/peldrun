@@ -768,6 +768,9 @@ export function ChatContainer({
     currentStepNumRef,
     fetchJobFiles,
     connectStream,
+    // Rebuild delegated child runs and pending approval cards after a page reload.
+    setActiveChildRuns,
+    setPendingApprovals,
   });
 
   // --- Effects --------------------------------------------------------------

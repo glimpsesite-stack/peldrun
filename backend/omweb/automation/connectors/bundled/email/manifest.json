@@ -1,0 +1,99 @@
+{
+  "id": "email-imap",
+  "name": "Email (IMAP/SMTP)",
+  "version": "1.0.0",
+  "api_contract": "peldrun.connector.v1",
+  "description": "Inbound via IMAP polling, outbound via SMTP. Supports thread correlation through Message-ID, In-Reply-To, and References headers.",
+  "runtime": {
+    "type": "python",
+    "entry_point": "connector:Connector"
+  },
+  "auth": {
+    "type": "username_password",
+    "fields": [
+      {
+        "key": "imap_host",
+        "label": "IMAP Host",
+        "required": true,
+        "placeholder": "imap.gmail.com"
+      },
+      {
+        "key": "imap_port",
+        "label": "IMAP Port",
+        "required": true,
+        "default": "993",
+        "placeholder": "993"
+      },
+      {
+        "key": "imap_username",
+        "label": "IMAP Username",
+        "required": true,
+        "placeholder": "user@example.com"
+      },
+      {
+        "key": "imap_password",
+        "label": "IMAP Password",
+        "required": true,
+        "secret": true
+      },
+      {
+        "key": "imap_use_ssl",
+        "label": "Use SSL/TLS",
+        "required": false,
+        "default": "true"
+      },
+      {
+        "key": "smtp_host",
+        "label": "SMTP Host",
+        "required": true,
+        "placeholder": "smtp.gmail.com"
+      },
+      {
+        "key": "smtp_port",
+        "label": "SMTP Port",
+        "required": true,
+        "default": "587",
+        "placeholder": "587"
+      },
+      {
+        "key": "smtp_username",
+        "label": "SMTP Username",
+        "required": true,
+        "placeholder": "user@example.com"
+      },
+      {
+        "key": "smtp_password",
+        "label": "SMTP Password",
+        "required": true,
+        "secret": true
+      },
+      {
+        "key": "smtp_use_tls",
+        "label": "Use STARTTLS",
+        "required": false,
+        "default": "true"
+      },
+      {
+        "key": "from_address",
+        "label": "From Address",
+        "required": true,
+        "placeholder": "support@example.com"
+      }
+    ]
+  },
+  "capabilities": {
+    "inbound_events": [
+      "message.received"
+    ],
+    "outbound_actions": [
+      "message.send"
+    ],
+    "modes": [
+      "polling"
+    ]
+  },
+  "permissions": {
+    "network": true,
+    "filesystem": false
+  }
+}
