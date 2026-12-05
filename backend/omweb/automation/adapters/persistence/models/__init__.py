@@ -70,6 +70,9 @@ from omweb.automation.adapters.persistence.models import delivery  # noqa: F401
 # Phase 11 -- batch 3 (support application).
 from omweb.automation.adapters.persistence.models import support  # noqa: F401
 
+# Phase 11 -- batch 5 (event intake).
+from omweb.automation.adapters.persistence.models import event  # noqa: F401
+
 __all__ = [
     "Base",
     "accounting",
@@ -80,6 +83,7 @@ __all__ = [
     "knowledge",
     "policy",
     "queue",
+    "event",
     "schedule",
     "support",
     "workflow",

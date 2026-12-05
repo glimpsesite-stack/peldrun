@@ -667,6 +667,25 @@ async def lifespan(app: FastAPI):
             _outbox_worker.run(_outbox_stop_event)
         )
 
+        # Phase 11.5 -- inbox worker turns ``inbox_events`` rows
+        # into runs. It runs alongside the outbox worker; both
+        # poll independently. Wired in after the outbox worker so
+        # a failed bootstrap of one does not prevent the other
+        # from starting (each block has its own try/except at the
+        # outer level).
+        from omweb.automation.workers.inbox_worker import (
+            InboxWorker,
+        )
+
+        _inbox_worker = InboxWorker(
+            db_config=_automation_db,
+            worker_id="inbox-worker-main",
+        )
+        _inbox_stop_event = asyncio.Event()
+        _inbox_task = asyncio.create_task(
+            _inbox_worker.run(_inbox_stop_event)
+        )
+
         app.state.connector_runtime = _connector_runtime
         app.state.connector_supervisor = _connector_supervisor
         # Expose the channel resolver on app.state so api/v1/deps.py
@@ -677,6 +696,9 @@ async def lifespan(app: FastAPI):
         app.state.outbox_worker = _outbox_worker
         app.state.outbox_stop_event = _outbox_stop_event
         app.state.outbox_task = _outbox_task
+        app.state.inbox_worker = _inbox_worker
+        app.state.inbox_stop_event = _inbox_stop_event
+        app.state.inbox_task = _inbox_task
 
         logger.info(
             "Automation platform initialized: db=%s "
@@ -876,7 +898,34 @@ async def lifespan(app: FastAPI):
     # disposes the AsyncEngine. The pattern is identical to the
     # future worker-supervisor stop and must remain here.
     try:
-        # Stop the outbox worker FIRST -- it reads and writes the
+        # Stop the inbox worker FIRST (Phase 11.5): it must not
+        # create new runs after we begin tearing down the DB
+        # session factory. Ordering note: we stop the inbox
+        # worker BEFORE the outbox worker so any newly-created
+        # runs still have their outbox items delivered on the
+        # same shutdown cycle -- the outbox worker will still be
+        # running when the inbox worker drains.
+        _inbox_stop = getattr(app.state, "inbox_stop_event", None)
+        _inbox_task = getattr(app.state, "inbox_task", None)
+        if _inbox_stop is not None and _inbox_task is not None:
+            _inbox_stop.set()
+            try:
+                await asyncio.wait_for(_inbox_task, timeout=10.0)
+                logger.info("Inbox worker stopped cleanly.")
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "Inbox worker shutdown exceeded 10s; "
+                    "in-flight events will be recovered by "
+                    "lease expiry on the next startup."
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Inbox worker shutdown failed: %s", exc
+                )
+            app.state.inbox_task = None
+            app.state.inbox_stop_event = None
+
+        # Stop the outbox worker SECOND -- it reads and writes the
         # DB. If we dispose the engine before this, the worker's
         # in-flight ``claim_next`` / ``complete`` calls raise
         # "engine is disposed" and the item is stuck in SENDING
