@@ -139,16 +139,6 @@ class DeliveryPort(Protocol):
         """Return the item or ``None``."""
         ...
 
-    async def list_by_status(
-        self, status: str, *, limit: int = 100
-    ) -> list[OutboxItem]:
-        """Return items currently in ``status``, oldest first.
-
-        Read-only helper for the reconciliation pass and operator
-        tooling; it never mutates rows or leases.
-        """
-        ...
-
     async def claim_next(
         self,
         *,

@@ -154,28 +154,6 @@ class SqlOutboxRepository:
         row = (await self._session.execute(stmt)).scalar_one_or_none()
         return self._to_dto(row) if row else None
 
-    async def list_by_status(
-        self,
-        status: str,
-        *,
-        limit: int = 100,
-    ) -> list[OutboxItem]:
-        """Return items in ``status``, oldest first.
-
-        Used by the reconciliation pass (Phase 12) to enumerate
-        ``uncertain`` items without scanning the whole table. The
-        query is index-friendly: ``(status, created_at)`` ordering
-        matches the partial indexes declared on the table.
-        """
-        stmt = (
-            select(OutboxModel)
-            .where(OutboxModel.status == status)
-            .order_by(OutboxModel.created_at.asc())
-            .limit(limit)
-        )
-        rows = (await self._session.execute(stmt)).scalars().all()
-        return [self._to_dto(row) for row in rows]
-
     # ------------------------------------------------------------------
     # Lease-bound state transitions
     # ------------------------------------------------------------------
