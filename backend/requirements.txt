@@ -51,9 +51,9 @@ baidusearch>=1.0.0
 # --- Utilities, Sandbox Execution & File Tools ---
 psutil>=6.0.0
 aiofiles>=23.0.0
-# pillow: keep 12.3.x to satisfy browser-harness (==12.3.0) and gpt2giga (<13).
-# NOTE: 13.x is intentionally excluded by upstream constraints; do not bump to 13.
-pillow>=12.3.0,<13.0.0
+# pillow: 13.0.0+ required to patch CVE-2026-112404 (TIFF OOB read) and
+# CVE-2026-112895 (PDF page tree recursion DoS). 12.x has no patched release.
+pillow>=13.0.0,<14.0.0
 numpy>=1.26.0,<3.0.0
 unidiff>=0.7.5
 docker>=7.0.0
@@ -98,7 +98,8 @@ openpyxl>=3.1.5           # .xlsx read + write (pure Python)
 python-docx>=1.1.2        # .docx read + write (pure Python)
 python-pptx>=1.0.2        # .pptx read + write (pure Python)
 pandas>=2.2.3             # CSV, Excel, accounting calculations (wheels for all OS)
-Pillow>=11.0.0            # Image processing (required by openpyxl, docx, pptx)
+# Pillow is pinned in the Utilities section (>=13.0.0,<14.0.0); see CVE notes there.
+# Do not duplicate the pin here to avoid conflicting constraints.
 
 markdown-it-py>=3.0.0     # Markdown → HTML (pure Python)
 mdit-py-plugins>=0.4.2    # Tables, footnotes, task lists

@@ -57,6 +57,9 @@ from typing import Any
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from omweb.automation.adapters.persistence.models.connector import (
+    ConnectionModel,
+)
 from omweb.automation.adapters.persistence.models.event import (
     EventSubscriptionModel,
 )
@@ -210,6 +213,34 @@ class SubscriptionManager:
                     row.updated_at = now_iso
                 unchanged += 1
                 continue
+
+            # Validate the referenced connection exists before
+            # inserting -- ``event_subscriptions.connection_id``
+            # has a FK to ``connections.id``, and a trigger
+            # pointing at a deleted (or not-yet-created)
+            # connection would otherwise abort the whole sync
+            # with an IntegrityError. Skipping the row instead
+            # lets OTHER triggers on the same automation sync
+            # normally. The operator fixes the missing
+            # connection and re-syncs; the safe default is to
+            # silently drop the broken trigger (a run for a
+            # connection that does not exist would fail anyway).
+            if connection_id is not None:
+                exists_stmt = select(ConnectionModel.id).where(
+                    ConnectionModel.id == connection_id
+                )
+                if (
+                    await self._session.execute(exists_stmt)
+                ).scalar_one_or_none() is None:
+                    logger.warning(
+                        "subscriptions.sync.skip_missing_connection",
+                        extra={
+                            "automation_id": automation.id,
+                            "event_type": event_type,
+                            "connection_id": connection_id,
+                        },
+                    )
+                    continue
 
             self._session.add(
                 EventSubscriptionModel(

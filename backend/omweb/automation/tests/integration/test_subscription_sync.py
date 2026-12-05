@@ -52,6 +52,48 @@ async def _count_subs(
         )
 
 
+async def _seed_connection(
+    db_config: DatabaseConfig,
+    *,
+    connection_id: str = "conn-42",
+    package_id: str = "pkg-email-1",
+) -> str:
+    """Seed a real ``connections`` row so FK-constrained inserts
+    (like ``event_subscriptions.connection_id``) succeed."""
+    async with db_config.session_factory() as sess:
+        await sess.execute(
+            text(
+                "INSERT OR IGNORE INTO connector_packages ("
+                "id, package_key, version, name, manifest_json, "
+                "source, source_hash, status, created_at, updated_at"
+                ") VALUES ("
+                ":pid, 'email-imap', '1.0.0', 'Email', '{}', "
+                "'bundled', 'aaaaaaaaaaaaaaaa', 'active', :now, :now"
+                ")"
+            ),
+            {"pid": package_id, "now": _NOW},
+        )
+        await sess.execute(
+            text(
+                "INSERT OR IGNORE INTO connections ("
+                "id, package_id, scope_type, project_id, name, "
+                "status, health, config_json, rate_limit_json, "
+                "created_at, updated_at, revision"
+                ") VALUES ("
+                ":cid, :pid, 'global', NULL, 'Email', 'active', "
+                "'unknown', '{}', '{}', :now, :now, 1"
+                ")"
+            ),
+            {
+                "cid": connection_id,
+                "pid": package_id,
+                "now": _NOW,
+            },
+        )
+        await sess.commit()
+    return connection_id
+
+
 async def _create(
     db_config: DatabaseConfig,
     *,
@@ -102,6 +144,10 @@ class TestSubscriptionSync:
     async def test_create_with_connection_scoped_trigger(
         self, db_config: DatabaseConfig
     ) -> None:
+        # ``event_subscriptions.connection_id`` has a FK to
+        # ``connections.id`` -- seed a real connection before
+        # the sync runs.
+        await _seed_connection(db_config, connection_id="conn-42")
         automation_id = await _create(
             db_config,
             triggers=[
@@ -115,6 +161,38 @@ class TestSubscriptionSync:
         rows = await _count_subs(db_config, automation_id)
         assert len(rows) == 1
         assert rows[0].connection_id == "conn-42"
+
+    async def test_create_with_missing_connection_skips_silently(
+        self, db_config: DatabaseConfig
+    ) -> None:
+        """Trigger pointing at a non-existent connection:
+        automation is created, subscription is skipped, no crash.
+        """
+        automation_id = await _create(
+            db_config,
+            triggers=[
+                {
+                    "type": "event",
+                    "event_type": "email.message.received",
+                    "connection_id": "conn-not-seeded",
+                }
+            ],
+        )
+        # Automation exists.
+        async with db_config.session_factory() as sess:
+            count = (
+                await sess.execute(
+                    text(
+                        "SELECT COUNT(*) FROM automations "
+                        "WHERE id = :id"
+                    ),
+                    {"id": automation_id},
+                )
+            ).scalar_one()
+        assert count == 1
+        # Subscription skipped -- not created, not an error.
+        rows = await _count_subs(db_config, automation_id)
+        assert rows == []
 
     async def test_create_with_no_event_triggers(
         self, db_config: DatabaseConfig
