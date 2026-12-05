@@ -120,14 +120,14 @@ async def _seed_automation(
         await sess.execute(
             text(
                 "INSERT OR REPLACE INTO automations ("
-                "id, scope_type, project_id, name, status, workflow_version, "
+                "id, scope_type, name, status, workflow_version, "
                 "model_provider_id, model_model_id, "
                 "triggers_json, context_json, policies_json, "
                 "budgets_json, concurrency_json, "
                 "failure_policy_json, retention_policy_json, "
                 "created_at, updated_at, revision"
                 ") VALUES ("
-                ":aid, 'project', 'proj-1', 'seed', :st, :wfv, "
+                ":aid, 'project', 'seed', :st, :wfv, "
                 "'p', 'm', '[]', '{}', '{}', '{}', '{}', '{}', '{}', "
                 ":now, :now, 1"
                 ")"
