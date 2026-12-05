@@ -192,6 +192,36 @@ async def update_automation(
 
     await repo.update(updated, expected_revision=expected_revision)
 
+    # Best-effort subscription sync (see create.py for the
+    # failure model). Runs on every update -- a change to any
+    # trigger, whether adding an event or removing one, is
+    # reflected in ``event_subscriptions``. Idempotent when
+    # triggers are unchanged, so this is cheap on unrelated
+    # field edits.
+    try:
+        from omweb.automation.connectors.subscriptions import (
+            SubscriptionManager,
+        )
+        sync_result = await SubscriptionManager(
+            session
+        ).sync_for_automation(updated, now_iso=now_iso)
+        logger.info(
+            "automation.updated.subscriptions",
+            extra={
+                "automation_id": automation_id,
+                "created": sync_result.created,
+                "removed": sync_result.removed,
+            },
+        )
+    except Exception as exc:
+        logger.warning(
+            "automation.updated.subscriptions_failed",
+            extra={
+                "automation_id": automation_id,
+                "error": str(exc),
+            },
+        )
+
     logger.info(
         "automation.updated",
         extra={

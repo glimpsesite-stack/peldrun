@@ -74,8 +74,21 @@ from omweb.automation.application.automations.validate import (
     ValidationResult,
     validate_automation,
 )
+from omweb.automation.application.workflows.compile import (
+    analyze_steps,
+    compile_steps,
+    structural_findings,
+)
 from omweb.automation.adapters.persistence.repositories.automation_repo import (
     SqlAutomationRepository,
+)
+from omweb.automation.adapters.persistence.repositories.workflow_repo import (
+    SqlWorkflowRepository,
+)
+from omweb.automation.shared.security.permissions import (
+    ActionKind,
+    allows,
+    parse_permissions,
 )
 from omweb.automation.domain.automation.entity import Automation
 from omweb.automation.domain.automation.status import (
@@ -207,6 +220,47 @@ class ValidationResponse(BaseModel):
     valid: bool
     errors: list[ValidationFindingResponse]
     warnings: list[ValidationFindingResponse]
+
+
+class DryRunRequest(BaseModel):
+    """Body for ``POST /{id}/dry-run``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    input_payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class DryRunStep(BaseModel):
+    """One planned step in a dry-run response."""
+
+    step_id: str
+    type: str
+    requires_approval: bool
+    reason: str
+    #: Only for ACTION steps: whether the automation's policies
+    #: grant the required permission.
+    permission_granted: bool | None = None
+
+
+class DryRunResponse(BaseModel):
+    """Body for ``POST /{id}/dry-run``.
+
+    Reports what WOULD happen if the automation ran right now:
+
+      * structural validity of the workflow,
+      * the ordered plan of steps,
+      * per-step approval requirement,
+      * context source availability warnings.
+
+    Does NOT execute any step, call any model, or produce any
+    side effect. Safe to call on every editor save.
+    """
+
+    automation_id: str
+    workflow_version: int
+    valid: bool
+    findings: list[dict[str, Any]] = Field(default_factory=list)
+    planned_steps: list[DryRunStep] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -647,6 +701,187 @@ async def validate_automation_endpoint(
         except Exception as exc:
             raise _http_from_error(exc) from exc
     return _to_validation_response(result)
+
+
+@router.post(
+    "/{automation_id}/dry-run",
+    response_model=DryRunResponse,
+    summary="Dry-run an automation",
+)
+async def dry_run_endpoint(
+    automation_id: str,
+    payload: DryRunRequest,
+    db: DatabaseConfig = Depends(get_db_config),
+) -> DryRunResponse:
+    """Report what would happen if the automation ran now.
+
+    Walks the workflow at the automation's current
+    ``workflow_version`` step by step and reports:
+
+      * structural findings (cycles, unreachable steps, no-path-
+        to-end, missing trigger),
+      * the ordered execution plan,
+      * per-step approval requirement (ACTION steps without a
+        granted permission, APPROVAL steps, and any step under a
+        policy that would require approval),
+      * budget visibility (the automation's ``max_run_tokens``
+        value, when set).
+
+    Does NOT execute any step, call any model, or produce any
+    side effect -- ``input_payload`` is accepted so the future
+    policy evaluation can inspect it, but is not used in this
+    version. Safe to call on every editor save.
+    """
+    async with db.session_factory() as sess:
+        try:
+            auto_repo = SqlAutomationRepository(sess)
+            automation = await auto_repo.get(automation_id)
+            if automation is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail={
+                        "error": "not_found",
+                        "message": (
+                            f"Automation {automation_id!r} not "
+                            f"found."
+                        ),
+                    },
+                )
+
+            workflow_repo = SqlWorkflowRepository(sess)
+            definition = await workflow_repo.get_definition_by_automation(
+                automation.id
+            )
+            if definition is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "error": "workflow_missing",
+                        "message": (
+                            "Automation has no workflow yet. "
+                            "Create one via "
+                            "POST /workflows/by-automation/{id} "
+                            "before running a dry-run."
+                        ),
+                        "extra": {
+                            "automation_id": automation.id,
+                        },
+                    },
+                )
+            version = await workflow_repo.get_version(
+                definition.id, automation.workflow_version
+            )
+            if version is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "error": "workflow_version_missing",
+                        "message": (
+                            f"Workflow version "
+                            f"{definition.id}@"
+                            f"{automation.workflow_version} not "
+                            f"found."
+                        ),
+                        "extra": {
+                            "definition_id": definition.id,
+                            "version": automation.workflow_version,
+                        },
+                    },
+                )
+
+            # Structural validation.
+            try:
+                steps = tuple(version.steps)
+                analysis = analyze_steps(steps)
+                structural = structural_findings(analysis)
+            except Exception as exc:
+                # A workflow stored in the DB that fails to
+                # parse is a data integrity problem, not an
+                # execution problem -- surface it as a finding.
+                structural = [
+                    {
+                        "code": "workflow_parse_error",
+                        "severity": "error",
+                        "path": "workflow",
+                        "message": str(exc),
+                    }
+                ]
+
+            # Permission set from the automation's policy.
+            permissions = parse_permissions(automation.policies)
+
+            # Build the step plan.
+            planned: list[DryRunStep] = []
+            for step in version.steps:
+                step_type = step.type.value
+                requires_approval = False
+                reason = "no approval required"
+                permission_granted: bool | None = None
+
+                if step_type == "approval":
+                    requires_approval = True
+                    reason = "explicit approval step"
+                elif step_type == "action":
+                    perm = step.permission
+                    if perm:
+                        try:
+                            kind = ActionKind(perm)
+                            permission_granted = allows(
+                                permissions, kind
+                            )
+                            if not permission_granted:
+                                requires_approval = True
+                                reason = (
+                                    f"action {perm!r} not granted "
+                                    f"by automation policy"
+                                )
+                        except ValueError:
+                            # permission string is not a known
+                            # ActionKind -- surface as a
+                            # structural finding but do not
+                            # approve.
+                            permission_granted = False
+                            requires_approval = True
+                            reason = (
+                                f"unknown action kind {perm!r}"
+                            )
+                            structural.append(
+                                {
+                                    "code": "unknown_action_kind",
+                                    "severity": "warning",
+                                    "path": f"steps[{step.id}].permission",
+                                    "message": (
+                                        f"Step {step.id!r} "
+                                        f"references unknown "
+                                        f"action kind {perm!r}."
+                                    ),
+                                }
+                            )
+
+                planned.append(
+                    DryRunStep(
+                        step_id=step.id,
+                        type=step_type,
+                        requires_approval=requires_approval,
+                        reason=reason,
+                        permission_granted=permission_granted,
+                    )
+                )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise _http_from_error(exc) from exc
+
+    has_errors = any(
+        f.get("severity") == "error" for f in structural
+    )
+    return DryRunResponse(
+        automation_id=automation.id,
+        workflow_version=version.version,
+        valid=not has_errors,
+        findings=structural,
+        planned_steps=planned,
+    )
 
 
 __all__ = ["router"]

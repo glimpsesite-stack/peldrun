@@ -165,6 +165,36 @@ async def create_automation(
     repo = SqlAutomationRepository(session)
     await repo.add(automation)
 
+    # Best-effort subscription sync: materialize any event
+    # triggers into ``event_subscriptions`` rows so the inbox
+    # worker can dispatch inbound events to this automation.
+    # Failure is logged, not raised -- the automation is already
+    # committed and remains usable via manual/schedule triggers.
+    # The operator can recover via the manual re-sync endpoint.
+    try:
+        from omweb.automation.connectors.subscriptions import (
+            SubscriptionManager,
+        )
+        sync_result = await SubscriptionManager(
+            session
+        ).sync_for_automation(automation, now_iso=now_iso)
+        logger.info(
+            "automation.created.subscriptions",
+            extra={
+                "automation_id": automation.id,
+                "created": sync_result.created,
+                "removed": sync_result.removed,
+            },
+        )
+    except Exception as exc:
+        logger.warning(
+            "automation.created.subscriptions_failed",
+            extra={
+                "automation_id": automation.id,
+                "error": str(exc),
+            },
+        )
+
     logger.info(
         "automation.created",
         extra={
