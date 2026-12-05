@@ -255,6 +255,67 @@ class EventIntakePort(Protocol):
         """
         ...
 
+    async def list_events(
+        self,
+        *,
+        status: str | None = None,
+        connection_id: str | None = None,
+        event_type: str | None = None,
+        limit: int = 50,
+    ) -> list[InboxEvent]:
+        """Return inbox events, newest first.
+
+        All filters are optional; ``None`` means "do not filter on
+        this field". Read-only -- used by the operator API
+        (``GET /v1/events``) and by the replay flow to locate a
+        dead event.
+
+        Ordering is ``created_at DESC, id DESC`` so the newest
+        event is always first; ``id`` breaks ties for events
+        inserted within the same second.
+        """
+        ...
+
+    async def requeue(
+        self,
+        *,
+        event_id: str,
+        now_iso: str,
+        reset_attempts: bool = True,
+    ) -> InboxEvent:
+        """Return a non-processing event to ``pending`` (replay).
+
+        This is the ONLY legitimate way to move an event
+        *backwards* in its state machine. It exists because the
+        plan requires an explicit replay path (Phase 11 "Event
+        Replay"): a poison event whose subscription was fixed, or
+        a dead event whose connector was offline, must be
+        re-dispatchable without editing the database by hand.
+
+        Contract:
+
+          * ``processing`` events are rejected (ConcurrencyError)
+            -- a worker holds the lease, and requeueing would
+            produce two concurrent dispatches.
+          * ``pending`` events are a no-op (returns the row).
+          * ``done`` / ``dead`` events become ``pending`` again,
+            with ``lease_*`` and ``error`` cleared. When
+            ``reset_attempts`` is True the ``attempt`` counter
+            restarts at 0 so the retry budget is fresh.
+
+        Idempotency is preserved on the RUN side, not here:
+        re-dispatching a ``done`` event reuses the runs created by
+        the first dispatch (``run_key(automation_id, event_id)``),
+        so replaying by requeue never duplicates a run. Use the
+        replay use case's ``rerun`` mode when a NEW run is
+        genuinely wanted.
+
+        Raises:
+            NotFoundError: when the event does not exist.
+            ConcurrencyError: when the event is currently leased.
+        """
+        ...
+
 
 __all__ = [
     "EventIntakePort",

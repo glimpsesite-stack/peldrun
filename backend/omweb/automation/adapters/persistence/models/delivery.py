@@ -67,10 +67,20 @@ class OutboxModel(Base, IdMixin, TimestampMixin):
 
     __tablename__ = "outbox"
 
-    run_id: Mapped[str] = mapped_column(
+    # Exactly one of run_id / case_id identifies the origin of the
+    # delivery. The XOR is enforced by
+    # ``application/delivery/enqueue.py``: run-scoped items come from
+    # a workflow step, case-scoped items from a manual operator reply
+    # (Phase 13).
+    run_id: Mapped[str | None] = mapped_column(
         UUID_STR,
         ForeignKey("runs.id", ondelete="CASCADE"),
-        nullable=False,
+        nullable=True,
+    )
+    case_id: Mapped[str | None] = mapped_column(
+        UUID_STR,
+        ForeignKey("cases.id", ondelete="CASCADE"),
+        nullable=True,
     )
     connection_id: Mapped[str] = mapped_column(
         UUID_STR,
@@ -131,6 +141,7 @@ class OutboxModel(Base, IdMixin, TimestampMixin):
         ),
         Index("ix_outbox_connection", "connection_id"),
         Index("ix_outbox_run_id", "run_id"),
+        Index("ix_outbox_case_id", "case_id"),
     )
 
 

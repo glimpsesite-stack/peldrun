@@ -71,7 +71,12 @@ class OutboxItem:
     """
 
     id: str
-    run_id: str
+    #: Run-scoped deliveries set ``run_id``; manual operator replies
+    #: (Phase 13) set ``case_id`` instead. Exactly one is non-None --
+    #: the invariant is enforced by
+    #: ``application/delivery/enqueue.py``, not by the schema, so a
+    #: future third origin does not need a migration.
+    run_id: str | None
     connection_id: str
     channel_kind: str
     payload_json: str
@@ -82,6 +87,7 @@ class OutboxItem:
     max_attempts: int
     created_at: str
     updated_at: str
+    case_id: str | None = None
     lease_owner: str | None = None
     lease_expires_at: str | None = None
     last_error_json: str | None = None
@@ -223,3 +229,78 @@ class DeliveryPort(Protocol):
         crashed worker cannot stall the queue.
         """
         ...
+
+    async def find_uncertain(
+        self, *, limit: int = 50
+    ) -> list["OutboxItem"]:
+        """Return ``uncertain`` items, oldest first (reconciliation).
+
+        ``uncertain`` is terminal by design: the send may or may not
+        have reached the channel, and only an external check can
+        decide. This read is the entry point for that check
+        (plan §35 "Reconciliation").
+
+        Ordering is ``created_at ASC`` -- the oldest unresolved
+        delivery is the one most likely to have a customer waiting
+        on it, and reconciliation is a manual queue, so FIFO is the
+        fair order.
+        """
+        ...
+
+    async def resolve_uncertain(
+        self,
+        *,
+        item_id: str,
+        resolution: str,
+        now_iso: str,
+        receipt_id: str | None = None,
+        reason: str | None = None,
+        available_at: str | None = None,
+        reset_attempts: bool = True,
+    ) -> "OutboxItem":
+        """Resolve an ``uncertain`` (or ``dead``) item by hand.
+
+        Args:
+            item_id: The outbox row to resolve.
+            resolution: ``"sent"`` | ``"retry"`` | ``"dead"``.
+
+                * ``sent`` -- the operator confirmed the message
+                  reached the channel. Requires ``receipt_id``
+                  (the channel's message id) so provenance is
+                  restored; the row moves to ``sent``.
+                * ``retry`` -- the operator confirmed it did NOT
+                  reach the channel and wants it sent again. The
+                  row returns to ``pending`` at ``available_at``.
+                * ``dead`` -- abandon it. The row stays terminal,
+                  with ``reason`` recorded in ``last_error_json``.
+
+            now_iso: ISO 8601 UTC timestamp.
+            receipt_id: External message id (``sent`` only).
+            reason: Free-form operator note -- required for
+                ``dead``, optional otherwise. Recorded in the row's
+                ``last_error_json`` under ``reconcile_reason`` so
+                the audit trail explains why a human overwrote the
+                worker's verdict.
+            available_at: When a ``retry`` becomes leaseable
+                (defaults to ``now_iso``).
+            reset_attempts: ``retry`` only -- restart the attempt
+                counter so the retry budget is not already spent.
+
+        Raises:
+            NotFoundError: no such item.
+            ValidationError: unknown resolution, or missing
+                ``receipt_id`` / ``reason`` where required.
+            ConcurrencyError: the item is not in a reconcilable
+                state (a worker re-claimed it, for instance).
+        """
+        ...
+
+
+__all__ = [
+    "DeliveryPort",
+    "OutboxDuplicateError",
+    "OutboxItem",
+    "OutboxLeaseLostError",
+    "OutboxNotFoundError",
+    "OutboxStatus",
+]

@@ -51,7 +51,8 @@ from omweb.automation.shared.ids import new_id
 
 async def enqueue_delivery(
     *,
-    run_id: str,
+    run_id: str | None = None,
+    case_id: str | None = None,
     connection_id: str,
     channel_kind: str,
     payload: dict[str, Any],
@@ -66,13 +67,33 @@ async def enqueue_delivery(
     Idempotent: if ``idempotency_key`` already exists, the
     existing item is returned and no new row is created.
 
+    Ownership (Phase 13): exactly ONE of ``run_id`` / ``case_id``
+    must be supplied.
+
+      * ``run_id`` -- the delivery belongs to a workflow run (an
+        ACTION step, an AI step's outbound message).
+      * ``case_id`` -- the delivery is a manual operator reply on a
+        support case, which has no run behind it.
+
+    Both at once is rejected because it makes provenance ambiguous;
+    neither is rejected because an outbox row with no owner cannot
+    be traced, retried, or cascaded on delete.
+
     Raises:
-        ValidationError: on empty required fields or invalid
-            ``max_attempts``.
+        ValidationError: on empty required fields, both/neither
+            owner supplied, or invalid ``max_attempts``.
     """
     # ---- Structural validation --------------------------------
-    if not run_id or not run_id.strip():
-        raise ValidationError("run_id must be non-empty.")
+    has_run = bool(run_id and run_id.strip())
+    has_case = bool(case_id and case_id.strip())
+    if has_run == has_case:
+        raise ValidationError(
+            "Supply exactly one of run_id or case_id.",
+            extra={
+                "run_id": run_id,
+                "case_id": case_id,
+            },
+        )
     if not connection_id or not connection_id.strip():
         raise ValidationError(
             "connection_id must be non-empty."
@@ -106,7 +127,7 @@ async def enqueue_delivery(
     # ---- Build item ------------------------------------------
     item = OutboxItem(
         id=new_id(),
-        run_id=run_id,
+        run_id=run_id.strip() if has_run else None,
         connection_id=connection_id,
         channel_kind=channel_kind,
         payload_json=json.dumps(
@@ -122,6 +143,7 @@ async def enqueue_delivery(
         max_attempts=max_attempts,
         created_at=now_iso,
         updated_at=now_iso,
+        case_id=case_id.strip() if has_case else None,
     )
 
     # ---- Insert (race-safe) ----------------------------------

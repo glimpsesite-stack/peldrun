@@ -1,0 +1,414 @@
+# backend/omweb/automation/application/support/reply.py
+
+"""Use case: send a reply on a case through the transactional outbox.
+
+The send path is deliberately indirect:
+
+    operator approves draft
+        -> promote CaseMessage(DRAFT) to CaseMessage(OUTBOUND)
+        -> enqueue one outbox item
+        -> outbox worker performs the channel call
+
+The API never talks to a channel adapter directly. That is the
+whole point of the outbox: a crash between "operator clicked send"
+and "Telegram accepted the message" must be recoverable, and the
+run/case records must not claim a delivery that never happened.
+
+Delivery state on the message
+-----------------------------
+
+``case_messages.external_message_id`` normally holds the channel's
+message id. At promotion time that id does not exist yet, so the
+outbox item's id is stored instead and ``delivery_status`` is set
+to ``queued``. Consequences:
+
+  * The outbox item is the join key between the case message and
+    the delivery row -- an operator can go from the case timeline
+    to the exact delivery attempt.
+  * The value is explicitly NOT a channel id until a receipt
+    reconciler (Phase 14) replaces it with
+    ``outbox.external_message_id`` after a successful send.
+
+This is recorded here, in code, because it is the kind of detail
+that looks like a bug six months later otherwise.
+
+Idempotency
+-----------
+
+The outbox idempotency key is ``case_reply:{message_id}``. Replaying
+the HTTP request (double click, retried fetch) therefore produces
+one delivery, not two -- ``enqueue_delivery`` returns the existing
+item. The message promotion is guarded the same way: only a DRAFT
+whose parent case matches can be promoted.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from omweb.automation.adapters.persistence.repositories.outbox_repo import (
+    SqlOutboxRepository,
+)
+from omweb.automation.adapters.persistence.repositories.support_repo import (
+    SqlSupportRepository,
+)
+from omweb.automation.application.delivery.enqueue import (
+    enqueue_delivery,
+)
+from omweb.automation.domain.automation.status import (
+    CaseStatus,
+    MessageDirection,
+)
+from omweb.automation.domain.support.case import Case
+from omweb.automation.domain.support.contact import Contact
+from omweb.automation.domain.support.lifecycle import (
+    ALLOWED_CASE_TRANSITIONS,
+)
+from omweb.automation.domain.support.message import (
+    CaseMessage,
+    new_outbound_message,
+)
+from omweb.automation.ports.delivery import OutboxItem
+from omweb.automation.shared.errors import (
+    NotFoundError,
+    ValidationError,
+)
+from omweb.automation.shared.logging import get_logger
+
+
+logger = get_logger(__name__)
+
+
+#: ``delivery_status`` written on a message whose send is queued.
+QUEUED_STATUS = "queued"
+
+
+@dataclass(frozen=True, slots=True)
+class ReplyResult:
+    """Outcome of ``send_case_reply``.
+
+    Attributes:
+        case: The case after the reply (status may have moved to
+            ``WAITING_CUSTOMER``).
+        message: The outbound ``case_messages`` row.
+        outbox_item: The queued delivery.
+        message_was_draft: True when a draft was promoted rather
+            than a new message created.
+    """
+
+    case: Case
+    message: CaseMessage
+    outbox_item: OutboxItem
+    message_was_draft: bool
+
+
+async def send_case_reply(
+    *,
+    session: AsyncSession,
+    case_id: str,
+    sender: str,
+    now_iso: str,
+    reply_key: str,
+    draft_message_id: str | None = None,
+    content_text: str | None = None,
+    subject: str | None = None,
+    mark_waiting_customer: bool = True,
+) -> ReplyResult:
+    """Queue an outbound reply for one case.
+
+    Supply EITHER ``draft_message_id`` (approve an existing draft)
+    OR ``content_text`` (write a fresh reply). Both together is
+    rejected: silently preferring one would make the other's edits
+    disappear.
+
+    Args:
+        session: Open ``AsyncSession``. Caller commits.
+        case_id: Target case.
+        sender: The human/automation sending the reply.
+        now_iso: ISO 8601 UTC timestamp.
+        reply_key: Caller-supplied idempotency token (the API passes
+            the request's ``Idempotency-Key`` header, or a UUID it
+            generates once per click). Two calls with the same key
+            produce ONE delivery -- this is what makes a double
+            click harmless.
+        draft_message_id: Draft to promote.
+        content_text: Text of a new outbound message.
+        subject: Email subject. Ignored on other channels; defaults
+            to a reply-prefixed case subject when omitted.
+        mark_waiting_customer: Move the case to
+            ``WAITING_CUSTOMER`` after replying (default). Turn off
+            when the reply is a closing note on a resolved case.
+
+    Returns:
+        ``ReplyResult``.
+
+    Raises:
+        ValidationError: neither input supplied, both supplied,
+            empty text/key, or the message/case combination is
+            invalid (draft belongs to another case, case is
+            ``CLOSED``, contact has no identity on the channel).
+        NotFoundError: case, contact or draft does not exist.
+    """
+    if bool(draft_message_id) == bool(content_text):
+        raise ValidationError(
+            "Supply exactly one of draft_message_id or content_text.",
+            extra={
+                "draft_message_id": draft_message_id,
+                "has_content_text": bool(content_text),
+            },
+        )
+    if not sender or not sender.strip():
+        raise ValidationError("sender must be non-empty.")
+    if not reply_key or not reply_key.strip():
+        raise ValidationError("reply_key must be non-empty.")
+
+    repo = SqlSupportRepository(session)
+    outbox = SqlOutboxRepository(session)
+
+    case = await repo.get_case(case_id)
+    if case is None:
+        raise NotFoundError(
+            f"Case {case_id!r} not found.",
+            extra={"case_id": case_id},
+        )
+    if case.status is CaseStatus.CLOSED:
+        raise ValidationError(
+            "Case is closed; reopen it before replying.",
+            extra={"case_id": case.id, "status": case.status.value},
+        )
+
+    contact = await repo.get_contact(case.contact_id)
+    if contact is None:
+        raise NotFoundError(
+            f"Contact {case.contact_id!r} for case {case.id!r} "
+            f"not found.",
+            extra={"contact_id": case.contact_id},
+        )
+
+    draft: CaseMessage | None = None
+    if draft_message_id is not None:
+        draft = await repo.get_message(draft_message_id)
+        if draft is None:
+            raise NotFoundError(
+                f"Message {draft_message_id!r} not found.",
+                extra={"message_id": draft_message_id},
+            )
+        if draft.case_id != case.id:
+            raise ValidationError(
+                "Draft belongs to a different case.",
+                extra={
+                    "message_id": draft.id,
+                    "draft_case_id": draft.case_id,
+                    "case_id": case.id,
+                },
+            )
+        if draft.direction is not MessageDirection.DRAFT:
+            raise ValidationError(
+                "Only DRAFT messages can be promoted.",
+                extra={
+                    "message_id": draft.id,
+                    "direction": draft.direction.value,
+                },
+            )
+        body = draft.content_text
+        channel = draft.channel
+    else:
+        body = (content_text or "").strip()
+        if not body:
+            raise ValidationError("content_text must be non-empty.")
+        channel = await _resolve_case_channel(
+            repo=repo, case=case, contact=contact
+        )
+
+    recipient = _resolve_recipient(contact=contact, channel=channel)
+
+    payload = _build_payload(
+        channel=channel,
+        recipient=recipient,
+        body=body,
+        subject=subject or _default_subject(case),
+    )
+
+    # Enqueue first: if the outbox insert fails, nothing has been
+    # promoted and the draft stays reviewable.
+    outbox_item = await enqueue_delivery(
+        case_id=case.id,
+        connection_id=case.connection_id,
+        channel_kind=channel,
+        payload=payload,
+        idempotency_key=f"case_reply:{case.id}:{reply_key.strip()}",
+        delivery_port=outbox,
+        now_iso=now_iso,
+    )
+
+    if draft is not None:
+        message = draft.promote_draft_to_outbound(
+            external_message_id=outbox_item.id,
+            now_iso=now_iso,
+            delivery_status=QUEUED_STATUS,
+        )
+        await repo.update_message(message)
+        was_draft = True
+    else:
+        message = new_outbound_message(
+            case_id=case.id,
+            channel=channel,
+            sender=sender.strip(),
+            content_text=body,
+            now_iso=now_iso,
+            external_message_id=outbox_item.id,
+            delivery_status=QUEUED_STATUS,
+        )
+        await repo.add_message(message)
+        was_draft = False
+
+    updated_case = case
+    if mark_waiting_customer and _can_transition(
+        case, CaseStatus.WAITING_CUSTOMER
+    ):
+        updated_case = case.with_status(
+            CaseStatus.WAITING_CUSTOMER, now_iso=now_iso
+        )
+        await repo.update_case(updated_case)
+
+    logger.info(
+        "support.reply_queued",
+        extra={
+            "case_id": case.id,
+            "message_id": message.id,
+            "outbox_item_id": outbox_item.id,
+            "channel": channel,
+            "promoted_draft": was_draft,
+        },
+    )
+
+    return ReplyResult(
+        case=updated_case,
+        message=message,
+        outbox_item=outbox_item,
+        message_was_draft=was_draft,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Routing helpers
+# ---------------------------------------------------------------------------
+
+
+def _resolve_recipient(
+    *, contact: Contact, channel: str
+) -> str:
+    """Return the contact identity value for ``channel``.
+
+    A contact with no active identity on the case's channel cannot
+    be replied to -- that is a data problem the operator must fix
+    (add the identity), not something to paper over with a guessed
+    address.
+    """
+    for identity in contact.identities:
+        if identity.disabled:
+            continue
+        if identity.kind == channel:
+            return identity.value
+
+    raise ValidationError(
+        f"Contact has no active {channel!r} identity to reply to.",
+        extra={
+            "contact_id": contact.id,
+            "channel": channel,
+            "available_kinds": sorted(
+                {i.kind for i in contact.identities}
+            ),
+        },
+    )
+
+
+async def _resolve_case_channel(
+    *,
+    repo: SqlSupportRepository,
+    case: Case,
+    contact: Contact,
+) -> str:
+    """Infer the channel for a reply written directly (no draft).
+
+    Order of preference:
+
+      1. The channel of the newest message on the case -- it is the
+         channel the customer actually used, so a reply lands where
+         they are looking.
+      2. The only active identity kind on the contact -- unambiguous
+         when the contact is reachable on exactly one channel.
+      3. Otherwise the reply needs an explicit draft/channel: raise,
+         because guessing between two channels risks answering on a
+         channel the customer abandoned.
+    """
+    messages = await repo.list_messages_for_case(case.id)
+    for message in reversed(messages):
+        if message.channel and message.channel != "system":
+            return message.channel
+
+    kinds = {
+        identity.kind
+        for identity in contact.identities
+        if not identity.disabled
+    }
+    if len(kinds) == 1:
+        return next(iter(kinds))
+
+    raise ValidationError(
+        "Cannot determine the reply channel for this case.",
+        extra={
+            "case_id": case.id,
+            "contact_id": contact.id,
+            "available_kinds": sorted(kinds),
+        },
+    )
+
+
+def _build_payload(
+    *,
+    channel: str,
+    recipient: str,
+    body: str,
+    subject: str | None,
+) -> dict[str, Any]:
+    """Build the channel-specific send payload.
+
+    Shapes mirror the bundled channel adapters' validators
+    (``adapters/channels/telegram.py`` and ``email.py``). An
+    unknown channel gets a generic ``text`` payload -- a bundled
+    connector added later can read what it needs from ``payload``
+    without this module changing.
+    """
+    if channel == "telegram":
+        return {"chat_id": recipient, "text": body}
+    if channel == "email":
+        return {
+            "to": [recipient],
+            "subject": subject or "Reply from support",
+            "body": body,
+        }
+    return {"to": recipient, "text": body, "subject": subject}
+
+
+def _default_subject(case: Case) -> str:
+    """Reply subject derived from the case subject."""
+    base = (case.subject or "your request").strip()
+    return base if base.lower().startswith("re:") else f"Re: {base}"
+
+
+def _can_transition(case: Case, target: CaseStatus) -> bool:
+    """True when ``lifecycle.py`` allows ``case.status -> target``."""
+    return target in ALLOWED_CASE_TRANSITIONS.get(
+        case.status, frozenset()
+    )
+
+
+__all__ = [
+    "QUEUED_STATUS",
+    "ReplyResult",
+    "send_case_reply",
+]
