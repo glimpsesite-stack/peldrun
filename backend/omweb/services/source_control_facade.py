@@ -1739,55 +1739,102 @@ class SourceControlFacade:
             # fallback below is the authoritative path.
             pass
 
-        # Fallback: list and filter.
+        # Fallback: list and filter, PAGINATED.
         #
-        # Use `page_size=30`, matching what the working
-        # `GET /repositories` endpoint uses. Some adapter versions
-        # validate `page_size` strictly and reject `page_size=100`
-        # with a `ValidationError` that the previous `except
-        # Exception: pass` swallowed silently — leaving `listing`
-        # empty and producing a misleading "could not be resolved"
-        # 404 even when the repository was right there in the
-        # default listing.
+        # Bug fix (numeric-ID resolution):
         #
-        # The exception is logged at WARNING (not DEBUG) so that a
-        # future occurrence is visible in the server log instead of
-        # silently degrading the endpoint.
-        try:
-            listing = await adapter.list_repositories(
-                page=1, page_size=30, token=token
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "list_repositories fallback for '%s' failed: %s: %s",
-                repository_id,
-                type(exc).__name__,
-                exc,
-            )
-            listing = ()
+        # The previous implementation checked only page 1 of the
+        # repository listing (`page_size=30`). This was sufficient
+        # for the FIRST resolution of a repository by slug or bare
+        # name — the adapter can resolve those without pagination
+        # because they match server-side filters.
+        #
+        # It was NOT sufficient for the SECOND call, which the
+        # frontend issues with the numeric GitHub repository ID
+        # that the FIRST response exposed. Numeric IDs are
+        # server-side exact matches that appear anywhere in the
+        # account's repository list, so a repository that lives on
+        # page 2 or later (very common once the account has more
+        # than 30 repositories) could never be resolved by ID.
+        # The symptom is a hard `NOT_FOUND` on every subsequent
+        # operation against a repository that the user just
+        # selected from the list one screen earlier.
+        #
+        # The corrected logic:
+        #
+        #   1. Walk pages until either a match is found, an empty
+        #      page is returned (the standard end-of-list signal),
+        #      or a page returns fewer than `_PAGE_SIZE` items
+        #      (also end-of-list).
+        #
+        #   2. On each page, try three match strategies in order
+        #      of precision:
+        #
+        #        a. Exact numeric/string ID.
+        #        b. Full slug (`owner/repo`).
+        #        c. Bare name (last resort — ambiguous on shared
+        #           accounts, kept for backward compatibility with
+        #           callers that pass a bare name on purpose).
+        #
+        #   3. Bound the walk at `_MAX_PAGES` (20 pages, 600
+        #      repositories) to protect against unbounded loops
+        #      on very large accounts. A caller with more
+        #      repositories than that should pass `owner/repo` to
+        #      hit the exact-ID path without pagination.
+        _MAX_PAGES = 20
+        _PAGE_SIZE = 30
 
-        # Try exact match on the stable ID first, then on the full
-        # name (owner/repo), then on the bare name. The order matters:
-        # `owner/repo` is unambiguous; the bare name is only used as
-        # a last resort because it can be ambiguous on a shared
-        # account. This is what allows a caller to pass `mtaman`
-        # (bare name) and receive `mtaman/mtaman` when that is the
-        # only repository with that name.
-        for candidate in listing:
-            if not isinstance(candidate, RepositoryRef):
-                continue
-            if candidate.repository_id == normalized_id:
-                return candidate
-        for candidate in listing:
-            if not isinstance(candidate, RepositoryRef):
-                continue
-            if f"{candidate.namespace}/{candidate.name}" == normalized_id:
-                return candidate
-        for candidate in listing:
-            if not isinstance(candidate, RepositoryRef):
-                continue
-            if candidate.name == normalized_id:
-                return candidate
+        for page_num in range(1, _MAX_PAGES + 1):
+            try:
+                page = await adapter.list_repositories(
+                    page=page_num,
+                    page_size=_PAGE_SIZE,
+                    token=token,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "_resolve_repo: list_repositories(page=%d) "
+                    "failed for '%s': %s: %s",
+                    page_num,
+                    repository_id,
+                    type(exc).__name__,
+                    exc,
+                )
+                break
+
+            page_list = list(page) if page else []
+            if not page_list:
+                # Empty page means "no more repositories".
+                break
+
+            # (a) Exact numeric/string ID.
+            for candidate in page_list:
+                if not isinstance(candidate, RepositoryRef):
+                    continue
+                if candidate.repository_id == normalized_id:
+                    return candidate
+
+            # (b) Full slug (`owner/repo`).
+            for candidate in page_list:
+                if not isinstance(candidate, RepositoryRef):
+                    continue
+                if (
+                    f"{candidate.namespace}/{candidate.name}"
+                    == normalized_id
+                ):
+                    return candidate
+
+            # (c) Bare name (last resort).
+            for candidate in page_list:
+                if not isinstance(candidate, RepositoryRef):
+                    continue
+                if candidate.name == normalized_id:
+                    return candidate
+
+            # A page shorter than `_PAGE_SIZE` means we have
+            # reached the last page.
+            if len(page_list) < _PAGE_SIZE:
+                break
 
         raise NotFoundError(
             f"Repository '{repository_id}' could not be resolved for "
@@ -3091,40 +3138,56 @@ class SourceControlFacade:
             )
             return None
 
-    def _list_workspace_refs_in_container(
+    async def _list_workspace_refs_in_container(
         self, container: Path
     ) -> list[Any]:
         """
         Enumerate every Git workspace inside a container directory.
 
-        The container is the same one `_resolve_workspace_base_dir`
-        returns for a chat: `<project>/workspace/` for project
-        chats, `<chat>/files/` for standalone chats, or the
-        project's external workspace path. Inside it, each direct
-        subfolder that carries a `.git` directory (or a `.git`
-        file, for Git worktrees) and a valid
-        `.peldrun/workspace.json` marker is treated as one
-        workspace.
+        Three discovery phases, in order:
 
-        A workspace is only included when the manager can resolve
-        it (via `workspace_manager.get_workspace`). This filters
-        out orphan markers whose backing `.git` was removed and
-        whose workspace was already pruned from the registry by a
-        concurrent process. The manager's registry lookup also
-        transparently re-registers any marker that survived a
-        restart, which keeps the returned references' status
-        (branch / head_sha / is_clean) in sync with the on-disk
-        state.
+        Phase 1 — REGISTERED WORKSPACES.
+            Each immediate child (or the container itself, for the
+            legacy one-repo layout) that carries both a `.git`
+            directory and a `.peldrun/workspace.json` marker is
+            resolved through `workspace_manager.get_workspace`. If
+            the manager cannot resolve the ID (registry drift,
+            multi-process deployment, or a corrupt registry), the
+            marker data is used to reconstruct a `WorkspaceRef`
+            and re-register it, so the caller never sees a valid
+            on-disk workspace as "missing".
 
-        Ordering is deterministic: workspaces are sorted by
-        `created_at` ascending, so the first workspace a project
-        ever received appears first. The UI uses this ordering to
-        present a stable list across re-renders.
+        Phase 2 — AUTO-REGISTRATION OF EXISTING GIT REPOS.
+            Any immediate child (or the container itself) that
+            carries a `.git` directory but NO marker is treated
+            as an existing repository the user created before
+            PELDRUN (the common case for external projects whose
+            `workspace_path` points at a live working tree). It is
+            auto-registered with a deterministic workspace_id
+            derived from the absolute path, a marker file is
+            written, and the resulting `WorkspaceRef` is returned.
+            Users can opt out per-repo by creating
+            `<repo>/.peldrun/IGNORE`.
+
+        Phase 3 — FILTER AND SORT.
+            Duplicates are dropped by workspace_id, and the final
+            list is sorted by `created_at` ascending so the UI
+            receives a stable ordering across re-renders.
+
+        Encoding note:
+            Markers are read with `utf-8-sig`. Some editors (and
+            Windows PowerShell 5.1's `Set-Content -Encoding UTF8`)
+            prepend a UTF-8 BOM; reading with plain `utf-8` raises
+            `JSONDecodeError`, which previously caused the marker
+            to be silently skipped. `workspace.py::_read_workspace_marker`
+            already uses `utf-8-sig` for the same reason; this
+            method now matches that behavior.
         """
         results: list[Any] = []
         if not container.exists() or not container.is_dir():
             return results
 
+        # ---- Phase 1: registered workspaces -----------------------
         candidate_dirs: list[Path] = []
         try:
             for child in container.iterdir():
@@ -3132,21 +3195,22 @@ class SourceControlFacade:
                     continue
                 if child.name.startswith("."):
                     continue
-                git_path = child / ".git"
-                if not git_path.exists():
+                if not (child / ".git").exists():
                     continue
                 if not (
                     child / ".peldrun" / "workspace.json"
                 ).exists():
                     continue
                 candidate_dirs.append(child)
-        except OSError:
+        except OSError as exc:
+            logger.warning(
+                "_list_workspace_refs_in_container: could not "
+                "iterate container %r: %s",
+                str(container),
+                type(exc).__name__,
+            )
             return results
 
-        # Also honor the legacy layout: the container itself is a
-        # workspace whose `.git` sits directly under it. This is
-        # rare after the subfolder change, but old installations
-        # that never migrated must not be silently ignored.
         legacy_git = container / ".git"
         legacy_marker = container / ".peldrun" / "workspace.json"
         if legacy_git.exists() and legacy_marker.exists():
@@ -3158,14 +3222,31 @@ class SourceControlFacade:
                 marker_data = _json.loads(
                     (
                         candidate / ".peldrun" / "workspace.json"
-                    ).read_text(encoding="utf-8")
+                    ).read_text(encoding="utf-8-sig")
                 )
-            except (OSError, _json.JSONDecodeError):
+            except (OSError, _json.JSONDecodeError) as exc:
+                logger.warning(
+                    "_list_workspace_refs_in_container: could not "
+                    "parse marker at %r: %s: %s",
+                    str(candidate),
+                    type(exc).__name__,
+                    exc,
+                )
                 continue
             if not isinstance(marker_data, dict):
+                logger.warning(
+                    "_list_workspace_refs_in_container: marker at "
+                    "%r is not a JSON object; skipping.",
+                    str(candidate),
+                )
                 continue
             ws_id = marker_data.get("workspace_id")
             if not isinstance(ws_id, str) or not ws_id:
+                logger.warning(
+                    "_list_workspace_refs_in_container: marker at "
+                    "%r has no 'workspace_id' field; skipping.",
+                    str(candidate),
+                )
                 continue
             try:
                 ws_ref = self.workspace_manager.get_workspace(ws_id)
@@ -3176,13 +3257,105 @@ class SourceControlFacade:
                     ws_id,
                     type(exc).__name__,
                 )
-                continue
+                ws_ref = None
+
+            if ws_ref is None:
+                # Fallback: reconstruct the WorkspaceRef from the
+                # marker data and re-register it so this and every
+                # subsequent call sees the same state. The marker
+                # file on disk is authoritative for workspaces that
+                # survive a restart or were created by another
+                # process.
+                try:
+                    recovered = (
+                        self.workspace_manager._deserialize_workspace(
+                            marker_data
+                        )
+                    )
+                except Exception:  # noqa: BLE001
+                    recovered = None
+
+                if recovered is not None:
+                    try:
+                        recovered = replace(
+                            recovered,
+                            workspace_path=str(candidate.resolve()),
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        self.workspace_manager.register_workspace(
+                            recovered
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                    ws_ref = recovered
+                    logger.info(
+                        "_list_workspace_refs_in_container: "
+                        "recovered workspace %r from marker at %r "
+                        "(workspace_manager.get_workspace returned "
+                        "None).",
+                        ws_id,
+                        str(candidate),
+                    )
+
             if ws_ref is not None:
                 results.append(ws_ref)
+            else:
+                logger.warning(
+                    "_list_workspace_refs_in_container: workspace "
+                    "%r present in marker at %r but could not be "
+                    "resolved or reconstructed.",
+                    ws_id,
+                    str(candidate),
+                )
 
-        # De-duplicate: a legacy workspace would otherwise appear
-        # twice when the container itself is also caught by the
-        # child loop (defensive; the child loop skips dot-dirs).
+        # ---- Phase 2: auto-register existing git repos -----------
+        #
+        # Any direct child (or the container itself) that has a
+        # `.git` directory but NO `.peldrun/workspace.json` marker
+        # is treated as an existing repository the user created
+        # outside of PELDRUN. This is the normal state for an
+        # external project whose `workspace_path` points at a live
+        # working tree: the user chose that directory because it
+        # already contained their repository, and expects the
+        # source-control panel to operate on it. Without
+        # auto-registration such a repository is invisible to
+        # every source-control endpoint, and the UI loops forever
+        # on an empty list.
+        auto_candidates: list[Path] = []
+        if (container / ".git").exists() and not (
+            container / ".peldrun" / "workspace.json"
+        ).exists():
+            auto_candidates.append(container)
+        try:
+            for child in container.iterdir():
+                if not child.is_dir():
+                    continue
+                if child.name.startswith("."):
+                    continue
+                if not (child / ".git").exists():
+                    continue
+                if (child / ".peldrun" / "workspace.json").exists():
+                    continue  # handled in Phase 1
+                auto_candidates.append(child)
+        except OSError:
+            pass
+
+        for candidate in auto_candidates:
+            # Users can opt out per-repo with a zero-byte marker.
+            if (candidate / ".peldrun" / "IGNORE").exists():
+                logger.info(
+                    "_list_workspace_refs_in_container: skipping "
+                    "auto-registration of %r (IGNORE marker).",
+                    str(candidate),
+                )
+                continue
+            auto_ws = await self._auto_register_git_repo(candidate)
+            if auto_ws is not None:
+                results.append(auto_ws)
+
+        # ---- Phase 3: dedupe and sort ----------------------------
         seen_ids: set[str] = set()
         unique_results: list[Any] = []
         for ws in results:
@@ -3195,6 +3368,178 @@ class SourceControlFacade:
             key=lambda w: w.created_at or _utc_now()
         )
         return unique_results
+
+    async def _auto_register_git_repo(
+        self, path: Path
+    ) -> Optional[Any]:
+        """
+        Auto-register an existing Git repository as a workspace.
+
+        Called from `_list_workspace_refs_in_container` for any
+        repository that has a `.git` directory but no
+        `.peldrun/workspace.json` marker. The workspace_id is
+        derived deterministically from the absolute path, so the
+        same repository always maps to the same ID across process
+        restarts. The workspace is persisted to the registry and a
+        marker file is written, so subsequent scans take the
+        Phase 1 path and skip this method entirely.
+
+        The Git branch and HEAD SHA are read from the repository
+        itself so the returned WorkspaceRef is accurate on the
+        first call (a lazy refresh would return empty fields that
+        break the approval flow).
+
+        Returns None when registration fails (permissions, path
+        inaccessible, missing domain imports). The caller logs the
+        failure and continues.
+        """
+        import asyncio as _asyncio
+        import hashlib
+        import subprocess as _subprocess
+
+        try:
+            resolved = path.resolve()
+        except OSError:
+            return None
+
+        stable_hash = hashlib.sha256(
+            str(resolved).encode("utf-8")
+        ).hexdigest()[:16]
+        workspace_id = f"ws_auto_{stable_hash}"
+
+        # Already registered? Return it as-is.
+        try:
+            existing = self.workspace_manager.get_workspace(
+                workspace_id
+            )
+        except Exception:  # noqa: BLE001
+            existing = None
+        if existing is not None:
+            return existing
+
+        # Read Git state (non-blocking).
+        async def _git(*args: str):
+            try:
+                return await _asyncio.to_thread(
+                    _subprocess.run,
+                    ["git", *args],
+                    cwd=str(resolved),
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+            except Exception:  # noqa: BLE001
+                return None
+
+        branch_res = await _git(
+            "rev-parse", "--abbrev-ref", "HEAD"
+        )
+        branch = "main"
+        if branch_res is not None and branch_res.returncode == 0:
+            candidate_branch = branch_res.stdout.strip()
+            if candidate_branch and candidate_branch != "HEAD":
+                branch = candidate_branch
+
+        head_res = await _git("rev-parse", "HEAD")
+        head_sha = ""
+        if head_res is not None and head_res.returncode == 0:
+            candidate_sha = head_res.stdout.strip().lower()
+            if len(candidate_sha) in (40, 64) and all(
+                c in "0123456789abcdef" for c in candidate_sha
+            ):
+                head_sha = candidate_sha
+
+        remote_res = await _git("config", "--get", "remote.origin.url")
+        repository_id = resolved.name
+        if remote_res is not None and remote_res.returncode == 0:
+            url = remote_res.stdout.strip()
+            if url:
+                url = url.rstrip("/")
+                if url.endswith(".git"):
+                    url = url[:-4]
+                for sep in ("/", ":"):
+                    if sep in url:
+                        url = url.rsplit(sep, 1)[-1]
+                if url:
+                    repository_id = url
+
+        # Local import: the domain models are not imported at
+        # module scope in the facade, to keep the import graph
+        # flat. The try/except covers both package layouts.
+        try:
+            from integrations.source_control.domain.models import (
+                WorkspaceRef,
+                WorkspaceStatus,
+            )
+            from integrations.source_control.domain.enums import (
+                ProviderId,
+            )
+        except ImportError:
+            try:
+                from backend.integrations.source_control.domain.models import (  # type: ignore[no-redef]
+                    WorkspaceRef,
+                    WorkspaceStatus,
+                )
+                from backend.integrations.source_control.domain.enums import (  # type: ignore[no-redef]
+                    ProviderId,
+                )
+            except ImportError:
+                logger.warning(
+                    "_auto_register_git_repo: domain models are "
+                    "unavailable; skipping auto-registration of "
+                    "%r.",
+                    str(resolved),
+                )
+                return None
+
+        now = _utc_now()
+        try:
+            created_at = datetime.fromtimestamp(
+                resolved.stat().st_ctime, tz=timezone.utc
+            )
+        except Exception:  # noqa: BLE001
+            created_at = now
+
+        ws = WorkspaceRef(
+            workspace_id=workspace_id,
+            repository_id=repository_id,
+            provider=ProviderId.GITHUB,
+            workspace_path=str(resolved),
+            current_branch=branch,
+            base_sha=head_sha,
+            head_sha=head_sha,
+            is_worktree=False,
+            is_clean=True,
+            status=WorkspaceStatus.READY,
+            created_at=created_at,
+            updated_at=now,
+            metadata={
+                "auto_registered": True,
+                "source": "container_scan",
+            },
+        )
+
+        try:
+            self.workspace_manager.register_workspace(ws)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "_auto_register_git_repo: could not register "
+                "%r: %s",
+                str(resolved),
+                type(exc).__name__,
+            )
+            return None
+
+        logger.info(
+            "_auto_register_git_repo: registered existing git "
+            "repo at %r as workspace %r (repository_id=%r, "
+            "branch=%r).",
+            str(resolved),
+            workspace_id,
+            repository_id,
+            branch,
+        )
+        return ws
 
     async def list_workspaces_by_chat(
         self, chat_id: str
@@ -3233,7 +3578,9 @@ class SourceControlFacade:
             )
             return []
 
-        refs = self._list_workspace_refs_in_container(container)
+        refs = await self._list_workspace_refs_in_container(
+            container
+        )
         return [
             WorkspaceResponse(
                 workspace_id=ws.workspace_id,
@@ -3290,7 +3637,9 @@ class SourceControlFacade:
         if container is None:
             return []
 
-        refs = self._list_workspace_refs_in_container(container)
+        refs = await self._list_workspace_refs_in_container(
+            container
+        )
         return [
             WorkspaceResponse(
                 workspace_id=ws.workspace_id,
@@ -3597,7 +3946,14 @@ class SourceControlFacade:
             # modern layout, `<container>/` for the legacy one.
             actual_workspace_path = marker_path.parent.parent
             try:
-                raw = marker_path.read_text(encoding="utf-8")
+                # `utf-8-sig` tolerates the BOM that Windows
+                # PowerShell 5.1 (and some editors) prepend to
+                # JSON files it writes. Without it, a BOM-prefixed
+                # marker raises JSONDecodeError and the workspace
+                # is silently invisible to this endpoint — the
+                # same class of bug already documented in
+                # `workspace.py::_read_workspace_marker`.
+                raw = marker_path.read_text(encoding="utf-8-sig")
                 data = _json.loads(raw)
                 ws_id = data.get("workspace_id")
 

@@ -1,6 +1,6 @@
 // frontend/src/features/source-control/components/SourceControlPanel.tsx
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { sourceControlClient } from "../api/source-control-client";
 import { useSourceControlStore } from "../state/source-control-store";
 import { useOperation } from "../hooks/useOperation";
@@ -279,6 +279,37 @@ function BrowsePanel({ chatId }: { chatId: string | null }) {
   );
   const [reloadKey, setReloadKey] = useState(0);
 
+  // ------------------------------------------------------------------
+  // INFINITE-LOOP GUARD
+  //
+  // Records which chatId the last network fetch was performed for.
+  // The resolve effect depends on `availableWorkspaces`, so writing
+  // a new array reference into the store re-triggers the effect. On
+  // a chat with ZERO workspaces (the common case for chats in
+  // `default_project`), every iteration returns `[]`, writes a new
+  // `[]` reference, and the loop never terminates — the exact
+  // symptom users reported as "Loading workspace…" that spins
+  // forever.
+  //
+  // This ref short-circuits the fetch when the chatId has not
+  // changed since the last fetch, breaking the cycle after one
+  // iteration. A manual "Retry" still works because it bumps
+  // `reloadKey`, which resets the ref via the effect below.
+  //
+  // The store write is additionally guarded by a value comparison
+  // inside the resolve effect (see `sameAsCurrent`), so even a
+  // legitimate re-fetch that returns an unchanged list does NOT
+  // disturb the Zustand reference and cannot re-trigger the effect.
+  // ------------------------------------------------------------------
+  const fetchedChatIdRef = useRef<string | null>(null);
+
+  // Reset the fetch guard on explicit reloads so "Retry" (or the
+  // parent bumping `reloadKey` after a reconnect) actually re-runs
+  // the network fetch.
+  useEffect(() => {
+    fetchedChatIdRef.current = null;
+  }, [reloadKey]);
+
   useEffect(() => {
     let cancelled = false;
 
@@ -367,14 +398,48 @@ function BrowsePanel({ chatId }: { chatId: string | null }) {
       // Strategy 3: fetch the list from the chat and use its
       // first entry. This is the cold-start path (first mount in
       // a fresh session) where nothing is cached yet.
-      if (chatId) {
+      //
+      // TWO guards prevent the infinite-polling loop (see the
+      // `fetchedChatIdRef` docstring above):
+      //
+      //   (a) `fetchedChatIdRef.current !== chatId` ensures at
+      //       most one network fetch per chatId. Without it, a
+      //       chat with no workspaces would re-fetch on every
+      //       effect run, which happens on every store update.
+      //
+      //   (b) `sameAsCurrent` value-comparison skips the store
+      //       write when the fetch result equals what is already
+      //       in the store. This keeps the Zustand array
+      //       reference stable, so the effect's
+      //       `availableWorkspaces` dependency does NOT fire
+      //       again for a no-op update.
+      if (chatId && fetchedChatIdRef.current !== chatId) {
+        fetchedChatIdRef.current = chatId;
         try {
           const workspaces =
             await sourceControlClient.listWorkspacesByChat(chatId);
           if (cancelled) return;
-          useSourceControlStore
-            .getState()
-            .setAvailableWorkspaces(workspaces);
+
+          // Value-comparison guard — do not write a new array
+          // reference into the store when the content is
+          // identical. This is what closes the loop for chats
+          // that legitimately have zero workspaces: `[]` equals
+          // `[]`, so no store write, so no re-render, so no
+          // effect re-run.
+          const current =
+            useSourceControlStore.getState().availableWorkspaces;
+          const sameAsCurrent =
+            current.length === workspaces.length &&
+            current.every(
+              (w, i) =>
+                w.workspace_id === workspaces[i].workspace_id
+            );
+          if (!sameAsCurrent) {
+            useSourceControlStore
+              .getState()
+              .setAvailableWorkspaces(workspaces);
+          }
+
           if (workspaces.length > 0) {
             const first = workspaces[0];
             useSourceControlStore
