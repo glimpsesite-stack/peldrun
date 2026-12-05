@@ -131,6 +131,33 @@ async def resolve_uncertain_delivery(
             "actor must be non-empty."
         )
 
+    # The verdict is validated HERE, before the reason is composed.
+    # ``_compose_reason`` always returns a non-empty string (it
+    # prefixes the actor), so a repository-side "dead requires a
+    # reason" check can never fire once the composed reason is what
+    # gets stored -- the operator's note would be lost behind the
+    # audit prefix and an unexplained abandonment would be accepted.
+    if resolution not in ("sent", "retry", "dead"):
+        raise ValidationError(
+            f"Unknown resolution {resolution!r}.",
+            extra={
+                "resolution": resolution,
+                "valid": ["dead", "retry", "sent"],
+            },
+        )
+    if resolution == "sent" and not (
+        receipt_id and receipt_id.strip()
+    ):
+        raise ValidationError(
+            "resolution 'sent' requires a non-empty receipt_id.",
+            extra={"item_id": item_id},
+        )
+    if resolution == "dead" and not (reason and reason.strip()):
+        raise ValidationError(
+            "resolution 'dead' requires a non-empty reason.",
+            extra={"item_id": item_id},
+        )
+
     # The actor is folded into the stored reason so the row itself
     # carries who decided -- the outbox has no separate decided_by
     # column, and adding one would be a schema change for a field
