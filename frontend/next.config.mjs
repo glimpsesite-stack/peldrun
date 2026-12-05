@@ -45,7 +45,10 @@ const nextConfig = {
   experimental: {
     workerThreads: false,
     cpus: 1,
-    agentUpgrade: "latest",
+    // Next.js 16 can auto-generate AGENTS.md and rewrite it on every run.
+    // We disable it to keep the repository deterministic; upgrades are
+    // performed explicitly by the team, not by the dev server.
+    agentUpgrade: false,
   },
   // Expose the resolved backend URL to the browser bundle so the
   // diagnostic card can display what the rewrites are actually

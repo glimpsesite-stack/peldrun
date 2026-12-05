@@ -65,7 +65,7 @@ from omweb.automation.application.workflows.execute import (
 from omweb.automation.application.workflows.step_dispatcher import (
     StepDispatcher,
 )
-from omweb.automation.shared.clock import SystemClock
+from omweb.automation.shared.clock import SystemClock, to_iso
 from omweb.automation.shared.db.session import DatabaseConfig
 
 
@@ -111,7 +111,7 @@ class RunWorker:
     async def run_once(self, *, now_iso: str | None = None) -> bool:
         """Process at most one queue item. Returns True if work was done."""
         if now_iso is None:
-            now_iso = self._clock.now_iso()
+            now_iso = to_iso(self._clock.now())
 
         async with self._db_config.session_factory() as sess:
             queue = SqliteDurableQueue(sess)

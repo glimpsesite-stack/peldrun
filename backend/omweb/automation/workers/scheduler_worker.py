@@ -78,7 +78,7 @@ from omweb.automation.application.triggers.intake import (
     IntakeResult,
     dispatch_due_schedules,
 )
-from omweb.automation.shared.clock import SystemClock
+from omweb.automation.shared.clock import SystemClock, to_iso
 from omweb.automation.shared.db.session import DatabaseConfig
 
 
@@ -119,7 +119,7 @@ class SchedulerWorker:
         only in "was there work" can check ``result.claimed > 0``.
         """
         if now_iso is None:
-            now_iso = self._clock.now_iso()
+            now_iso = to_iso(self._clock.now())
 
         try:
             async with self._db_config.session_factory() as sess:

@@ -50,6 +50,7 @@ from fastapi import (
     Depends,
     HTTPException,
     Query,
+    Request,
     status,
 )
 from pydantic import BaseModel, ConfigDict, Field
@@ -81,6 +82,18 @@ from omweb.automation.application.connections.stop import (
 from omweb.automation.application.connections.test import (
     test_connection as test_connection_usecase,
 )
+from omweb.automation.application.connections.set_secret import (
+    set_connection_secret,
+)
+from omweb.automation.application.connections.delete_secret import (
+    delete_connection_secret,
+)
+from omweb.automation.adapters.secrets.os_keyring import (
+    build_default_secret_store,
+)
+from omweb.automation.ports.secret_store import (
+    SecretStoreError,
+)
 from omweb.automation.connectors.supervisor import (
     ConnectorSupervisor,
     ContractMismatchError,
@@ -96,6 +109,7 @@ from omweb.automation.shared.clock import SystemClock, to_iso
 from omweb.automation.shared.db.session import DatabaseConfig
 from omweb.automation.shared.errors import (
     ConcurrencyError,
+    NotFoundError,
     ValidationError,
 )
 
@@ -206,6 +220,35 @@ class GrantPermissionsResponse(BaseModel):
     granted: dict[str, bool]
 
 
+class SetSecretRequest(BaseModel):
+    """Body for ``POST /{id}/secrets/{secret_key}``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    plaintext: str = Field(..., min_length=1, max_length=8192)
+
+
+class SetSecretResponse(BaseModel):
+    """Body for ``POST /{id}/secrets/{secret_key}``.
+
+    Deliberately omits ``plaintext``, ``ciphertext``, ``nonce``.
+    Only storage metadata is returned.
+    """
+
+    connection_id: str
+    secret_key: str
+    backend: str
+    algorithm: str | None = None
+
+
+class DeleteSecretResponse(BaseModel):
+    """Body for ``DELETE /{id}/secrets/{secret_key}``."""
+
+    connection_id: str
+    secret_key: str
+    deleted: bool
+
+
 # ---------------------------------------------------------------------------
 # Error mapping
 # ---------------------------------------------------------------------------
@@ -279,6 +322,27 @@ def _http_from_error(exc: Exception) -> HTTPException:
                 "version": exc.version,
                 "restart_count": exc.restart_count,
                 "backoff_seconds": exc.backoff_seconds,
+            },
+        )
+    if isinstance(exc, NotFoundError):
+        return HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "error": exc.code,
+                "message": str(exc),
+                "extra": exc.extra or {},
+            },
+        )
+    if isinstance(exc, SecretStoreError):
+        # Infrastructure failure -- master key missing, keyring
+        # broken, ciphertext tampered. 500 (not 400): nothing
+        # the caller did is wrong.
+        return HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "error": "secret_store_error",
+                "message": str(exc),
+                "extra": exc.extra,
             },
         )
     return HTTPException(
@@ -588,6 +652,115 @@ async def grant_permissions_endpoint(
             raise _http_from_error(exc) from exc
 
     return GrantPermissionsResponse(**result)
+
+
+# ---------------------------------------------------------------------------
+# Secrets (encrypted-at-rest storage)
+# ---------------------------------------------------------------------------
+#
+# Secrets are stored via ``SecretStore`` which prefers the OS
+# keyring and falls back to AES-256-GCM ciphertext in the
+# ``connection_secrets`` table. The plaintext NEVER lives in
+# ``connections.config_json`` -- a channel adapter that needs a
+# secret calls ``store.get_secret`` at runtime instead of reading
+# from config.
+#
+# The endpoints take the ``SecretStore`` per-request rather than
+# as a singleton dependency because the store is bound to a
+# specific session. Sharing a store across requests would leak
+# the session through the store, violating the session-per-request
+# model the rest of the API follows.
+
+
+def _build_store_for_request(
+    request: Request, session,
+):
+    """Build a ``SecretStore`` bound to ``session`` for this call."""
+    paths = getattr(request.app.state, "automation_paths", None)
+    data_dir = paths.root if paths is not None else None
+    return build_default_secret_store(
+        session=session, data_dir=data_dir
+    )
+
+
+@router.post(
+    "/{connection_id}/secrets/{secret_key}",
+    response_model=SetSecretResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Set a secret for a connection",
+)
+async def set_connection_secret_endpoint(
+    connection_id: str,
+    secret_key: str,
+    payload: SetSecretRequest,
+    request: Request,
+    db: DatabaseConfig = Depends(get_db_config),
+) -> SetSecretResponse:
+    """Encrypt ``plaintext`` and store it under ``secret_key``.
+
+    Idempotent: setting the same key twice overwrites in place.
+    Use ``backend`` in the response to see whether the OS keyring
+    or the encrypted-DB fallback was used (depends on the host).
+    """
+    now_iso = to_iso(SystemClock().now())
+
+    async with db.session_factory() as sess:
+        try:
+            store = _build_store_for_request(request, sess)
+            secret = await set_connection_secret(
+                session=sess,
+                store=store,
+                connection_id=connection_id,
+                secret_key=secret_key,
+                plaintext=payload.plaintext,
+                now_iso=now_iso,
+            )
+            await sess.commit()
+        except Exception as exc:
+            raise _http_from_error(exc) from exc
+
+    return SetSecretResponse(
+        connection_id=connection_id,
+        secret_key=secret_key,
+        backend=secret.backend,
+        algorithm=secret.algorithm,
+    )
+
+
+@router.delete(
+    "/{connection_id}/secrets/{secret_key}",
+    response_model=DeleteSecretResponse,
+    summary="Delete a secret for a connection",
+)
+async def delete_connection_secret_endpoint(
+    connection_id: str,
+    secret_key: str,
+    request: Request,
+    db: DatabaseConfig = Depends(get_db_config),
+) -> DeleteSecretResponse:
+    """Remove ``(connection_id, secret_key)`` from the store.
+
+    Idempotent: deleting a nonexistent key returns
+    ``deleted=False`` with 200 OK.
+    """
+    async with db.session_factory() as sess:
+        try:
+            store = _build_store_for_request(request, sess)
+            removed = await delete_connection_secret(
+                session=sess,
+                store=store,
+                connection_id=connection_id,
+                secret_key=secret_key,
+            )
+            await sess.commit()
+        except Exception as exc:
+            raise _http_from_error(exc) from exc
+
+    return DeleteSecretResponse(
+        connection_id=connection_id,
+        secret_key=secret_key,
+        deleted=removed,
+    )
 
 
 __all__ = ["router"]

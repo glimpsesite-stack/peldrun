@@ -49,7 +49,7 @@ baidusearch>=1.0.0
 psutil>=6.0.0
 aiofiles>=23.0.0
 # pillow pinned to 12.3.x to satisfy browser-harness (==12.3.0) and gpt2giga (>=12.3.0,<13)
-pillow>=13.0.0,<13.0.0
+pillow>=13.0.0,<13.0.1
 numpy>=1.26.0,<3.0.0
 unidiff>=0.7.5
 docker>=7.0.0
