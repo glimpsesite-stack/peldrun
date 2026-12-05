@@ -1308,6 +1308,34 @@ class ToolCallAgent(BaseAgent):
             )
             return []
 
+        # Delegation calls are independent, long-running and already bounded by the
+        # coordinator's own semaphore (max_parallel_children). When the model emits
+        # several of them in one response, start them all up-front so the specialists
+        # run concurrently. The loop below still emits events and records results in
+        # the original call order; it simply awaits the pre-started task.
+        _delegate_names = {"delegate_task", "delegate"}
+        prestarted_delegations: Dict[str, "asyncio.Task[ToolExecutionResult]"] = {}
+        _delegate_calls = [c for c in tool_calls if c.name in _delegate_names]
+        if len(_delegate_calls) > 1:
+            for _dc in _delegate_calls:
+                _dc_id = _dc.id or f"call_{uuid.uuid4().hex[:12]}"
+                _dc.id = _dc_id
+                _dc_args = _dc.arguments if isinstance(_dc.arguments, dict) else {}
+                if isinstance(_dc.arguments, str):
+                    try:
+                        _dc_args = json.loads(_dc.arguments)
+                    except Exception:
+                        _dc_args = {"raw": _dc.arguments}
+                prestarted_delegations[_dc_id] = asyncio.create_task(
+                    collection.aexecute_with_result(
+                        _dc.name,
+                        _dc_args,
+                        tool_call_id=_dc_id,
+                        timeout_seconds=self._get_tool_policy(_dc.name).timeout_seconds,
+                        context=None,
+                    )
+                )
+
         for call in tool_calls:
             tool_name = call.name
             call_id = call.id or f"call_{uuid.uuid4().hex[:12]}"
@@ -1417,13 +1445,19 @@ class ToolCallAgent(BaseAgent):
                         drain_task = None
 
                 try:
-                    result = await collection.aexecute_with_result(
-                        tool_name,
-                        args,
-                        tool_call_id=call_id,
-                        timeout_seconds=call_timeout,
-                        context=streaming_ctx,
+                    _prestarted = (
+                        prestarted_delegations.pop(call_id, None) if attempt == 1 else None
                     )
+                    if _prestarted is not None:
+                        result = await _prestarted
+                    else:
+                        result = await collection.aexecute_with_result(
+                            tool_name,
+                            args,
+                            tool_call_id=call_id,
+                            timeout_seconds=call_timeout,
+                            context=streaming_ctx,
+                        )
                 except asyncio.CancelledError:
                     if is_human_tool and self.state is not None:
                         self.state.mark_failed(
@@ -1675,6 +1709,9 @@ class ToolCallAgent(BaseAgent):
 
             results.append(final_result)
 
+        # Cancel any pre-started delegation that the loop never consumed.
+        for _leftover in prestarted_delegations.values():
+            _leftover.cancel()
         return results
 
     async def step(self, state: ExecutionState, emitter: EventEmitter) -> bool:

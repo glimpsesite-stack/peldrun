@@ -1903,9 +1903,63 @@ class PeldrunEngine(ExecutionEngine):
 
             return discovered_paths
 
+        # Child-run lifecycle events are forwarded to the client verbatim.
+        _CHILD_LIFECYCLE_TYPES = {
+            EventType.CHILD_RUN_STARTED: SSEEventType.CHILD_RUN_STARTED,
+            EventType.CHILD_RUN_COMPLETED: SSEEventType.CHILD_RUN_COMPLETED,
+            EventType.CHILD_RUN_FAILED: SSEEventType.CHILD_RUN_FAILED,
+            EventType.CHILD_RUN_CANCELLED: SSEEventType.CHILD_RUN_CANCELLED,
+        }
+        # Events produced inside a child run, forwarded under the child's own identity.
+        _CHILD_FORWARDED_TYPES = {
+            EventType.CHILD_RUN_STEP: SSEEventType.CHILD_RUN_STEP,
+            EventType.THOUGHT: SSEEventType.THOUGHT,
+            EventType.CHUNK: SSEEventType.CHUNK,
+            EventType.TOOL_CALL: SSEEventType.TOOL_CALL,
+            EventType.OBSERVATION: SSEEventType.OBSERVATION,
+            getattr(EventType, "TOOL_OUTPUT", None): SSEEventType.TOOL_OUTPUT,
+        }
+
+        async def _forward_delegation_event(event: PeldrunEvent) -> bool:
+            """
+            Forward child-run traffic to the client without touching the parent's
+            accumulated state. Returns True when the event was consumed here.
+            """
+            nonlocal event_seq
+            meta = event.metadata if isinstance(event.metadata, dict) else {}
+            payload = dict(event.payload) if isinstance(event.payload, dict) else {}
+            child_run_id = meta.get("child_run_id") or payload.get("child_run_id")
+
+            sse_type = _CHILD_LIFECYCLE_TYPES.get(event.type)
+            if sse_type is None and child_run_id:
+                sse_type = _CHILD_FORWARDED_TYPES.get(event.type)
+            if sse_type is None:
+                return False
+
+            event_seq += 1
+            payload["child_run_id"] = str(child_run_id or "")
+            payload["parent_run_id"] = str(meta.get("parent_run_id") or payload.get("parent_run_id") or "")
+            payload["delegated_agent"] = str(
+                meta.get("delegated_agent") or payload.get("target_agent_id") or ""
+            )
+            payload["seq"] = event_seq
+            await dispatch_event(
+                job_id,
+                SSEEvent(
+                    type=sse_type,
+                    step=int(getattr(event, "step", 0) or payload.get("step") or 0),
+                    data=payload,
+                ),
+            )
+            return True
+
         async def _process_single_core_event(event: PeldrunEvent) -> None:
             nonlocal latest_meaningful_thought, accumulated_content, current_core_step, is_first_step_start, event_seq
             nonlocal collected_proxied_images, collected_images_query, collected_images_provider
+
+            # Child traffic must never reach the parent's accumulation logic below.
+            if await _forward_delegation_event(event):
+                return
 
             event_seq += 1
             explicit_step = _extract_event_step(event)

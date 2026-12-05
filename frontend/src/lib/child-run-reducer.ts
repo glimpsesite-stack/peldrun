@@ -69,11 +69,18 @@ const EXCLUDED_PREFIXES = ["approval_", "artifact_"];
  * it). That gives the parent reducer full control over routing
  * semantics without needing to know which child events exist.
  */
+/** Resolve the child run id from the envelope, wherever the transport placed it. */
+export function getChildRunId(
+  envelope: { data?: Record<string, any>; metadata?: Record<string, any> } | null | undefined,
+): string {
+  return String(envelope?.metadata?.child_run_id || envelope?.data?.child_run_id || "");
+}
+
 export function isChildRoutedEvent(
   eventType: string,
-  envelope: { metadata?: Record<string, any> } | null | undefined,
+  envelope: { data?: Record<string, any>; metadata?: Record<string, any> } | null | undefined,
 ): boolean {
-  if (!envelope?.metadata?.child_run_id) return false;
+  if (!getChildRunId(envelope)) return false;
   if (LIFECYCLE_TYPES.has(eventType)) return false;
   return !EXCLUDED_PREFIXES.some((p) => eventType.startsWith(p));
 }
@@ -171,7 +178,7 @@ export function applyChildEvent(
   envelope: { data?: Record<string, any>; step?: number; metadata?: Record<string, any> } | null | undefined,
 ): ChildRuns {
   const all: ChildRuns = prev ?? {};
-  const childId = String(envelope?.metadata?.child_run_id || "");
+  const childId = getChildRunId(envelope);
   const child = childId ? all[childId] : undefined;
   if (!child) return all;
 

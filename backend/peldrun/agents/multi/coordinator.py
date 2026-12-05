@@ -1023,6 +1023,13 @@ class MultiAgentCoordinator:
                 ev_copy.metadata["delegated_agent"] = task.target_agent_id
                 ev_copy.metadata["child_event_type"] = ev_type_value
                 ev_copy.metadata["task_id"] = str(task.task_id)
+                # Persist the child identity inside the payload as well. The run-store
+                # replay path serves ``payload`` only (no metadata), so without this the
+                # client could not tell child events from the parent's after a reload.
+                if isinstance(ev_copy.payload, dict):
+                    ev_copy.payload["child_run_id"] = str(child_run_id)
+                    ev_copy.payload["parent_run_id"] = parent_id_str
+                    ev_copy.payload["delegated_agent"] = task.target_agent_id
 
                 if ev.type == EventType.STEP_START:
                     ev_copy.type = EventType.CHILD_RUN_STEP

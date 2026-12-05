@@ -2,7 +2,7 @@
   "id": "delegate_task",
   "name": "Delegate Task",
   "display_name": "Delegate Task",
-  "description": "Delegates a self-contained sub-task to a specialist sub-agent (for example 'code_architect', 'deep_researcher' or 'data_scientist') and returns its verified findings. Use it when a sub-task is narrowly scoped to one domain and a specialist can do it better than you. The specialist works inside the same workspace as the delegating agent (shared files and folders), with its own tools and step budget, and cannot delegate further. When delegating to several specialists in parallel, assign each one distinct files or folders to avoid write conflicts. Always put every fact the specialist needs into 'instruction' and 'context_data': it does NOT see this conversation.",
+  "description": "Delegates a self-contained sub-task to a specialist sub-agent (for example 'code_architect', 'deep_researcher' or 'data_scientist') and returns its verified findings. Use it when a sub-task is narrowly scoped to one domain and a specialist can do it better than you. The specialist works inside the same workspace as the delegating agent (shared files and folders), with its own tools and step budget, and cannot delegate further. To run specialists in parallel, issue all independent delegate_task calls in the SAME response; calls made in separate turns run one after another. When delegating to several specialists in parallel, assign each one distinct files or folders to avoid write conflicts. Always put every fact the specialist needs into 'instruction' and 'context_data': it does NOT see this conversation.",
   "category": "system",
   "subcategory": "multi-agent",
   "tags": ["delegation", "multi-agent", "orchestration", "specialist", "sub-task", "handover", "team-lead"],

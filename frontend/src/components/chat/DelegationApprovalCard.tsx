@@ -14,6 +14,8 @@ import {
 import { Button } from "@/components/ui/button";
 import { DelegationApprovalRequest } from "@/lib/types";
 
+import { AgentChip } from "@/components/chat/agents/AgentChip";
+
 interface DelegationApprovalCardProps {
   approval: DelegationApprovalRequest;
   onApprove: (approvalId: string, editedInstruction?: string) => Promise<void>;
@@ -67,8 +69,7 @@ export function DelegationApprovalCard({
         <div className="flex items-center gap-2">
           <span className="text-muted-foreground font-medium">Target Specialist:</span>
           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-card border border-border font-semibold text-primary">
-            <Bot size={13} />
-            <span>{approval.targetAgentId}</span>
+            <AgentChip agentId={approval.targetAgentId} />
           </span>
         </div>
 
