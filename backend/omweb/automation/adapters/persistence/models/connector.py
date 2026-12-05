@@ -53,6 +53,7 @@ from sqlalchemy import (
     Index,
     String,
     Text,
+    Integer,
     UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -88,6 +89,14 @@ class ConnectorPackageModel(Base, IdMixin, TimestampMixin):
     )
     manifest_json: Mapped[str] = mapped_column(
         Text, nullable=False
+    )
+    # Per-package operator permission grants. NULL means "nothing
+    # granted" -- the supervisor's fail-closed default. Stored as a
+    # small canonical-JSON object: {"network": bool, "filesystem": bool}.
+    # See migration a1b2c3d4e5f6 for the rationale and the
+    # supervisor module docstring for the in-memory contract.
+    approved_permissions_json: Mapped[str | None] = mapped_column(
+        Text, nullable=True
     )
     source: Mapped[str] = mapped_column(
         String(20), nullable=False, default="bundled"

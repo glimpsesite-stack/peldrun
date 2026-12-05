@@ -14,7 +14,6 @@ Each submodule declares the tables for one bounded context:
   * ``policy``     -- policies + policy_rules + decisions + approvals
   * ``delivery``   -- outbox + delivery_attempts
   * ``support``    -- contacts + contact_identities + cases + case_messages
-                       + case_links
   * ``knowledge``  -- knowledge_sources + knowledge_docs + knowledge_chunks
                        (FTS5 mirror)
   * ``accounting`` -- usage_ledger + budget_reservations
@@ -68,6 +67,9 @@ from omweb.automation.adapters.persistence.models import connector  # noqa: F401
 # Phase 10 -- batch 2 (delivery / outbox).
 from omweb.automation.adapters.persistence.models import delivery  # noqa: F401
 
+# Phase 11 -- batch 3 (support application).
+from omweb.automation.adapters.persistence.models import support  # noqa: F401
+
 __all__ = [
     "Base",
     "accounting",
@@ -79,5 +81,6 @@ __all__ = [
     "policy",
     "queue",
     "schedule",
+    "support",
     "workflow",
 ]

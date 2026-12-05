@@ -164,5 +164,33 @@ class ApprovalPort(Protocol):
         """
         ...
 
+    async def get(
+        self, approval_id: str
+    ) -> Approval | None:
+        """Return the approval by ID, or ``None`` if absent.
+
+        Raises:
+            ValueError: if ``approval_id`` is empty (programming
+                error, not a "not found" case).
+        """
+        ...
+
+    async def list_approvals(
+        self,
+        *,
+        status: str | None = None,
+        run_id: str | None = None,
+        automation_id: str | None = None,
+        limit: int = 50,
+    ) -> list[Approval]:
+        """Return approvals matching the supplied filters.
+
+        Implementations MUST cap ``limit`` at a hard maximum
+        (200) to prevent accidental full-table scans.
+
+        Ordering: ``requested_at DESC`` -- newest first.
+        """
+        ...
+
 
 __all__ = ["Approval", "ApprovalPort"]

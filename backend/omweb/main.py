@@ -588,8 +588,38 @@ async def lifespan(app: FastAPI):
         )
 
         _connector_runtime = SubprocessRuntime()
+
+        # Hydrate the supervisor's permission grants from the DB
+        # BEFORE construction. Failures fall back to an empty dict --
+        # fail-closed, matching the supervisor's default. A missing
+        # migration (pre-Phase-11.1 DB) surfaces here as a WARNING,
+        # not a crash: the operator will see PermissionDenied when
+        # they try to start a connector, which is the correct signal
+        # to run the migration and re-grant.
+        _initial_grants: dict[str, dict[str, bool]] = {}
+        try:
+            async with _automation_db.session_factory() as _perm_sess:
+                _perm_repo = SqlConnectorRepository(_perm_sess)
+                _initial_grants = (
+                    await _perm_repo.load_all_package_permissions()
+                )
+            if _initial_grants:
+                logger.info(
+                    "Loaded connector permission grants for %d "
+                    "package(s) from DB.",
+                    len(_initial_grants),
+                )
+        except Exception as _perm_err:
+            logger.warning(
+                "Failed to load connector permission grants from "
+                "DB; every package starts unapproved until the "
+                "operator re-grants. Error: %s",
+                _perm_err,
+            )
+
         _connector_supervisor = ConnectorSupervisor(
-            runtime=_connector_runtime
+            runtime=_connector_runtime,
+            approved_permissions=_initial_grants,
         )
 
         async def _resolve_package(
@@ -639,6 +669,11 @@ async def lifespan(app: FastAPI):
 
         app.state.connector_runtime = _connector_runtime
         app.state.connector_supervisor = _connector_supervisor
+        # Expose the channel resolver on app.state so api/v1/deps.py
+        # can reach it. The resolver is a local closure; without this
+        # assignment, the connections API has no way to reach the
+        # channel adapters built here.
+        app.state.channel_resolver = _resolve_channel
         app.state.outbox_worker = _outbox_worker
         app.state.outbox_stop_event = _outbox_stop_event
         app.state.outbox_task = _outbox_task
@@ -651,6 +686,9 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         app.state.automation_db = None
         app.state.automation_paths = None
+        app.state.connector_runtime = None
+        app.state.connector_supervisor = None
+        app.state.channel_resolver = None
         logger.error(
             "Automation platform bootstrap failed (non-fatal; "
             "automation unavailable until restart): %s",

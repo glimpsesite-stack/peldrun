@@ -79,6 +79,10 @@ class ConnectorPackage:
     source: str
     source_hash: str
     status: str
+    # Operator grants for this package. Empty dict == nothing
+    # granted (matches supervisor fail-closed default). Shape:
+    # {"network": bool, "filesystem": bool}.
+    approved_permissions: dict[str, bool] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,6 +253,109 @@ class SqlConnectorRepository:
                 f"package {package_id} not found."
             )
         row.status = status
+        row.updated_at = now_iso
+        await self._session.flush()
+        return self._to_package_dto(row)
+
+    async def load_all_package_permissions(
+        self,
+    ) -> dict[str, dict[str, bool]]:
+        """Return every stored permission grant, keyed by package_key.
+
+        Used once during bootstrap (``main.py`` block 0f) to
+        hydrate ``ConnectorSupervisor(approved_permissions=...)``
+        before any connector can be started. The shape returned
+        is exactly what the supervisor expects:
+        ``{package_key: {"network": bool, "filesystem": bool}}``.
+
+        Rows with ``approved_permissions_json IS NULL`` or an
+        unparseable payload are simply omitted from the result --
+        an omitted package is treated as "nothing granted" by the
+        supervisor (its default), which is the correct fail-closed
+        behavior for corrupted or unset grants.
+        """
+        stmt = select(ConnectorPackageModel).where(
+            ConnectorPackageModel.approved_permissions_json.is_not(
+                None
+            )
+        )
+        rows = (await self._session.execute(stmt)).scalars().all()
+        result: dict[str, dict[str, bool]] = {}
+        for row in rows:
+            grants = self._parse_permissions(
+                row.approved_permissions_json
+            )
+            if grants is None:
+                # Corrupt payload: log and skip. Operator will see
+                # the package start failing with PermissionDenied,
+                # which is the signal to re-grant via the API.
+                logger.warning(
+                    "connector_package.permissions.parse_failed",
+                    extra={
+                        "package_key": row.package_key,
+                        "version": row.version,
+                    },
+                )
+                continue
+            result[row.package_key] = grants
+        return result
+
+    async def set_package_permissions(
+        self,
+        *,
+        package_key: str,
+        network: bool,
+        filesystem: bool,
+        now_iso: str,
+    ) -> ConnectorPackage:
+        """Persist the operator's permission grants for a package.
+
+        The supervisor's in-memory copy is NOT updated by this
+        method -- the use case
+        (``application/connections/permissions.py``) is
+        responsible for calling
+        ``ConnectorSupervisor.grant_permissions`` after this
+        returns successfully. That separation keeps the
+        repository as pure persistence and the supervisor as
+        pure in-memory state.
+
+        Only the latest ``(package_key, version)`` row is
+        updated. Historical versions retain their old grants --
+        this is deliberate: a package upgrade should be a fresh
+        permission decision, not an inheritance of the previous
+        version's trust.
+
+        Uses ``populate_existing=True`` per ADR-001 / HANDOFF §7.2
+        so the returned DTO reflects the just-written value even
+        under ``expire_on_commit=False`` sessions.
+
+        Raises ``ValidationError`` when no row matches
+        ``(package_key, max_version)``.
+        """
+        # Resolve the newest version for this package. The
+        # supervisor never runs two versions concurrently, and a
+        # future multi-version scenario would need its own
+        # explicit version argument.
+        stmt = (
+            select(ConnectorPackageModel)
+            .where(ConnectorPackageModel.package_key == package_key)
+            .order_by(ConnectorPackageModel.version.desc())
+            .limit(1)
+            .execution_options(populate_existing=True)
+        )
+        row = (await self._session.execute(stmt)).scalar_one_or_none()
+        if row is None:
+            raise ValidationError(
+                f"package {package_key!r} not found."
+            )
+
+        payload = {
+            "network": bool(network),
+            "filesystem": bool(filesystem),
+        }
+        row.approved_permissions_json = json.dumps(
+            payload, ensure_ascii=False, sort_keys=True
+        )
         row.updated_at = now_iso
         await self._session.flush()
         return self._to_package_dto(row)
@@ -675,6 +782,9 @@ class SqlConnectorRepository:
             manifest = {}
         if not isinstance(manifest, dict):
             manifest = {}
+        grants = SqlConnectorRepository._parse_permissions(
+            row.approved_permissions_json
+        ) or {}
         return ConnectorPackage(
             package_id=row.id,
             package_key=row.package_key,
@@ -684,7 +794,33 @@ class SqlConnectorRepository:
             source=row.source,
             source_hash=row.source_hash,
             status=row.status,
+            approved_permissions=grants,
         )
+
+    @staticmethod
+    def _parse_permissions(
+        raw: str | None,
+    ) -> dict[str, bool] | None:
+        """Parse ``approved_permissions_json`` into the canonical shape.
+
+        Returns ``None`` when the payload is missing or corrupt so
+        the caller can decide whether to skip (bootstrap) or fall
+        back to empty (DTO). Returns a normalized dict with BOTH
+        keys present (defaulting to ``False``) when the payload
+        is a valid JSON object.
+        """
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        return {
+            "network": bool(parsed.get("network", False)),
+            "filesystem": bool(parsed.get("filesystem", False)),
+        }
 
     @staticmethod
     def _to_connection_dto(

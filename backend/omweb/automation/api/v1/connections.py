@@ -1,0 +1,593 @@
+# backend/omweb/automation/api/v1/connections.py
+
+"""HTTP endpoints for the connection lifecycle.
+
+Seven endpoints, all mounted under
+``/api/automation/v1/connections`` (auto-registered by
+``api/v1/router.py`` once this module exists):
+
+    GET    /                            list connections
+    POST   /                            create a connection
+    GET    /{connection_id}             fetch one connection
+    POST   /{connection_id}/test        probe the channel
+    POST   /{connection_id}/start       spawn the connector process
+    POST   /{connection_id}/stop        terminate the connector process
+    POST   /{connection_id}/permissions grant per-package permissions
+
+Design invariants
+-----------------
+
+* **No secrets in responses.** ``ConnectionSecret`` (ciphertext,
+  storage_ref) is never serialized -- this module never touches
+  the ``connection_secrets`` table.
+
+* **Transaction boundary is per-endpoint.** Each write endpoint
+  opens one session, runs the use case, and commits exactly
+  once (ADR-005 + HANDOFF §7.1: ``SqlConnectorRepository`` uses
+  ``flush``, so the caller owns ``commit``). Read endpoints
+  close without committing.
+
+* **Error mapping is explicit and centralized.**
+  ``_http_from_error`` translates ``AutomationError`` subclasses
+  and supervisor errors into HTTP exceptions with a stable
+  ``error`` code. This keeps every endpoint's ``except`` block
+  to two lines while preserving structured errors for the UI.
+
+* **Pagination deferred.** Phase 11.1 returns the full filtered
+  set. Cursor pagination via ``shared/pagination.py`` lands in
+  a follow-up batch once the frontend needs it (per HANDOFF
+  §11.1: the UI filters client-side for the expected small
+  connection counts).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Annotated, Any, Literal
+
+from fastapi import (
+    APIRouter,
+    Depends,
+    HTTPException,
+    Query,
+    status,
+)
+from pydantic import BaseModel, ConfigDict, Field
+
+from omweb.automation.adapters.persistence.repositories.connector_repo import (
+    Connection,
+    SqlConnectorRepository,
+)
+from omweb.automation.api.v1.deps import (
+    get_channel_resolver,
+    get_connector_supervisor,
+    get_db_config,
+)
+from omweb.automation.application.connections.create import (
+    create_connection as create_connection_usecase,
+)
+from omweb.automation.application.connections.list import (
+    list_connections as list_connections_usecase,
+)
+from omweb.automation.application.connections.permissions import (
+    grant_connection_permissions,
+)
+from omweb.automation.application.connections.start import (
+    start_connection as start_connection_usecase,
+)
+from omweb.automation.application.connections.stop import (
+    stop_connection as stop_connection_usecase,
+)
+from omweb.automation.application.connections.test import (
+    test_connection as test_connection_usecase,
+)
+from omweb.automation.connectors.supervisor import (
+    ConnectorSupervisor,
+    ContractMismatchError,
+    PermissionDeniedError,
+    RestartBackoffError,
+    SourceHashMismatchError,
+)
+from omweb.automation.connectors.manifest import (
+    ManifestValidationError,
+)
+from omweb.automation.ports.channel import ChannelPort
+from omweb.automation.shared.clock import SystemClock, to_iso
+from omweb.automation.shared.db.session import DatabaseConfig
+from omweb.automation.shared.errors import (
+    ConcurrencyError,
+    ValidationError,
+)
+
+
+router = APIRouter(tags=["connections"])
+
+
+# ---------------------------------------------------------------------------
+# Pydantic models
+# ---------------------------------------------------------------------------
+
+
+class CreateConnectionRequest(BaseModel):
+    """Body for ``POST /``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    package_id: str = Field(..., min_length=1)
+    scope_type: Literal["global", "project"]
+    project_id: str | None = None
+    name: str = Field(..., min_length=1, max_length=200)
+    config: dict[str, Any] = Field(default_factory=dict)
+    rate_limit: dict[str, Any] | None = None
+
+
+class ConnectionResponse(BaseModel):
+    """Read-side view of a ``connections`` row.
+
+    Deliberately excludes everything from ``connection_secrets``
+    -- the API never returns ciphertext, nonce, algorithm, or
+    ``storage_ref``.
+    """
+
+    connection_id: str
+    package_id: str
+    scope_type: str
+    project_id: str | None
+    name: str
+    status: str
+    health: str
+    config: dict[str, Any]
+    rate_limit: dict[str, Any]
+    last_tested_at: str | None
+    last_tested_result: dict[str, Any] | None
+    revision: int
+
+
+class ConnectionListResponse(BaseModel):
+    """Body for ``GET /``."""
+
+    items: list[ConnectionResponse]
+    count: int
+
+
+class TestConnectionRequest(BaseModel):
+    """Body for ``POST /{id}/test`` (optional; may be omitted)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    channel_kind: (
+        Literal["telegram", "email", "webhook", "fake"] | None
+    ) = None
+
+
+class TestConnectionResponse(BaseModel):
+    """Body for ``POST /{id}/test``."""
+
+    connection_id: str
+    ok: bool
+    error_code: str | None = None
+    error_message: str | None = None
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class StartConnectionResponse(BaseModel):
+    """Body for ``POST /{id}/start``."""
+
+    connection_id: str
+    package_key: str
+    version: str
+    already_running: bool
+    process: dict[str, Any] = Field(default_factory=dict)
+
+
+class StopConnectionResponse(BaseModel):
+    """Body for ``POST /{id}/stop``."""
+
+    connection_id: str
+    package_key: str
+    version: str
+    was_running: bool
+
+
+class GrantPermissionsRequest(BaseModel):
+    """Body for ``POST /{id}/permissions``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    network: bool
+    filesystem: bool
+
+
+class GrantPermissionsResponse(BaseModel):
+    """Body for ``POST /{id}/permissions``."""
+
+    connection_id: str
+    package_key: str
+    granted: dict[str, bool]
+
+
+# ---------------------------------------------------------------------------
+# Error mapping
+# ---------------------------------------------------------------------------
+
+
+def _http_from_error(exc: Exception) -> HTTPException:
+    """Translate a domain / supervisor exception into an HTTP one.
+
+    Every branch produces a stable ``error`` code so the
+    frontend can switch on it without parsing prose. Unknown
+    exceptions become 500 with a generic code -- they are
+    unexpected and the traceback lives in the server log.
+    """
+    if isinstance(exc, ManifestValidationError):
+        return HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "manifest_invalid",
+                "field": exc.field,
+                "message": exc.reason,
+            },
+        )
+    if isinstance(exc, ValidationError):
+        return HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": exc.code,
+                "message": str(exc),
+                "extra": exc.extra,
+            },
+        )
+    if isinstance(exc, ConcurrencyError):
+        return HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "error": exc.code,
+                "message": str(exc),
+                "extra": exc.extra,
+            },
+        )
+    if isinstance(exc, PermissionDeniedError):
+        return HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "permission_denied",
+                "message": str(exc),
+                "denied": list(exc.denied),
+                "package_key": exc.package_key,
+                "version": exc.version,
+            },
+        )
+    if isinstance(
+        exc, (ContractMismatchError, SourceHashMismatchError)
+    ):
+        return HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "error": "connector_contract_mismatch",
+                "message": str(exc),
+                "package_key": exc.package_key,
+                "version": exc.version,
+            },
+        )
+    if isinstance(exc, RestartBackoffError):
+        return HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "error": "restart_backoff",
+                "message": str(exc),
+                "package_key": exc.package_key,
+                "version": exc.version,
+                "restart_count": exc.restart_count,
+                "backoff_seconds": exc.backoff_seconds,
+            },
+        )
+    return HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail={
+            "error": "internal_error",
+            "message": str(exc),
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Response conversion
+# ---------------------------------------------------------------------------
+
+
+def _to_conn_response(c: Connection) -> ConnectionResponse:
+    return ConnectionResponse(
+        connection_id=c.connection_id,
+        package_id=c.package_id,
+        scope_type=c.scope_type,
+        project_id=c.project_id,
+        name=c.name,
+        status=c.status,
+        health=c.health,
+        config=dict(c.config or {}),
+        rate_limit=dict(c.rate_limit or {}),
+        last_tested_at=c.last_tested_at,
+        last_tested_result=(
+            dict(c.last_tested_result)
+            if c.last_tested_result is not None
+            else None
+        ),
+        revision=c.revision,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "",
+    response_model=ConnectionListResponse,
+    summary="List connections",
+)
+async def list_connections_endpoint(
+    db: DatabaseConfig = Depends(get_db_config),
+    scope_type: Annotated[
+        Literal["global", "project"] | None, Query()
+    ] = None,
+    project_id: Annotated[str | None, Query()] = None,
+    status_filter: Annotated[
+        Literal["active", "disabled", "all"],
+        Query(alias="status"),
+    ] = "active",
+) -> ConnectionListResponse:
+    """Return connections matching the supplied filters.
+
+    ``status=all`` returns both active and disabled rows;
+    ``status=active`` (default) and ``status=disabled`` narrow
+    to one. Soft-deleted rows are never returned (enforced by
+    ``SqlConnectorRepository.list_connections``).
+    """
+    usecase_status = (
+        None if status_filter == "all" else status_filter
+    )
+    async with db.session_factory() as sess:
+        try:
+            items = await list_connections_usecase(
+                session=sess,
+                scope_type=scope_type,
+                project_id=project_id,
+                status=usecase_status,
+            )
+        except Exception as exc:
+            raise _http_from_error(exc) from exc
+
+    return ConnectionListResponse(
+        items=[_to_conn_response(c) for c in items],
+        count=len(items),
+    )
+
+
+@router.post(
+    "",
+    response_model=ConnectionResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a connection",
+)
+async def create_connection_endpoint(
+    payload: CreateConnectionRequest,
+    db: DatabaseConfig = Depends(get_db_config),
+) -> ConnectionResponse:
+    """Insert a new connection row.
+
+    The referenced ``package_id`` must point to an ``active``
+    package; otherwise the use case raises ``ValidationError``
+    (400) with a stable code.
+    """
+    now_iso = to_iso(SystemClock().now())
+    async with db.session_factory() as sess:
+        try:
+            conn = await create_connection_usecase(
+                session=sess,
+                package_id=payload.package_id,
+                scope_type=payload.scope_type,
+                project_id=payload.project_id,
+                name=payload.name,
+                config=payload.config,
+                rate_limit=payload.rate_limit,
+                now_iso=now_iso,
+            )
+            await sess.commit()
+        except Exception as exc:
+            raise _http_from_error(exc) from exc
+
+    return _to_conn_response(conn)
+
+
+@router.get(
+    "/{connection_id}",
+    response_model=ConnectionResponse,
+    summary="Get a connection",
+)
+async def get_connection_endpoint(
+    connection_id: str,
+    db: DatabaseConfig = Depends(get_db_config),
+) -> ConnectionResponse:
+    """Fetch one connection by ID.
+
+    Returns 404 when the row does not exist OR is soft-deleted
+    (both look the same to a read endpoint).
+    """
+    async with db.session_factory() as sess:
+        try:
+            repo = SqlConnectorRepository(sess)
+            conn = await repo.get_connection(connection_id)
+        except Exception as exc:
+            raise _http_from_error(exc) from exc
+
+    if conn is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "error": "not_found",
+                "message": f"connection {connection_id} not found",
+            },
+        )
+    return _to_conn_response(conn)
+
+
+@router.post(
+    "/{connection_id}/test",
+    response_model=TestConnectionResponse,
+    summary="Test a connection",
+)
+async def test_connection_endpoint(
+    connection_id: str,
+    payload: TestConnectionRequest | None = None,
+    db: DatabaseConfig = Depends(get_db_config),
+    channel_resolver: Callable[
+        [str], ChannelPort
+    ] = Depends(get_channel_resolver),
+) -> TestConnectionResponse:
+    """Run the channel's connectivity probe and persist the result.
+
+    The body is optional; omit it to let the use case infer the
+    channel kind from the package_key. Supply
+    ``{"channel_kind": "..."}`` to override the inference.
+    """
+    now_iso = to_iso(SystemClock().now())
+    explicit_kind = payload.channel_kind if payload else None
+
+    async with db.session_factory() as sess:
+        try:
+            result = await test_connection_usecase(
+                session=sess,
+                channel_resolver=channel_resolver,
+                connection_id=connection_id,
+                channel_kind=explicit_kind,
+                now_iso=now_iso,
+            )
+            await sess.commit()
+        except Exception as exc:
+            raise _http_from_error(exc) from exc
+
+    return TestConnectionResponse(**result)
+
+
+@router.post(
+    "/{connection_id}/start",
+    response_model=StartConnectionResponse,
+    summary="Start a connection",
+)
+async def start_connection_endpoint(
+    connection_id: str,
+    db: DatabaseConfig = Depends(get_db_config),
+    supervisor: ConnectorSupervisor = Depends(
+        get_connector_supervisor
+    ),
+) -> StartConnectionResponse:
+    """Spawn the connector process for this connection.
+
+    Idempotent: calling start on an already-running connection
+    returns ``already_running=True`` without side effects.
+
+    Errors:
+
+      * 400 -- connection or package inactive / missing; stored
+        manifest invalid.
+      * 403 -- the operator has not granted the permissions the
+        manifest requires.
+      * 409 -- contract mismatch (manifest declares an
+        unsupported ``api_contract``).
+      * 503 -- restart backoff active (the connector has
+        crashed repeatedly within the backoff window).
+    """
+    async with db.session_factory() as sess:
+        try:
+            result = await start_connection_usecase(
+                session=sess,
+                supervisor=supervisor,
+                connection_id=connection_id,
+            )
+        except Exception as exc:
+            raise _http_from_error(exc) from exc
+
+    return StartConnectionResponse(**result)
+
+
+@router.post(
+    "/{connection_id}/stop",
+    response_model=StopConnectionResponse,
+    summary="Stop a connection",
+)
+async def stop_connection_endpoint(
+    connection_id: str,
+    db: DatabaseConfig = Depends(get_db_config),
+    supervisor: ConnectorSupervisor = Depends(
+        get_connector_supervisor
+    ),
+) -> StopConnectionResponse:
+    """Terminate the connector process for this connection.
+
+    Idempotent: stopping an already-stopped connection returns
+    ``was_running=False`` and 200 OK.
+    """
+    async with db.session_factory() as sess:
+        try:
+            result = await stop_connection_usecase(
+                session=sess,
+                supervisor=supervisor,
+                connection_id=connection_id,
+            )
+        except Exception as exc:
+            raise _http_from_error(exc) from exc
+
+    return StopConnectionResponse(**result)
+
+
+@router.post(
+    "/{connection_id}/permissions",
+    response_model=GrantPermissionsResponse,
+    summary="Grant connector permissions",
+)
+async def grant_permissions_endpoint(
+    connection_id: str,
+    payload: GrantPermissionsRequest,
+    db: DatabaseConfig = Depends(get_db_config),
+    supervisor: ConnectorSupervisor = Depends(
+        get_connector_supervisor
+    ),
+) -> GrantPermissionsResponse:
+    """Record the operator's permission decision for the package.
+
+    Grants are **per-package**, not per-connection: two
+    connections backed by the same package share the grant. The
+    response's ``package_key`` field reports which package the
+    grant was applied to, so callers are never surprised by
+    this scoping.
+
+    The grant is persisted on ``connector_packages`` (so it
+    survives restarts) AND mirrored into the supervisor's
+    in-memory state (so the next ``start`` sees it immediately,
+    without waiting for a bootstrap reload).
+
+    Order is DB-first, memory-second -- a crash between the two
+    leaves the DB ahead, and the next bootstrap rehydrates the
+    supervisor from the DB. The reverse order would silently
+    revoke a grant the operator believed was saved.
+    """
+    now_iso = to_iso(SystemClock().now())
+    async with db.session_factory() as sess:
+        try:
+            result = await grant_connection_permissions(
+                session=sess,
+                supervisor=supervisor,
+                connection_id=connection_id,
+                network=payload.network,
+                filesystem=payload.filesystem,
+                now_iso=now_iso,
+            )
+            await sess.commit()
+        except Exception as exc:
+            raise _http_from_error(exc) from exc
+
+    return GrantPermissionsResponse(**result)
+
+
+__all__ = ["router"]

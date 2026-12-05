@@ -113,9 +113,57 @@ async def client(db_config: DatabaseConfig) -> AsyncIterator[AsyncClient]:
     """
     from omweb.automation.api.v1.router import router as automation_router
 
+    from omweb.automation.connectors.supervisor import (
+        ConnectorSupervisor,
+    )
+
+    class _NoopRuntime:
+        """Runtime that refuses to start any process.
+
+        Keeps the standard ``client`` fixture usable for endpoints
+        that inject the supervisor (connections API) without
+        requiring a real connector process. Tests that need to
+        observe start/stop behavior build their own app with a
+        controllable runtime -- see
+        ``tests/integration/test_connections_endpoints.py``.
+        """
+
+        async def start(
+            self,
+            *,
+            package_key,
+            version,
+            entry_point,
+            connection_config,
+        ):
+            raise NotImplementedError(
+                "noop runtime: cannot start a connector in tests"
+            )
+
+        async def stop(self, *, package_key, version):
+            return None
+
+        async def health(self, *, package_key, version):
+            return False
+
+        async def is_running(self, *, package_key, version):
+            return False
+
+        async def stop_all(self):
+            return None
+
+    def _default_resolver(kind: str):
+        raise ValueError(
+            f"no channel registered for {kind!r} in test client"
+        )
+
     test_app = FastAPI()
     test_app.state.automation_db = db_config
     test_app.state.automation_paths = None
+    test_app.state.connector_supervisor = ConnectorSupervisor(
+        runtime=_NoopRuntime()
+    )
+    test_app.state.channel_resolver = _default_resolver
     test_app.include_router(automation_router, prefix="/api/automation/v1")
 
     transport = ASGITransport(app=test_app)

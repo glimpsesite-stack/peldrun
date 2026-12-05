@@ -2,7 +2,7 @@
   "id": "delegate_task",
   "name": "Delegate Task",
   "display_name": "Delegate Task",
-  "description": "Delegates a self-contained sub-task to a specialist sub-agent (for example 'code_architect', 'deep_researcher' or 'data_scientist') and returns its verified findings. Use it when a sub-task is narrowly scoped to one domain and a specialist can do it better than you. The specialist runs in its own isolated workspace with its own tools and step budget, and cannot delegate further. Always put every fact the specialist needs into 'instruction' and 'context_data': it does NOT see this conversation.",
+  "description": "Delegates a self-contained sub-task to a specialist sub-agent (for example 'code_architect', 'deep_researcher' or 'data_scientist') and returns its verified findings. Use it when a sub-task is narrowly scoped to one domain and a specialist can do it better than you. The specialist works inside the same workspace as the delegating agent (shared files and folders), with its own tools and step budget, and cannot delegate further. When delegating to several specialists in parallel, assign each one distinct files or folders to avoid write conflicts. Always put every fact the specialist needs into 'instruction' and 'context_data': it does NOT see this conversation.",
   "category": "system",
   "subcategory": "multi-agent",
   "tags": ["delegation", "multi-agent", "orchestration", "specialist", "sub-task", "handover", "team-lead"],
@@ -31,7 +31,7 @@
   "changelog_url": "https://peldrun.ai/tools/delegate_task/changelog",
 
   "short_description": "Hand a focused sub-task to a specialist sub-agent and receive its verified result.",
-  "store_description": "Built-in multi-agent delegation tool. The Team Lead agent can hand an isolated sub-task to a registered specialist agent. The specialist executes inside its own child workspace under a strict budget (steps, tokens, wall-clock time, number of child runs, parallelism), receives only its own authorized tools, and can never delegate further or terminate the parent run. The result, including any deliverable files, is returned to the delegating agent. The tool is available to the Team Lead agent only and is executed natively by the PELDRUN Core runtime.",
+  "store_description": "Built-in multi-agent delegation tool. The Team Lead agent can hand an isolated sub-task to a registered specialist agent. The specialist executes inside the delegating agent's workspace under a strict budget (steps, tokens, wall-clock time, number of child runs, parallelism), receives only its own authorized tools, and can never delegate further or terminate the parent run. The result, including any deliverable files, is returned to the delegating agent. The tool is available to the Team Lead agent only and is executed natively by the PELDRUN Core runtime.",
   "homepage": "https://peldrun.ai/tools/delegate_task",
   "docs_url": "https://docs.peldrun.ai/tools/delegate_task",
   "demo_url": null,

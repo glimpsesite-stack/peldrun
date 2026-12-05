@@ -157,6 +157,31 @@ class WorkflowExecutor:
                 running, expected_status=RunStatus.PENDING
             )
             run = running
+        elif run.status is RunStatus.WAITING_APPROVAL:
+            # Phase 11.2 resume path. The run was paused for
+            # approval; the operator has since approved it and
+            # the run was re-enqueued. The approval decision is
+            # durable (Phase 11.2's resume use case decides it
+            # BEFORE enqueuing), so the Policy Broker's
+            # ``find_approved`` will short-circuit with ``allow``
+            # on re-execution -- the ACTION step will not re-pause.
+            #
+            # ``error={}`` clears the ``waiting_approval`` pause
+            # marker from the run's error field. ``with_status``
+            # treats ``None`` as "keep current", so passing
+            # ``None`` (the default) would leave the stale marker
+            # in place; an empty dict is the correct signal for
+            # "no active error".
+            running = run.with_status(
+                RunStatus.RUNNING,
+                now_iso=now_iso,
+                error={},
+            )
+            await self.run_repo.update_status(
+                running,
+                expected_status=RunStatus.WAITING_APPROVAL,
+            )
+            run = running
 
         # Load workflow.
         workflow = await self.workflow_loader.load(

@@ -425,7 +425,7 @@ function MarkdownRendererInner({
             // style when the renderer shape changes between versions.
             return (
               <th
-                className="px-3.5 py-2 text-sm font-semibold align-top border border-border"
+                className="px-3.5 py-2 text-[15px] font-semibold align-center border border-border text-black"
                 style={{ textAlign: align ?? style?.textAlign }}
               >
                 {children}
@@ -436,7 +436,7 @@ function MarkdownRendererInner({
           td({ children, align, style }: any) {
             return (
               <td
-                className="px-3.5 py-2 border border-border text-black/90 text-sm align-top"
+                className="px-3.5 py-2 border border-border text-black/90 text-[14px] align-center"
                 style={{ textAlign: align ?? style?.textAlign }}
               >
                 {children}

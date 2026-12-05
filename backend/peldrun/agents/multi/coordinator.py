@@ -37,6 +37,7 @@ from peldrun.engine.runner import AgentRunner, RunnerConfig, StepExecutableAgent
 from peldrun.engine.state import ExecutionState, ExecutionStatus, MessageRole
 from peldrun.events.emitter import EventEmitter
 from peldrun.events.schema import EventType, PeldrunEvent
+from peldrun.events.terminal import is_terminal_event_value
 from peldrun.runtime.contract import (
     AgentSpec,
     HumanInputRequest,
@@ -52,6 +53,27 @@ logger = logging.getLogger("peldrun.agents.multi.coordinator")
 
 ExecuteCallable = Callable[..., Awaitable[RunResult]]
 ToolResolverCallable = Callable[..., List[Any]]
+
+# Child events that must never be forwarded to the parent stream. Terminal
+# events are filtered separately through ``is_terminal_event_value``.
+_CHILD_LIFECYCLE_EVENT_VALUES: frozenset = frozenset(
+    {"snapshot", "run_started", "run_status", "ask_human"}
+)
+
+
+def _resolve_shared_workspace(parent_root: Any, child_run_id: Any = None) -> Path:
+    """
+    Return the delegating agent's own workspace root for a child run.
+
+    Delegated children must operate on the same workspace as their parent so
+    that every agent reads and writes the same project files. No per-child
+    sub-directory is created. ``child_run_id`` is accepted only to stay
+    call-compatible with ``resolve_child_workspace``.
+    """
+    root = Path(str(parent_root)).expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
 
 _PROHIBITED_CHILD_TOOLS: Set[str] = {"delegate_task", "delegate", "terminate"}
 _WRITE_OR_EXEC_TOOLS: Set[str] = {
@@ -909,10 +931,10 @@ class MultiAgentCoordinator:
                     duration_seconds=round(time.time() - start_time, 3),
                 )
 
-            # Establish isolated child filesystem sandbox
+            # Resolve the shared workspace root (children operate inside the parent workspace)
             parent_ws = task.workspace_root or self.workspace_root or "."
             try:
-                child_ws_path = resolve_child_workspace(
+                child_ws_path = _resolve_shared_workspace(
                     parent_root=parent_ws,
                     child_run_id=child_run_id,
                 )
@@ -986,10 +1008,20 @@ class MultiAgentCoordinator:
             timeout_seconds = budget.timeout_seconds if budget and budget.timeout_seconds else self.step_timeout_seconds
 
             async def bridge_child_event(ev: PeldrunEvent) -> None:
-                ev_copy = ev.model_copy(deep=True)
+                ev_type_value = str(getattr(ev.type, "value", ev.type))
+                if (
+                    is_terminal_event_value(ev_type_value)
+                    or ev_type_value in _CHILD_LIFECYCLE_EVENT_VALUES
+                ):
+                    # Child terminal/lifecycle events must never reach the parent
+                    # emitter: its terminal guard would mark the PARENT run as finished
+                    # and the parent's real FINAL event would be silently dropped.
+                    return
+                ev_copy = ev.model_copy(update={"run_id": parent_id_str}, deep=True)
                 ev_copy.metadata["parent_run_id"] = parent_id_str
                 ev_copy.metadata["child_run_id"] = str(child_run_id)
                 ev_copy.metadata["delegated_agent"] = task.target_agent_id
+                ev_copy.metadata["child_event_type"] = ev_type_value
                 ev_copy.metadata["task_id"] = str(task.task_id)
 
                 if ev.type == EventType.STEP_START:
@@ -1013,7 +1045,10 @@ class MultiAgentCoordinator:
                 project_id = getattr(self._parent_request.workspace, "project_id", None) if self._parent_request else None
 
                 child_ws_ctx = WorkspaceContext(
-                    workspace_id=str(child_run_id),
+                    workspace_id=str(
+                        getattr(getattr(self._parent_request, "workspace", None), "workspace_id", None)
+                        or child_run_id
+                    ),
                     root_path=effective_workspace,
                     chat_id=chat_id,
                     project_id=project_id,

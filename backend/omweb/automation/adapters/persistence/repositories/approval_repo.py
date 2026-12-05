@@ -250,6 +250,59 @@ class SqlApprovalRepository:
         return int(result.rowcount or 0)
 
     # ------------------------------------------------------------------
+    # Reads (Phase 11.2)
+    # ------------------------------------------------------------------
+
+    async def get(
+        self, approval_id: str
+    ) -> Approval | None:
+        """Return the approval by ID, or ``None`` if absent.
+
+        Uses ``populate_existing=True`` per ADR-001 / HANDOFF §7.2
+        so a read right after a ``decide_approval`` call sees the
+        fresh ``status`` instead of the cached row.
+        """
+        if not approval_id:
+            raise ValueError("approval_id must be non-empty.")
+
+        stmt = (
+            select(ApprovalModel)
+            .where(ApprovalModel.id == approval_id)
+            .execution_options(populate_existing=True)
+        )
+        row = (await self._session.execute(stmt)).scalar_one_or_none()
+        return self._to_dto(row) if row else None
+
+    async def list_approvals(
+        self,
+        *,
+        status: str | None = None,
+        run_id: str | None = None,
+        automation_id: str | None = None,
+        limit: int = 50,
+    ) -> list[Approval]:
+        """Return approvals matching the supplied filters."""
+        effective_limit = min(int(limit), 200)
+        stmt = (
+            select(ApprovalModel)
+            .order_by(ApprovalModel.requested_at.desc())
+            .limit(effective_limit)
+            .execution_options(populate_existing=True)
+        )
+        if status is not None:
+            stmt = stmt.where(ApprovalModel.status == status)
+        if run_id is not None:
+            stmt = stmt.where(ApprovalModel.run_id == run_id)
+        if automation_id is not None:
+            stmt = stmt.where(
+                ApprovalModel.automation_id == automation_id
+            )
+        rows = (
+            (await self._session.execute(stmt)).scalars().all()
+        )
+        return [self._to_dto(r) for r in rows]
+
+    # ------------------------------------------------------------------
     # Mapping
     # ------------------------------------------------------------------
 

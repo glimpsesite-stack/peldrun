@@ -227,7 +227,9 @@ class ContextBridge:
 
         prompt_sections.append(
             "[SYSTEM BOUNDARY]\n"
-            "You are executing as an autonomous specialist sub-agent in an isolated workspace sandbox. "
+            "You are executing as an autonomous specialist sub-agent inside the SAME workspace as the delegating agent. "
+            "Use the workspace root directly: create files and folders there, and do NOT create a private or per-agent sub-folder unless the directive explicitly asks for one. "
+            "Other agents may be working in parallel, so only modify the files assigned to you. "
             "Focus exclusively on completing the directive above and producing clean deliverables."
         )
 
