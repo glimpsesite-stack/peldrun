@@ -338,6 +338,53 @@ export interface StepGroup {
 // ==========================================
 // Multi-Agent Domain Contracts (Phase M3)
 // ==========================================
+
+/**
+ * Fine-grained activity event emitted INSIDE a delegated child run.
+ *
+ * Reduced from the raw SSE stream by `applyChildEvent`
+ * (`lib/child-run-reducer.ts`) and rendered by `ChildRunLane`.
+ * These events are NEVER mixed into the parent timeline — that
+ * separation is the whole point: a delegated specialist's thoughts
+ * and tool calls must not pollute the coordinator's step trace.
+ *
+ * `text` is used by `thought`, `chunk`, `step`, and `error` kinds.
+ * `toolCallId` / `toolName` / `args` / `liveOutput` / `output` are
+ * used by the `tool` kind only.
+ */
+export type ChildEventKind = "step" | "thought" | "chunk" | "tool" | "error";
+
+export interface ChildEvent {
+  /** Stable identifier — safe as a React key. */
+  id: string;
+  kind: ChildEventKind;
+  /** 1-based step number inside the child's own timeline. */
+  step: number;
+  /** Arrival timestamp (ms since epoch). */
+  at: number;
+  /** Text payload for thought / chunk / step / error kinds. */
+  text?: string;
+  /** Tool invocation correlation id (`tool_call_id`). */
+  toolCallId?: string;
+  /** Tool name as reported by the backend (e.g. `str_replace_editor`). */
+  toolName?: string;
+  /** Parsed tool arguments. */
+  args?: Record<string, unknown>;
+  /** Lifecycle status for the `tool` kind. */
+  status?: "running" | "completed" | "failed";
+  /**
+   * Accumulated raw output (stdout + stderr + output) streamed WHILE
+   * the tool executes. Capped at `MAX_LIVE_OUTPUT_CHARS` by the
+   * reducer so a runaway tool cannot exhaust memory.
+   */
+  liveOutput?: string;
+  /**
+   * Authoritative tool result from the `observation` event. Truncated
+   * to `MAX_OBSERVATION_CHARS` by the reducer.
+   */
+  output?: string;
+}
+
 export interface ChildRunState {
   childRunId: string;
   parentRunId: string;
@@ -353,6 +400,36 @@ export interface ChildRunState {
   tokensUsed?: number;
   costNanoUsd?: number;
   error?: string | null;
+
+  // -----------------------------------------------------------------
+  // Live child timeline (populated by `applyChildEvent`).
+  //
+  // The three fields below are OPTIONAL on purpose: historical runs
+  // loaded from `session.json` may only carry `steps` (the coarse
+  // StepGroup array) and never had fine-grained events persisted.
+  // Consumers MUST treat `undefined` as an empty timeline.
+  // -----------------------------------------------------------------
+
+  /**
+   * Ordered activity events inside this child run. Appended by the
+   * reducer in arrival order; consecutive `thought` / `chunk` events
+   * on the same step are merged to keep the array compact.
+   */
+  events?: ChildEvent[];
+
+  /**
+   * One-line description of what the child is currently doing
+   * (e.g. `"Thinking"`, `"Running str_replace_editor"`). Rendered by
+   * `ActiveAgentsStrip`. `undefined` until the first event arrives.
+   */
+  activity?: string;
+
+  /**
+   * Timestamp of the last event applied to this child. The UI uses it
+   * to detect a stuck child (no events for N seconds). `undefined`
+   * until the first event arrives.
+   */
+  lastEventAt?: number;
 }
 
 export interface DelegationApprovalRequest {

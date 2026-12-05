@@ -7,37 +7,48 @@
  * and prevents accidental divergence between producer/consumer signatures.
  */
 
-/** Live state of a child (delegated) run spawned by a parent agent. */
-export interface ChildRunState {
-  childRunId: string;
-  parentRunId: string;
-  taskId: string;
-  targetAgentId: string;
-  instruction: string;
-  status: "running" | "completed" | "failed" | "cancelled";
-  startedAt: number;
-  steps: any[];
-  deliverables: any[];
-  tokensUsed?: any;
-  durationSeconds?: number;
-  error?: string;
-}
+// ---------------------------------------------------------------------------
+// ChildRunState is re-exported from `@/lib/types` instead of being
+// re-declared here.
+//
+// History: this file used to declare a parallel interface with a
+// narrower `status` union (missing "pending"), looser
+// `steps: any[]` / `deliverables: any[]` types, and WITHOUT the
+// `events` / `activity` / `lastEventAt` fields that back the live
+// multi-agent UI. The two shapes were structurally compatible at
+// RUNTIME but diverged under TypeScript's contravariance rules for
+// `React.Dispatch<React.SetStateAction<T>>`:
+//
+//   TS2345: Argument of type 'Dispatch<SetStateAction<Record<...,
+//           chat-container.ChildRunState>>>' is not assignable to
+//           parameter of type 'Dispatch<SetStateAction<Record<...,
+//           lib.ChildRunState>>>'.
+//
+// Collapsing to a single `export type { ... }` (same identifier,
+// SAME REFERENCE as `@/lib/types.ChildRunState`) removes the
+// divergence from the type system's perspective: the two names now
+// denote one type, so `Dispatch` invariance cannot trigger the error
+// again. Callers on both sides — `use-sse-stream.ts` and every
+// component that imports `ChildRunState` from `@/lib/types` — see
+// the exact same shape.
+//
+// If the container ever needs a field that `@/lib/types.ChildRunState`
+// does not provide, extend the lib type. Do NOT re-fork the interface
+// here.
+// ---------------------------------------------------------------------------
+export type { ChildRunState } from "@/lib/types";
 
 
-/**
- * Pending delegation approval request awaiting a human decision.
- * Resolved requests are removed from the pending map by the SSE handler.
- */
-export interface DelegationApprovalRequest {
-  approvalRequestId: string;
-  taskId: string;
-  parentRunId: string;
-  targetAgentId: string;
-  instruction: string;
-  status: "pending" | "resolved";
-  timeoutSeconds: number;
-  createdAt: number;
-}
+// ---------------------------------------------------------------------------
+// DelegationApprovalRequest — re-exported from `@/lib/types` for the
+// same reason as ChildRunState above. The lib version adds optional
+// `decision` and `editedInstruction` fields that the multi-agent UI
+// uses when a reviewer edits the delegation instruction in-place.
+// The extra fields are OPTIONAL, so every existing assignment in
+// `use-sse-stream.ts` (which sets only the base six fields) remains
+// valid — the missing optionals default to `undefined` at runtime.
+// ---------------------------------------------------------------------------
+export type { DelegationApprovalRequest } from "@/lib/types";
 
 /** Props accepted by the top-level ChatContainer component. */
 export interface ChatContainerProps {

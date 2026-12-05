@@ -192,9 +192,23 @@ export function HistoricalTurn({
         />
       )}
 
-      {/* Historical Subtask Tree */}
+      {/* Historical Subtask Tree.
+          `parentAgentId` comes from `turn.agentId` (the agent that
+          actually produced THIS turn), NOT from the currently-selected
+          agent. Without this, a turn archived while the user was on
+          "peldrun" would render its handoff banners as
+          "Unknown → Specialist" the moment the user switched agents
+          in the EngineSelector — or, equivalently, "Wrong → Specialist"
+          after a page refresh.
+          `turn.agentId` is `undefined` on turns that predate the field;
+          AgentChip falls back to "peldrun" in that case, which matches
+          the historical default for the vast majority of sessions. */}
       {turn.childRuns && Object.keys(turn.childRuns).length > 0 && (
-        <SubtaskTree childRuns={turn.childRuns} onSelectFile={onSelectFile} />
+        <SubtaskTree
+          childRuns={turn.childRuns}
+          parentAgentId={turn.agentId}
+          onSelectFile={onSelectFile}
+        />
       )}
 
       {turn.finalResult && (

@@ -653,6 +653,15 @@ export function ChatContainer({
   // even if the user switches modes before sending the next message.
   const runStartModeRef = useRef<"agent" | "chat">(execMode);
 
+  // Capture the AGENT that produced the current run, so the archived
+  // turn carries the correct `parentAgentId` for its child handoff
+  // banners. Mirrors `runStartProviderRef` / `runStartModelRef`: if
+  // the user changes the agent selection between turns, historical
+  // turns must keep showing the agent that actually ran them — not
+  // the current selection. `null` before any run has started; falls
+  // back to the current `selectedAgentId` in the archive block.
+  const runStartAgentIdRef = useRef<string | null>(selectedAgentId || null);
+
   // Guards `handleStartTask` against concurrent sends. `status` is a
   // closure snapshot, so two sends in the same tick (double Enter) or a
   // send during the attachment-upload await both still see "completed"
@@ -1611,6 +1620,20 @@ export function ChatContainer({
               activeGeneratedImages.length > 0
                 ? [...activeGeneratedImages]
                 : [],
+            // Preserve delegated child-run state so the archived turn
+            // renders the same SubtaskTree the live turn showed.
+            // `childRuns` is omitted (undefined) for turns that never
+            // delegated — keeps the ChatTurn shape compact and lets
+            // HistoricalTurn's `turn.childRuns && ...` guard skip the
+            // tree entirely.
+            childRuns:
+              Object.keys(activeChildRuns).length > 0
+                ? { ...activeChildRuns }
+                : undefined,
+            // Agent that ran this turn (the "from" side of every child
+            // handoff banner). Captured at run START time — same
+            // rationale as `provider` / `model` above.
+            agentId: runStartAgentIdRef.current ?? selectedAgentId,
             // ChatTurn.model is typed `string | undefined`. Coerce
             // `null` (unselected) to `undefined` so the shape matches
             // the historical contract without forcing a fake default.
@@ -1668,6 +1691,10 @@ export function ChatContainer({
       runStartProviderRef.current = activeProvider;
       runStartModelRef.current = activeModelName;
       runStartModeRef.current = effectiveMode as "agent" | "chat";
+      // Update AFTER the archive above, so the archive read the
+      // PREVIOUS run's agent id from this ref. Same ordering as
+      // provider/model/mode.
+      runStartAgentIdRef.current = selectedAgentId || null;
 
       setInputValue("");
       setLandingAttachedFiles([]);
@@ -2008,6 +2035,7 @@ export function ChatContainer({
         runStartProviderRef.current = activeProvider;
         runStartModelRef.current = activeModelName;
         runStartModeRef.current = execMode;
+        runStartAgentIdRef.current = selectedAgentId || null;
 
         const targetChatId = activeChatId;
         const effectiveMode = execMode;
@@ -2416,6 +2444,19 @@ export function ChatContainer({
             tokensPerSecond={currentTokensPerSecond}
             activeChildRuns={activeChildRuns}
             pendingApprovals={pendingApprovals}
+            // The delegating agent for the CURRENT turn. Every child
+            // handoff banner renders "Coordinator → Coder" (and back
+            // when the child returns) using this id, so the parent
+            // side of the arrow is never "Unknown".
+            //
+            // `selectedAgentId` is the agent the user picked in the
+            // agent selector; it is the same value sent to the
+            // backend as `agent_id` in the POST /api/run body (see
+            // startTaskInner), so the UI can never disagree with the
+            // run that actually executed. The fallback to "peldrun"
+            // (the built-in coordinator) covers the boot window
+            // before the chat store hydrates.
+            parentAgentId={selectedAgentId || "peldrun"}
             onApproveDelegation={handleApproveDelegation}
             onRejectDelegation={handleRejectDelegation}
             activeGeneratedImages={activeGeneratedImages}

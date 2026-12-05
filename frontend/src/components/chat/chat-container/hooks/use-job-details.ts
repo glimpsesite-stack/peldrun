@@ -6,7 +6,8 @@ import type { AttachedUserFile, ChatTurn } from "@/components/chat/chat-thread";
 import type { StepEvent } from "@/components/chat/chat-timeline";
 import { safeRender } from "../utils";
 import type { ChatStatus, TokenUsage, UsageMetrics } from "../types";
-import type { GeneratedImage } from "@/lib/types";
+import type { ChildRunState, GeneratedImage } from "@/lib/types";
+import { hydrateChildRunsFromEvents } from "@/lib/hydrate-child-runs";
 
 
 /**
@@ -174,6 +175,28 @@ interface UseJobDetailsParams {
    */
   setActiveGeneratedImages?: React.Dispatch<
     React.SetStateAction<GeneratedImage[]>
+  >;
+  /**
+   * Setter for the CURRENT turn's delegated child-run state.
+   *
+   * Populated by `hydrateChildRunsFromEvents(data.events)` when the
+   * job is loaded — the same map that the live SSE path builds from
+   * `child_run_started` / `thought` / `tool_output` / `observation`
+   * events. Without this, a page refresh during (or after) a
+   * delegated run leaves `activeChildRuns` empty because:
+   *
+   *   * The SSE stream is not yet connected.
+   *   * Once it connects, `after_sequence` skips the historical
+   *     child events that produced `activeChildRuns` — only NEW
+   *     events reflow.
+   *
+   * Optional so read-only consumers (history viewers, tests) can
+   * omit it — when missing, child-run hydration is skipped and the
+   * current turn renders without the SubtaskTree (same behavior as
+   * pre-delegation turns).
+   */
+  setActiveChildRuns?: React.Dispatch<
+    React.SetStateAction<Record<string, ChildRunState>>
   >;
   setCurrentStepNum: (n: number) => void;
   currentStepNumRef: React.MutableRefObject<number>;
@@ -493,6 +516,114 @@ export function useJobDetails(params: UseJobDetailsParams) {
               // rendered by ChatThread from `data.events` (via
               // `setChatReasoningText`), not from this map.
               chatReasoningText: hydratedReasoningText,
+              // Delegated child-run snapshots for this ARCHIVED turn.
+              // Populated by the backend's `record_turn_and_sync`
+              // (see chat_storage_engine.py) whenever the turn
+              // produced one or more `delegate_task` invocations.
+              // Omitted for turns that never delegated — keeps
+              // `HistoricalTurn`'s `turn.childRuns && ...` guard
+              // cheap and skips the SubtaskTree entirely.
+              //
+              // Shape validation: `t.child_runs` is trusted as-is
+              // because the backend writes it from the same
+              // `ChildRunState` shape the frontend uses. Any
+              // corrupted entry will simply render as an empty lane
+              // (ChildRunLane guards `events ?? []`), not crash.
+              // Delegated child-run snapshots for this ARCHIVED turn.
+              //
+              // Resolution order:
+              //
+              //   1. EXPLICIT — `t.child_runs` written by the backend's
+              //      `record_turn_and_sync(..., child_runs=...)` call.
+              //      This is the compact form: a pre-reduced snapshot
+              //      with final `status` / `deliverables` / `tokensUsed`
+              //      / `durationSeconds` / `error` baked in, so the
+              //      frontend skips replaying events.
+              //
+              //   2. RECONSTRUCT — replay `t.events` through
+              //      `hydrateChildRunsFromEvents`, the SAME reducer
+              //      that powers live SSE ingestion
+              //      (`applyChildEvent`). This path is required today
+              //      because `peldrun_engine.py` does NOT call
+              //      `record_turn_and_sync` at all (that happens in the
+              //      dispatcher's post-run handler, which does not
+              //      currently forward `child_runs`). The child events
+              //      — `child_run_started` / `thought` / `tool_call` /
+              //      `observation` / `child_run_completed` — are
+              //      already present in `t.events` because they flow
+              //      through the same `dispatch_event` path as every
+              //      other SSE event, so the reducer rebuilds the
+              //      same `ChildRunState` map the user watched live.
+              //
+              //      Result: a page reload renders the identical
+              //      `SubtaskTree` — same lanes, same events, same
+              //      terminal status, same deliverables — with ZERO
+              //      backend changes required.
+              //
+              //   3. FALLBACK — `undefined` when neither source
+              //      produced a child (turn predates delegation, or
+              //      delegation was disabled). `HistoricalTurn`'s
+              //      `turn.childRuns && ...` guard then skips the
+              //      `SubtaskTree` entirely, matching pre-multi-agent
+              //      turns.
+              childRuns: (() => {
+                if (
+                  t.child_runs &&
+                  typeof t.child_runs === "object" &&
+                  !Array.isArray(t.child_runs) &&
+                  Object.keys(t.child_runs).length > 0
+                ) {
+                  return t.child_runs as Record<string, ChildRunState>;
+                }
+                const hydrated = hydrateChildRunsFromEvents(
+                  t.events || [],
+                );
+                return Object.keys(hydrated).length > 0
+                  ? hydrated
+                  : undefined;
+              })(),
+              // Agent that produced THIS turn — the "from" side of
+              // every child handoff banner. Written by
+              // `record_turn_and_sync(..., agent_id=...)` (see
+              // chat_storage_engine.py) when the caller supplies it.
+              // `undefined` on turns persisted before this field
+              // existed, in which case HistoricalTurn's `AgentChip`
+              // falls back to "peldrun" (the built-in coordinator
+              // identity) — the correct default for the vast
+              // majority of archived turns.
+              // Agent that produced THIS turn — the "from" side of
+              // every child handoff banner.
+              //
+              // Resolution order:
+              //
+              //   1. PER-TURN — `t.agent_id`, written by the backend's
+              //      `record_turn_and_sync(..., agent_id=...)` call.
+              //      Correct even if the user changed the agent
+              //      selection BETWEEN this turn and a later one.
+              //
+              //   2. SESSION-LEVEL — `data.agent_id`, the CURRENT
+              //      session's agent. Accurate for turns created
+              //      before this session's agent last changed. Wrong
+              //      only for turns that ran under a DIFFERENT agent
+              //      before a user switch — a cosmetic mislabel the
+              //      `HandoffBanner` tolerates gracefully (falls back
+              //      to `"peldrun"` label).
+              //
+              //   3. FALLBACK — `undefined`. `HistoricalTurn` passes
+              //      it to `SubtaskTree`, which forwards it to
+              //      `HandoffBanner`; `AgentChip` resolves
+              //      `undefined` to `"peldrun"` (the built-in
+              //      coordinator identity) — the correct default for
+              //      the vast majority of archived turns.
+              agentId: (() => {
+                if (typeof t.agent_id === "string" && t.agent_id) {
+                  return t.agent_id;
+                }
+                if (typeof data.agent_id === "string" && data.agent_id) {
+                  return data.agent_id;
+                }
+                return undefined;
+              })(),
               producedFiles: t.produced_files,
               attachedFiles: t.attachedFiles || undefined,
               usage: t.usage || undefined,
@@ -762,6 +893,34 @@ export function useJobDetails(params: UseJobDetailsParams) {
             // stale state from a previously opened session.
             p.setChatReasoningText("");
           }
+        }
+      }
+
+      // -----------------------------------------------------------------
+      // Hydrate the CURRENT turn's delegated child runs from the
+      // persisted event log.
+      //
+      // This block runs REGARDLESS of `data.status` because:
+      //   * A finished job has no live SSE to reflow the child events.
+      //   * A running job's SSE `after_sequence` skips historical
+      //     events, so it would only deliver the delta from this
+      //     point forward — the child's early `thought` / `tool_call`
+      //     events would never reach `activeChildRuns`.
+      //
+      // `hydrateChildRunsFromEvents` replays `data.events` through the
+      // SAME `applyChildEvent` reducer the live path uses, so a
+      // reloaded turn is indistinguishable from one that was watched
+      // live — same lanes, same events, same activity strings.
+      //
+      // Guard: only invoke the setter when the hydrator found at least
+      // one delegation. Overwriting `activeChildRuns` with `{}` for a
+      // turn that never delegated would be a no-op at best and could
+      // clobber state set by a concurrent live SSE event at worst.
+      // -----------------------------------------------------------------
+      if (p.setActiveChildRuns) {
+        const hydratedChildRuns = hydrateChildRunsFromEvents(data.events);
+        if (Object.keys(hydratedChildRuns).length > 0) {
+          p.setActiveChildRuns(hydratedChildRuns);
         }
       }
 

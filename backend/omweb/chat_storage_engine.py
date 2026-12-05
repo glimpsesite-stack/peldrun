@@ -282,10 +282,29 @@ class ChatStorageEngine:
         model_id: Optional[str] = None,
         steps: Optional[List[Dict[str, Any]]] = None,
         artifacts: Optional[List[str]] = None,
+        child_runs: Optional[Dict[str, Any]] = None,
+        agent_id: Optional[str] = None,
     ) -> Optional[Path]:
         """
         Record a completed conversation turn to session.json, persist log entries
         to chat.log, and automatically synchronize the session.context.json Sidecar file.
+
+        Parameters
+        ----------
+        child_runs:
+            Delegated child-run snapshots for this turn, keyed by
+            ``child_run_id``. Each value matches the frontend
+            ``ChildRunState`` shape (see ``@/lib/types``). Populated by
+            the multi-agent dispatcher when the parent run produced one
+            or more ``delegate_task`` invocations.
+
+            Persisting the runs is what allows ``HistoricalTurn`` to
+            re-render each child lane (and its ``events[]`` timeline)
+            after a page refresh — the live turn reads them from
+            ``activeChildRuns`` (SSE), but a restored turn reads them
+            from ``session.json``. Omitting this parameter keeps the
+            session file byte-identical to the pre-multi-agent format,
+            so no migration is required for turns that never delegated.
         """
         session_dir = self.chats_dir / chat_id
         session_dir.mkdir(parents=True, exist_ok=True)
@@ -316,6 +335,27 @@ class ChatStorageEngine:
             "steps": steps or [],
             "artifacts": artifacts or [],
         }
+        # Persist delegated child-run state ONLY when delegation actually
+        # occurred. Conditionally emitting the key keeps every pre-
+        # multi-agent turn byte-identical to the legacy format (no
+        # migration, no spurious empty dicts in session.json), while
+        # turns that did delegate carry enough data for HistoricalTurn
+        # to rebuild each ChildRunLane (with `events[]`, `activity`,
+        # `deliverables`, `status`, `targetAgentId`, ...) on reload.
+        #
+        # The frontend's hydration path (`use-job-details.ts`) maps
+        # this snake_case key to `ChatTurn.childRuns`; the field name
+        # is intentional and MUST NOT be camelCased here.
+        if child_runs:
+            turn_entry["child_runs"] = child_runs
+        # The agent that produced this turn (the "from" side of every
+        # child handoff banner). Consumed by the frontend's hydration
+        # path (`use-job-details.ts`) as `ChatTurn.agentId` and
+        # forwarded to `HistoricalTurn` -> `SubtaskTree` ->
+        # `HandoffBanner`. Conditionally emitted to keep legacy turns
+        # byte-identical when the caller does not supply it.
+        if agent_id:
+            turn_entry["agent_id"] = agent_id
 
         turns = session_data.setdefault("turns", [])
         turns.append(turn_entry)

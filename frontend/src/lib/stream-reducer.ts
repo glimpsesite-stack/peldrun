@@ -12,6 +12,7 @@ import {
   DelegationApprovalRequest,
   GeneratedImage,
 } from "./types";
+import { applyChildEvent, isChildRoutedEvent } from "./child-run-reducer";
 
 export const initialRunState = (jobId: string, prompt: string): RunState => ({
   jobId,
@@ -117,6 +118,27 @@ export function reduceEvent(state: RunState, event: SSEEnvelope): RunState {
     childRuns: { ...(state.childRuns || {}) },
     pendingApprovals: { ...(state.pendingApprovals || {}) },
   };
+
+  // Route events produced by a delegated child run into that child's own
+  // timeline. This block replaces the historical recursion through
+  // `reduceEvent`, which built a throwaway `RunState` per event and only
+  // preserved `steps` — silently discarding every `thought`, `chunk`,
+  // `tool_output`, and `observation` the child produced. `applyChildEvent`
+  // is a pure, side-effect-free reducer that keeps a compact
+  // `ChildEvent[]` per child so the parent timeline never receives
+  // child-internal noise and the child lane renders live without
+  // paying the parent reducer's full cost.
+  //
+  // `base.childRuns` is passed as-is (may be `undefined`); the child
+  // reducer treats an unknown child id as a no-op so events that arrive
+  // before `child_run_started` are dropped cleanly instead of being
+  // misapplied to the parent timeline.
+  if (isChildRoutedEvent(String(event.type), event)) {
+    return {
+      ...base,
+      childRuns: applyChildEvent(base.childRuns, String(event.type), event),
+    };
+  }
 
   const stepNum = event.step || 1;
   const stepId = event.step_id || (event.data && event.data.step_id);

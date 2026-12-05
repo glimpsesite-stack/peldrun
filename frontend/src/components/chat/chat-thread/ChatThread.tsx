@@ -103,6 +103,7 @@ export function ChatThread({
   activeChildRuns = {},
   pendingApprovals = {},
   activeGeneratedImages = [],
+  parentAgentId,
   onApproveDelegation,
   onRejectDelegation,
   onCancelSubtask,
@@ -395,6 +396,7 @@ export function ChatThread({
         {Object.keys(activeChildRuns || {}).length > 0 && (
           <SubtaskTree
             childRuns={activeChildRuns}
+            parentAgentId={parentAgentId}
             onCancelSubtask={onCancelSubtask}
             onSelectFile={onSelectFile}
           />

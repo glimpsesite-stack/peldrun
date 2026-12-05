@@ -25,6 +25,7 @@ import { resolveToolLabel, fetchToolManifest, ToolManifest } from "@/lib/tool-ic
 import { ToolIcon } from "@/app/stores/_components/ToolIcon";
 import { CodeBlock } from "@/components/chat/code-block";
 import { TerminalBlock } from "@/components/chat/terminal-block";
+import { HandoffBanner } from "@/components/chat/agents/HandoffBanner";
 
 function truncate(value: unknown, max = 80): string {
   if (typeof value !== "string") return "";
@@ -496,6 +497,26 @@ export function ToolCallCard({ tool, agentId }: ToolCallCardProps) {
         : "border-border bg-card/60"
       }`}
     >
+      {(tool.tool || "").toLowerCase().includes("delegate") && (
+        <div className="px-3 pt-2">
+          <HandoffBanner
+            fromAgentId={agentId}
+            toAgentId={String(
+              parsedArgs?.target_agent ??
+                parsedArgs?.targetAgentId ??
+                "specialist",
+            )}
+            instruction={String(parsedArgs?.instruction ?? "")}
+            status={
+              tool.status === "running"
+                ? "running"
+                : isFailed
+                ? "failed"
+                : "completed"
+            }
+          />
+        </div>
+      )}
       <button
         onClick={() => setIsOpen(!isOpen)}
         className="w-full flex items-center justify-between gap-2 px-3 py-2 hover:bg-muted/40 transition-colors cursor-pointer select-none"

@@ -30,6 +30,8 @@ import type { GeneratedImage } from "@/lib/types";
 import { runStreamManager } from "@/lib/run-stream-manager";
 import { useToolStreamBuffer } from "@/lib/use-tool-stream-buffer";
 import { useTextDeltaBuffer } from "./use-text-delta-buffer";
+import { isChildRoutedEvent } from "@/lib/child-run-reducer";
+import { useChildEventBuffer } from "@/lib/use-child-event-buffer";
 
 /**
  * Metadata for an MCP server that requires credentials before it can
@@ -202,6 +204,30 @@ export function useSseStream(params: UseSseStreamParams) {
   }, [params]);
 
   // -----------------------------------------------------------------
+  // Child-run event batching (extracted to `useChildEventBuffer`).
+  //
+  // The hook coalesces child events into one `setActiveChildRuns`
+  // call per animation frame, using the pure `applyChildEvent`
+  // reducer. Extracting it keeps this file focused on routing and
+  // lets the batching logic be tested in isolation. The three
+  // returned callbacks have stable identities (each is a
+  // `useCallback` with stable dependencies), so they can be safely
+  // referenced from other `useCallback`/`useEffect` dependency arrays
+  // in this hook without churn.
+  // -----------------------------------------------------------------
+  // `params.setActiveChildRuns` is typed against
+  // `chat-container/types.ChildRunState`, which now RE-EXPORTS
+  // `@/lib/types.ChildRunState` — the two names denote ONE type.
+  // `React.Dispatch<SetStateAction<T>>` invariance therefore no
+  // longer bites: the setter matches `useChildEventBuffer`'s
+  // parameter exactly. No cast, no unsafe assertion.
+  const {
+    push: enqueueChildEvent,
+    flush: flushChildQueue,
+    discard: clearChildQueue,
+  } = useChildEventBuffer(params.setActiveChildRuns);
+
+  // -----------------------------------------------------------------
   // Tool Output Streaming: per-chunk batching.
   //
   // `useToolStreamBuffer` accumulates raw chunks in a ref and flushes
@@ -310,6 +336,7 @@ export function useSseStream(params: UseSseStreamParams) {
 
   const closeStream = useCallback(() => {
     discardAllBuffers(); // a closed run must never publish buffered text
+    clearChildQueue(); // drop pending child events for the closing run
     // Drop the local subscription. This does NOT disconnect the
     // manager from the SSE stream — the manager owns the connection
     // lifecycle independently and may be tracking other jobs. To
@@ -327,7 +354,7 @@ export function useSseStream(params: UseSseStreamParams) {
       unsubscribeRef.current = null;
     }
     currentJobIdRef.current = null;
-  }, [discardAllBuffers]);
+  }, [discardAllBuffers, clearChildQueue]);
 
   const connectStream = useCallback(
     (
@@ -356,6 +383,9 @@ export function useSseStream(params: UseSseStreamParams) {
 
       currentJobIdRef.current = jobId;
       discardAllBuffers();
+      // Discard (not flush) the child queue: any pending child events
+      // belong to the PREVIOUS run and must not leak into the new one.
+      clearChildQueue();
       lastSeqRef.current = 0;
       lastModelRef.current = null;
       const resolvedChatId = chatId || jobId;
@@ -408,6 +438,20 @@ export function useSseStream(params: UseSseStreamParams) {
 
     /** Central event router keyed by the SSE event name. */
     const handleEventPayload = (eventType: string, payload: any) => {
+      // Events emitted by a delegated child run feed that child's own
+      // timeline (via `applyChildEvent`) and MUST NEVER mutate the
+      // parent's local state. Enqueue them into the rAF batch so
+      // per-chunk events coalesce into one `setActiveChildRuns` per
+      // frame.
+      if (isChildRoutedEvent(eventType, payload)) {
+        enqueueChildEvent(eventType, payload);
+        return;
+      }
+      // Lifecycle events (child_run_started / _completed / _failed /
+      // _cancelled) mutate the child record itself; any child events
+      // still in the batch must be applied FIRST so the record being
+      // finalized already contains its final activity.
+      if (eventType.startsWith("child_run_")) flushChildQueue();
       const ctx = p();
 
       // Ordering: buffered text must land BEFORE any state mutation that

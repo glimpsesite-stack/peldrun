@@ -125,6 +125,25 @@ export interface ChatTurn {
   provider?: string | null;
   mode?: "agent" | "chat";
   /**
+   * Agent that produced THIS turn — the delegating agent that appears
+   * on the "from" side of every child handoff banner.
+   *
+   * Captured at run START time by ChatContainer's
+   * `runStartAgentIdRef`, exactly like `provider` / `model`. Without
+   * this snapshot, changing the agent selection mid-run (or between
+   * turns) would relabel a historical turn with the wrong coordinator.
+   *
+   * Consumed by `HistoricalTurn` as `parentAgentId` on `SubtaskTree`
+   * so a restored turn's `HandoffBanner` reads
+   * "Coordinator → Coder" instead of "Unknown → Coder".
+   *
+   * `undefined` on turns that predate this field — `AgentChip` falls
+   * back to `"peldrun"` (the built-in coordinator identity), which
+   * is the correct visual default for the majority of archived
+   * turns.
+   */
+  agentId?: string;
+  /**
    * Accumulated reasoning text for this turn (Chat mode only).
    * Persisted so the "Reasoning" panel survives when the turn
    * is moved to history after a new message is sent.
@@ -228,6 +247,17 @@ export interface ChatThreadProps {
   tokensPerSecond?: number | null;
   activeChildRuns?: Record<string, ChildRunState>;
   pendingApprovals?: Record<string, DelegationApprovalRequest>;
+  /**
+   * Agent id that owns the CURRENT turn (the delegating agent — the
+   * "from" side of every child handoff). Forwarded to `SubtaskTree`
+   * so each `ChildRunLane` can render "Coordinator → Coder" rather
+   * than "Unknown → Coder".
+   *
+   * Optional because external consumers and old test fixtures may not
+   * pass it — `SubtaskTree` falls back to `"peldrun"` (the built-in
+   * coordinator identity) when missing.
+   */
+  parentAgentId?: string;
   /**
    * MODEL-GENERATED images for the CURRENT turn (Phase 6).
    *
