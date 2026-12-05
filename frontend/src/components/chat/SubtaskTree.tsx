@@ -65,7 +65,7 @@ export function SubtaskTree({
   const parallel = runningCount > 1;
 
   return (
-    <section className="rounded-xl border border-border bg-card/60 backdrop-blur-sm overflow-hidden my-3 shadow-xs">
+    <section className="rounded-sm border border-orange-50 bg-custom backdrop-blur-sm overflow-hidden my-3 shadow-sm">
       <div className="px-3.5 py-2.5 bg-muted/40 border-b border-border flex items-center justify-between">
         <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
           <GitFork size={14} className="text-primary" />

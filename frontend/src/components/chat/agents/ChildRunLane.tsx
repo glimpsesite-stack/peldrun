@@ -102,7 +102,7 @@ export function ChildRunLane({
   const events = child.events ?? [];
 
   return (
-    <div className="space-y-2 rounded-lg border border-border p-2">
+    <div className="space-y-2 rounded-md bg-card border border-border p-2">
       <HandoffBanner
         fromAgentId={parentAgentId}
         toAgentId={child.targetAgentId}
