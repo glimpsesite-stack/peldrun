@@ -54,7 +54,7 @@ from omweb.automation.domain.automation.status import (
 )
 from omweb.automation.domain.support.case import Case
 from omweb.automation.domain.support.lifecycle import (
-    ALLOWED_CASE_TRANSITIONS,
+    can_transition,
 )
 from omweb.automation.domain.support.message import (
     CaseMessage,
@@ -157,7 +157,7 @@ async def create_draft_reply(
     if (
         move_case_to_waiting_approval
         and case.status is not CaseStatus.WAITING_APPROVAL
-        and _can_transition(case, CaseStatus.WAITING_APPROVAL)
+        and can_transition(case.status, CaseStatus.WAITING_APPROVAL)
     ):
         updated_case = case.with_status(
             CaseStatus.WAITING_APPROVAL, now_iso=now_iso
@@ -181,13 +181,6 @@ async def create_draft_reply(
         case=updated_case,
         message=message,
         case_waiting_approval=waiting_approval,
-    )
-
-
-def _can_transition(case: Case, target: CaseStatus) -> bool:
-    """True when ``lifecycle.py`` allows ``case.status -> target``."""
-    return target in ALLOWED_CASE_TRANSITIONS.get(
-        case.status, frozenset()
     )
 
 

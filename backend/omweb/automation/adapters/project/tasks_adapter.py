@@ -44,9 +44,11 @@ from typing import Any
 
 from omweb.automation.ports.project_context import ProjectTask
 from omweb.automation.ports.project_tasks import (
+    CaseTaskLink,
     CreateTaskRequest,
     TASK_PRIORITIES,
     TASK_STATUSES,
+    TaskCommentRequest,
 )
 from omweb.automation.shared.errors import (
     NotFoundError,
@@ -341,6 +343,45 @@ class TasksAdapter:
         )
 
 
+class _CaseAwareTasksAdapter(TasksAdapter):
+    """``TasksAdapter`` that also exposes the Phase 13 extensions.
+
+    Only instantiated by ``build_tasks_adapter`` when the underlying
+    ``TaskManager`` supports ``add_comment`` and ``link_case``. The
+    subclass exists today so the wiring is ready the moment the
+    manager gains those methods; until then, the base
+    ``TasksAdapter`` is returned and ``supports_case_awareness``
+    correctly reports ``False``.
+    """
+
+    async def add_comment(self, request: TaskCommentRequest) -> None:
+        """Append one comment to the task's activity log."""
+        try:
+            self._tm.add_comment(
+                task_id=request.task_id,
+                body=request.body,
+                author=request.author,
+                occurred_at=request.occurred_at,
+                project_id=request.project_id,
+                idempotency_key=request.idempotency_key,
+            )
+        except Exception as exc:
+            raise ValidationError(str(exc)) from exc
+
+    async def link_case(self, link: CaseTaskLink) -> None:
+        """Persist a case <-> task association (idempotent on key)."""
+        try:
+            self._tm.link_case(
+                case_id=link.case_id,
+                task_id=link.task_id,
+                reason=link.reason,
+                project_id=link.project_id,
+                created_at=link.created_at,
+            )
+        except Exception as exc:
+            raise ValidationError(str(exc)) from exc
+
+
 def build_tasks_adapter() -> "TasksAdapter":
     """Construct a ``TasksAdapter`` bound to the canonical TaskManager.
 
@@ -357,11 +398,19 @@ def build_tasks_adapter() -> "TasksAdapter":
     (``STORAGE_ROOT / "projects_tasks.db"``), which is the same path
     ``omweb.routers.projects`` uses. Automation must not invent a
     second Tasks database (plan v2.0 section 33).
+
+    Returns the case-aware subclass when the manager exposes
+    ``add_comment`` / ``link_case``; otherwise returns the base
+    adapter, which keeps ``supports_case_awareness(port) == False``
+    and lets the application layer degrade cleanly.
     """
     from omweb.config import STORAGE_ROOT
     from omweb.projects.task_manager import TaskManager
 
-    return TasksAdapter(TaskManager(str(STORAGE_ROOT / "projects_tasks.db")))
+    manager = TaskManager(str(STORAGE_ROOT / "projects_tasks.db"))
+    if hasattr(manager, "add_comment") and hasattr(manager, "link_case"):
+        return _CaseAwareTasksAdapter(manager)
+    return TasksAdapter(manager)
 
 
 __all__ = ["TasksAdapter", "build_tasks_adapter"]

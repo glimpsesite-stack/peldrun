@@ -35,11 +35,13 @@ that looks like a bug six months later otherwise.
 Idempotency
 -----------
 
-The outbox idempotency key is ``case_reply:{message_id}``. Replaying
-the HTTP request (double click, retried fetch) therefore produces
-one delivery, not two -- ``enqueue_delivery`` returns the existing
-item. The message promotion is guarded the same way: only a DRAFT
-whose parent case matches can be promoted.
+The outbox idempotency key is ``case_reply:{case_id}:{reply_key}``,
+where ``reply_key`` is the caller-supplied token -- the request's
+``Idempotency-Key`` header, or a value the API generates once per
+click. Replaying the HTTP request (double click, retried fetch)
+therefore produces one delivery, not two -- ``enqueue_delivery``
+returns the existing item. The message promotion is guarded the
+same way: only a DRAFT whose parent case matches can be promoted.
 """
 
 from __future__ import annotations
@@ -64,9 +66,7 @@ from omweb.automation.domain.automation.status import (
 )
 from omweb.automation.domain.support.case import Case
 from omweb.automation.domain.support.contact import Contact
-from omweb.automation.domain.support.lifecycle import (
-    ALLOWED_CASE_TRANSITIONS,
-)
+from omweb.automation.domain.support.lifecycle import can_transition
 from omweb.automation.domain.support.message import (
     CaseMessage,
     new_outbound_message,
@@ -223,6 +223,38 @@ async def send_case_reply(
             repo=repo, case=case, contact=contact
         )
 
+    # Cross-check the draft channel against the case's *current*
+    # channel. A stale draft (created while the customer was still
+    # on Telegram, approved after they moved to email) would
+    # otherwise be enqueued through the wrong connection -- the
+    # outbox stores connection_id and channel_kind independently
+    # and does not itself detect the mismatch. The direct-text
+    # path derives ``channel`` from the case's messages, so this
+    # check is meaningful only for the draft path. Skipped when
+    # the case has no determinable channel (degenerate fixtures);
+    # the send path fails later with a clearer error in that case.
+    if draft is not None:
+        try:
+            current_channel = await _resolve_case_channel(
+                repo=repo, case=case, contact=contact
+            )
+        except ValidationError:
+            current_channel = None
+        if (
+            current_channel is not None
+            and channel != current_channel
+        ):
+            raise ValidationError(
+                f"Draft channel {channel!r} does not match the "
+                f"case's current channel {current_channel!r}.",
+                extra={
+                    "message_id": draft.id,
+                    "draft_channel": channel,
+                    "case_channel": current_channel,
+                    "case_id": case.id,
+                },
+            )
+
     recipient = _resolve_recipient(contact=contact, channel=channel)
 
     payload = _build_payload(
@@ -266,8 +298,8 @@ async def send_case_reply(
         was_draft = False
 
     updated_case = case
-    if mark_waiting_customer and _can_transition(
-        case, CaseStatus.WAITING_CUSTOMER
+    if mark_waiting_customer and can_transition(
+        case.status, CaseStatus.WAITING_CUSTOMER
     ):
         updated_case = case.with_status(
             CaseStatus.WAITING_CUSTOMER, now_iso=now_iso
@@ -398,13 +430,6 @@ def _default_subject(case: Case) -> str:
     """Reply subject derived from the case subject."""
     base = (case.subject or "your request").strip()
     return base if base.lower().startswith("re:") else f"Re: {base}"
-
-
-def _can_transition(case: Case, target: CaseStatus) -> bool:
-    """True when ``lifecycle.py`` allows ``case.status -> target``."""
-    return target in ALLOWED_CASE_TRANSITIONS.get(
-        case.status, frozenset()
-    )
 
 
 __all__ = [

@@ -70,13 +70,29 @@ CASE_TERMINAL_STATES: frozenset[CaseStatus] = frozenset(
 )
 
 
+def can_transition(
+    current: CaseStatus,
+    target: CaseStatus,
+) -> bool:
+    """Return True when the state machine allows `current -> target`.
+
+    Single source of truth for callers that need a boolean verdict
+    without catching exceptions (e.g. use cases deciding whether to
+    apply a best-effort status update). Callers that MUST fail on
+    an invalid transition should call ``assert_case_transition``
+    instead.
+    """
+    return target in ALLOWED_CASE_TRANSITIONS.get(
+        current, frozenset()
+    )
+
+
 def assert_case_transition(
     current: CaseStatus,
     target: CaseStatus,
 ) -> None:
     """Raise `ValidationError` if the case transition is not allowed."""
-    allowed = ALLOWED_CASE_TRANSITIONS.get(current, frozenset())
-    if target not in allowed:
+    if not can_transition(current, target):
         raise ValidationError(
             f"Invalid case status transition: "
             f"{current.value} -> {target.value}"

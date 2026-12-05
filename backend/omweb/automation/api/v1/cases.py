@@ -791,8 +791,14 @@ async def create_case_task_endpoint(
                     },
                 )
 
+            from datetime import datetime, timezone
+
             from omweb.automation.adapters.project.tasks_adapter import (
                 build_tasks_adapter,
+            )
+            from omweb.automation.ports.project_tasks import (
+                CaseTaskLink,
+                supports_case_awareness,
             )
 
             task_port = build_tasks_adapter()
@@ -819,6 +825,24 @@ async def create_case_task_endpoint(
                 idempotency_key=idempotency_key,
                 task_port=task_port,
             )
+
+            # Register the first-class case<->task association when the
+            # wired adapter supports it. Falls back silently to
+            # metadata-only linking (already set above) when it does
+            # not -- Phase 13 must not require the extension. The link
+            # ``reason`` reuses the idempotency key so the natural-key
+            # dedup logic on both sides (task_id and case link) stay
+            # aligned: same caller, same intent, one task, one link.
+            if supports_case_awareness(task_port):
+                await task_port.link_case(
+                    CaseTaskLink(
+                        case_id=case.id,
+                        task_id=task.id,
+                        reason=idempotency_key,
+                        project_id=case.project_id,
+                        created_at=datetime.now(timezone.utc),
+                    )
+                )
         except HTTPException:
             raise
         except Exception as exc:
