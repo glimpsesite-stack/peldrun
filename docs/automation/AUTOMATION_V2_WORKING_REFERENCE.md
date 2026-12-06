@@ -1,12 +1,4 @@
-# 📚 توثيق شامل — Workflow V2 الذي يعمل
 
-سأنشئ ملف توثيق احترافي بالإنجليزية (كملف نهائي في المشروع)، مع شرح عربي هنا.
-
-## 📄 الملف 1 من 1
-
-**📍 المسار:** `docs/AUTOMATION_V2_WORKING_REFERENCE.md`
-
-```markdown
 # Automation V2 — Working Reference
 
 This document captures the **verified working pattern** for building a
@@ -500,50 +492,4 @@ different name. In that case, update only `provider_id` and
 
 *End of reference — every claim in this document has been tested
 end-to-end against the running backend.*
-```
 
----
-
-## 🎯 ملخص عربي لما تعلمناه
-
-| القاعدة | الصيغة |
-|---|---|
-| **Template resolution** | `{{step_id.field}}` — **بدون `.output`** |
-| **نص الرسالة من trigger** | `{{trigger.content}}` |
-| **chat_id من trigger** | `{{trigger.sender_external_id}}` |
-| **رد الـ AI** | `{{ai_task_<id>.reply}}` |
-| **Event type في trigger** | `message.received` (بدون `telegram.`) |
-| **بعد PUT → Activate** | `POST /publish` إلزامي |
-| **فحص التسليم** | `/outbox?status=sent` (ليس `/deliveries`) |
-
----
-
-## 🚀 اختبر الآن
-
-**الـ workflow يعمل — جرّب:**
-
-| أرسل | الرد المتوقع |
-|---|---|
-| `Hello` | رد إنجليزي ذكي |
-| `كيف حالك؟` | رد عربي ذكي |
-| `What is 2+2?` | `4` |
-| `Tell me a joke` | نكتة |
-
-**كل رد مختلف = البوت ذكي حقيقي!**
-
----
-
-## 🎯 الخطوة التالية
-
-بعد أن يعمل الـ Echo الذكي، يمكنك:
-
-| الخيار | الوصف |
-|---|---|
-| **A** | إضافة `Condition` للتحكم في المسارات (مثلاً: إذا الرسالة تحتوي كلمة معينة، اتبع مساراً آخر) |
-| **B** | إضافة `HTTP Request` لاستدعاء API خارجي |
-| **C** | إضافة `Delay` للردود المؤجلة |
-| **D** | **اختبارات Unit** للمحرر (roundtrip، expression parser، store) |
-| **E** | تحسينات UI (NodeSearch Cmd+K، تحسين Debug Panel) |
-| **F** | إضافة `approval` node للموافقة قبل الردود الحساسة |
-
-**أي واحد تريد؟** أو أرسل رسالة تجريبية للبوت وأخبرني بالنتيجة.
