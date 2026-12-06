@@ -24,6 +24,8 @@ import {
   FolderTree,
   ChevronRight,
   ScrollText,
+  Bot,
+  LifeBuoy,
 } from "lucide-react";
 import { ProjectSourceControlPanel } from "@/features/source-control/components/project-source-control-panel";
 
@@ -43,6 +45,7 @@ const PAGE_LABELS: Record<string, string> = {
   "source-control": "Source Control",
   migration: "Migration",
   settings: "Settings",
+  automation: "Automation",
 };
 
 const fadeUp = {
@@ -131,6 +134,11 @@ export default function ProjectDashboardPage() {
   const [sessionsCount, setSessionsCount] = useState<number | null>(null);
   const [tasksCount, setTasksCount] = useState<number | null>(null);
   const [filesCount, setFilesCount] = useState<number | null>(null);
+  const [automationsCount, setAutomationsCount] = useState<number | null>(null);
+  const [automationEnabledCount, setAutomationEnabledCount] = useState<
+    number | null
+  >(null);
+  const [casesCount, setCasesCount] = useState<number | null>(null);
 
   useEffect(() => {
     if (!projectId) return;
@@ -201,6 +209,67 @@ export default function ProjectDashboardPage() {
         /* non-fatal */
       }
       if (!cancelled) setFilesCount(files ?? 0);
+
+      // ── Automations ──
+      // Counts automations scoped to this project. The `limit=1`
+      // optimisation keeps the network payload tiny — we only need
+      // the response's `count` field, not the items.
+      let automations: number | null = null;
+      try {
+        const res = await fetch(
+          `/api/automation/v1/automations?project_id=${encodeURIComponent(
+            projectId,
+          )}&include_deleted=false&limit=1`,
+          { credentials: "include", headers: { Accept: "application/json" } },
+        );
+        if (res.ok) {
+          const data = await res.json();
+          if (typeof data?.count === "number") automations = data.count;
+        }
+      } catch {
+        /* non-fatal */
+      }
+      if (!cancelled) setAutomationsCount(automations ?? 0);
+
+      // ── Enabled automations ──
+      // A second cheap request to surface "X enabled" in the info
+      // card. The backend does not return a status breakdown in a
+      // single response, so one extra `limit=1` query is the
+      // cheapest way to get the number.
+      let enabled: number | null = null;
+      try {
+        const res = await fetch(
+          `/api/automation/v1/automations?project_id=${encodeURIComponent(
+            projectId,
+          )}&status=enabled&include_deleted=false&limit=1`,
+          { credentials: "include", headers: { Accept: "application/json" } },
+        );
+        if (res.ok) {
+          const data = await res.json();
+          if (typeof data?.count === "number") enabled = data.count;
+        }
+      } catch {
+        /* non-fatal */
+      }
+      if (!cancelled) setAutomationEnabledCount(enabled ?? 0);
+
+      // ── Support cases ──
+      let cases: number | null = null;
+      try {
+        const res = await fetch(
+          `/api/automation/v1/cases?project_id=${encodeURIComponent(
+            projectId,
+          )}&status=all&limit=1`,
+          { credentials: "include", headers: { Accept: "application/json" } },
+        );
+        if (res.ok) {
+          const data = await res.json();
+          if (typeof data?.count === "number") cases = data.count;
+        }
+      } catch {
+        /* non-fatal */
+      }
+      if (!cancelled) setCasesCount(cases ?? 0);
     };
 
     fetchStats();
@@ -412,6 +481,16 @@ export default function ProjectDashboardPage() {
       color: "text-amber-500",
     },
     {
+      icon: Bot,
+      label: "Automations",
+      value: automationsCount === null ? "…" : String(automationsCount),
+      hint:
+        automationEnabledCount === null
+          ? "Loading…"
+          : `${automationEnabledCount} enabled`,
+      color: "text-rose-500",
+    },
+    {
       icon: Calendar,
       label: "Created",
       value: formatDate(project.created_at),
@@ -434,26 +513,29 @@ export default function ProjectDashboardPage() {
       title: "Manage Tasks",
       desc: "View and organize tasks",
       href: `/projects/${projectId}/tasks`,
-      color:
-        "text-emerald-500 group-hover:bg-emerald-500/20",
+      color: "text-emerald-500 group-hover:bg-emerald-500/20",
+    },
+    {
+      icon: Bot,
+      title: "Automation",
+      desc: "Triggers, workflows & runs",
+      href: `/projects/${projectId}/automation`,
+      color: "text-rose-500 group-hover:bg-rose-500/20",
     },
     {
       icon: FileText,
       title: "Notebook",
       desc: "Project notes and docs",
       href: `/projects/${projectId}/notebook`,
-      color:
-        "text-violet-500 group-hover:bg-violet-500/20",
+      color: "text-violet-500 group-hover:bg-violet-500/20",
     },
     {
       icon: GitBranch,
       title: "Source Control",
       desc: "Git repositories",
       href: `/projects/${projectId}/source-control`,
-      color:
-        "text-amber-500 group-hover:bg-amber-500/20",
+      color: "text-amber-500 group-hover:bg-amber-500/20",
     },
-
   ];
 
   const infoRows = [
@@ -675,7 +757,7 @@ export default function ProjectDashboardPage() {
           </div>
 
           {/* Stats */}
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
             {stats.map((stat) => {
               const Icon = stat.icon;
               return (
@@ -722,7 +804,7 @@ export default function ProjectDashboardPage() {
           <h2 className="text-xs font-semibold mb-3 text-muted-foreground uppercase tracking-wider">
             Quick Actions
           </h2>
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3">
             {actions.map((action) => {
               const Icon = action.icon;
               return (
@@ -758,6 +840,48 @@ export default function ProjectDashboardPage() {
               );
             })}
           </div>
+        </motion.div>
+
+        {/* Automation highlight */}
+        <motion.div variants={fadeUp} className="px-6 pt-2 pb-6">
+          <h2 className="text-xs font-semibold mb-3 text-muted-foreground uppercase tracking-wider">
+            Automation
+          </h2>
+          <Link
+            href={`/projects/${projectId}/automation`}
+            className="group block bg-card border border-card rounded-md p-5 hover:border-rb/40 hover:shadow-md transition-all"
+          >
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex items-start gap-3 min-w-0">
+                <div className="p-2 rounded-md bg-rose-500/10 text-rose-500 shrink-0">
+                  <Bot size={18} />
+                </div>
+                <div className="min-w-0">
+                  <div className="font-semibold text-sm mb-0.5">
+                    Project Automation
+                  </div>
+                  <div className="text-xs text-muted-foreground">
+                    {automationsCount === null
+                      ? "Loading…"
+                      : automationsCount === 0
+                        ? "No automations yet — create one to respond to events, schedules, or manual runs."
+                        : `${automationsCount} automation${
+                            automationsCount === 1 ? "" : "s"
+                          } · ${automationEnabledCount ?? 0} enabled · ${
+                            casesCount ?? 0
+                          } support case${casesCount === 1 ? "" : "s"}`}
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-1 text-xs text-muted-foreground group-hover:text-foreground transition-colors shrink-0">
+                <span>Open</span>
+                <ArrowRight
+                  size={13}
+                  className="group-hover:translate-x-0.5 transition-transform"
+                />
+              </div>
+            </div>
+          </Link>
         </motion.div>
 
         {/* Info */}

@@ -9,6 +9,7 @@ import {
   BriefcaseBusiness,
   Settings,
   Store,
+  SquareSparkles,
   History,
   PanelLeftClose,
   PanelLeft,
@@ -28,6 +29,7 @@ import { SystemHealthPill } from '@/components/layout/SystemHealthPill';
 const navItems = [
   { href: "/chat", icon: MessageSquare, label: "Chat" },
   { href: "/projects", icon: BriefcaseBusiness, label: "Projects" },
+  { href: "/automations", icon: SquareSparkles, label: "Automation" },
   { href: "/files", icon: LibraryBig, label: "Files" },
   { href: "/history", icon: History, label: "History" },
 

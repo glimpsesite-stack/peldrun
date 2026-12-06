@@ -1,0 +1,457 @@
+// frontend/src/app/automations/connections/page.tsx
+
+"use client";
+
+/**
+ * Connections list + guided create flow.
+ *
+ * Creation is a two-stage form:
+ *
+ *   Stage 1 — Basics: name, package, scope.
+ *   Stage 2 — Configuration: rendered dynamically from the selected
+ *             package's manifest (auth + config fields).
+ *
+ * Secrets are NOT submitted inline with the connection. The backend
+ * requires `POST /connections/{id}/secrets/{key}` per secret, and
+ * that route needs the connection_id — so secrets are posted
+ * immediately after the connection is created, in the same handler.
+ * If any single secret fails, the connection still exists (its
+ * config is valid); the page reports the failure as a warning and
+ * the user can retry the missing secrets from the detail page.
+ */
+
+import { useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
+import Link from "next/link";
+import {
+  Plug,
+  ChevronRight,
+  Plus,
+  Globe,
+  FolderKanban,
+  ArrowLeft,
+  Loader2,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Badge } from "@/components/ui/badge";
+import { showToast } from "@/components/ui/ToastNotification";
+import {
+  useConnection,
+  useConnections,
+  useConnectorPackage,
+  useConnectorPackages,
+  useCreateConnection,
+  useSetConnectionSecret,
+} from "@/features/automation/api/hooks";
+import { useProjectOptions } from "@/features/automation/lib/use-project-options";
+import { ConnectionForm } from "@/features/automation/components/ConnectionForm";
+import type { ConnectionListQuery } from "@/features/automation/api/client";
+
+type StatusFilter = ConnectionListQuery["status"];
+type Stage = "basics" | "config";
+
+export default function ConnectionsPage() {
+  const router = useRouter();
+
+  const [status, setStatus] = useState<StatusFilter>("active");
+  const [showCreate, setShowCreate] = useState(false);
+  const [stage, setStage] = useState<Stage>("basics");
+
+  // Stage 1 state
+  const [name, setName] = useState("");
+  const [packageId, setPackageId] = useState("");
+  const [scopeType, setScopeType] = useState<"global" | "project">("global");
+  const [projectId, setProjectId] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+
+  const { data, isLoading, error, refetch } = useConnections({ status });
+  const { data: packagesData } = useConnectorPackages({ status: "active" });
+  const { data: selectedPackage, isLoading: loadingPackage } =
+    useConnectorPackage(packageId || undefined);
+  const createMutation = useCreateConnection();
+  const setSecretMutation = useSetConnectionSecret();
+  const projects = useProjectOptions();
+
+  const connections = data?.items ?? [];
+  const packages = packagesData?.items ?? [];
+
+  const canAdvance =
+    name.trim().length > 0 &&
+    packageId.length > 0 &&
+    (scopeType === "global" || Boolean(projectId));
+
+  const handleCreate = async (
+    config: Record<string, unknown>,
+    secrets: Record<string, string>,
+  ) => {
+    setCreating(true);
+    try {
+      const created = await createMutation.mutateAsync({
+        name: name.trim(),
+        package_id: packageId,
+        scope_type: scopeType,
+        project_id: scopeType === "project" ? projectId : null,
+        config,
+      });
+
+      // Set secrets sequentially. A single failure must not lose the
+      // already-created connection — we report it and route to the
+      // detail page where the user can retry.
+      const failures: string[] = [];
+      for (const [key, value] of Object.entries(secrets)) {
+        try {
+          await setSecretMutation.mutateAsync({
+            id: created.connection_id,
+            secretKey: key,
+            body: { plaintext: value },
+          });
+        } catch (err) {
+          failures.push(
+            `${key}: ${err instanceof Error ? err.message : "Unknown"}`,
+          );
+        }
+      }
+
+      if (failures.length > 0) {
+        showToast.warning(
+          "Connection created; some secrets failed",
+          `${failures.length} secret(s) not set — retry from the detail page.`,
+        );
+      } else {
+        showToast.success("Connection created", created.name);
+      }
+
+      // Reset + navigate
+      setShowCreate(false);
+      setStage("basics");
+      setName("");
+      setPackageId("");
+      setScopeType("global");
+      setProjectId(null);
+      router.push(`/automations/connections/${created.connection_id}`);
+    } catch (err) {
+      showToast.error(
+        "Failed to create connection",
+        err instanceof Error ? err.message : "Unknown error",
+      );
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const packageSummary = useMemo(() => {
+    if (!selectedPackage) return null;
+    const manifest = selectedPackage.manifest as
+      | Record<string, unknown>
+      | undefined;
+    const fieldsCount =
+      manifest && typeof manifest === "object"
+        ? countManifestFields(manifest)
+        : 0;
+    return { fieldsCount };
+  }, [selectedPackage]);
+
+  return (
+    <div className="container mx-auto px-4 py-8 max-w-5xl">
+      <div className="flex items-center justify-between mb-6">
+        <div>
+          <h1 className="text-2xl font-bold flex items-center gap-2">
+            <Plug className="text-primary" size={22} />
+            Connections
+          </h1>
+          <p className="text-muted-foreground text-sm mt-1">
+            Configured connector instances (Telegram, email, webhook…).
+          </p>
+        </div>
+        <Button
+          onClick={() => {
+            setShowCreate((v) => !v);
+            setStage("basics");
+          }}
+          className="gap-2"
+          disabled={packages.length === 0}
+          title={
+            packages.length === 0
+              ? "Install a connector package first"
+              : "Create a new connection"
+          }
+        >
+          <Plus size={16} /> New connection
+        </Button>
+      </div>
+
+      {showCreate && (
+        <div className="border border-border rounded-lg p-4 mb-4 bg-card">
+          <div className="flex items-center justify-between mb-3">
+            <h2 className="text-sm font-semibold">
+              {stage === "basics" ? "Step 1 of 2 — Basics" : "Step 2 of 2 — Configuration"}
+            </h2>
+            {stage === "config" && (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => setStage("basics")}
+                className="gap-1.5"
+              >
+                <ArrowLeft size={12} /> Back
+              </Button>
+            )}
+          </div>
+
+          {stage === "basics" && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium mb-1">
+                    Name *
+                  </label>
+                  <input
+                    type="text"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="e.g. Support Bot"
+                    className="w-full px-2 py-1.5 bg-background border border-border rounded-md text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium mb-1">
+                    Package *
+                  </label>
+                  <select
+                    value={packageId}
+                    onChange={(e) => setPackageId(e.target.value)}
+                    className="w-full px-2 py-1.5 bg-background border border-border rounded-md text-sm"
+                  >
+                    <option value="">— select package —</option>
+                    {packages.map((p) => (
+                      <option key={p.package_id} value={p.package_id}>
+                        {p.name} ({p.package_key})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium mb-1">
+                    Scope
+                  </label>
+                  <select
+                    value={scopeType}
+                    onChange={(e) =>
+                      setScopeType(e.target.value as "global" | "project")
+                    }
+                    className="w-full px-2 py-1.5 bg-background border border-border rounded-md text-sm"
+                  >
+                    <option value="global">Global</option>
+                    <option value="project">Project</option>
+                  </select>
+                </div>
+                {scopeType === "project" && (
+                  <div>
+                    <label className="block text-xs font-medium mb-1">
+                      Project
+                    </label>
+                    <select
+                      value={projectId ?? ""}
+                      onChange={(e) => setProjectId(e.target.value || null)}
+                      className="w-full px-2 py-1.5 bg-background border border-border rounded-md text-sm"
+                    >
+                      <option value="">— select project —</option>
+                      {projects.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              {loadingPackage && (
+                <div className="text-xs text-muted-foreground flex items-center gap-1.5">
+                  <Loader2 size={11} className="animate-spin" />
+                  Loading package manifest…
+                </div>
+              )}
+
+              {packageSummary && (
+                <p className="text-xs text-muted-foreground">
+                  This package declares{" "}
+                  <strong>{packageSummary.fieldsCount}</strong> configuration
+                  field{packageSummary.fieldsCount === 1 ? "" : "s"}.
+                  You will fill them in the next step.
+                </p>
+              )}
+
+              <div className="flex items-center gap-2 pt-2 border-t border-border">
+                <Button
+                  size="sm"
+                  onClick={() => setStage("config")}
+                  disabled={!canAdvance || loadingPackage}
+                >
+                  Continue
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    setShowCreate(false);
+                    setStage("basics");
+                  }}
+                >
+                  Cancel
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {stage === "config" && (
+            <ConnectionForm
+              key={`${packageId}-form`}
+              manifest={selectedPackage?.manifest}
+              submitting={creating}
+              submitLabel="Create connection"
+              onSubmit={handleCreate}
+              onCancel={() => {
+                setShowCreate(false);
+                setStage("basics");
+              }}
+            />
+          )}
+        </div>
+      )}
+
+      <div className="flex items-center gap-2 mb-4">
+        <select
+          value={status}
+          onChange={(e) => setStatus(e.target.value as StatusFilter)}
+          className="h-8 px-2 bg-background border border-border rounded-md text-sm"
+        >
+          <option value="active">Active</option>
+          <option value="disabled">Disabled</option>
+          <option value="all">All</option>
+        </select>
+        <div className="ml-auto text-xs text-muted-foreground">
+          {connections.length} connection{connections.length === 1 ? "" : "s"}
+        </div>
+      </div>
+
+      {isLoading && (
+        <div className="space-y-2">
+          {Array.from({ length: 3 }).map((_, i) => (
+            <Skeleton key={i} className="h-20 w-full" />
+          ))}
+        </div>
+      )}
+
+      {error && (
+        <div className="p-4 bg-destructive/10 border border-destructive/30 rounded-lg text-sm">
+          <strong className="text-destructive">
+            Failed to load connections.
+          </strong>
+          <p className="text-muted-foreground mt-1">
+            {error instanceof Error ? error.message : "Unknown error"}
+          </p>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => refetch()}
+            className="mt-2"
+          >
+            Retry
+          </Button>
+        </div>
+      )}
+
+      {!isLoading && !error && connections.length === 0 && (
+        <div className="text-center py-16 bg-muted/30 border border-border rounded-lg">
+          <Plug
+            size={40}
+            className="mx-auto text-muted-foreground mb-3 opacity-50"
+          />
+          <h3 className="text-lg font-semibold mb-1">No connections yet</h3>
+          <p className="text-sm text-muted-foreground mb-4 max-w-md mx-auto">
+            {packages.length === 0
+              ? "Install a connector package first, then create a connection."
+              : "Create a connection to start receiving events."}
+          </p>
+          {packages.length > 0 && (
+            <Button onClick={() => setShowCreate(true)} className="gap-2">
+              <Plus size={16} /> Create first connection
+            </Button>
+          )}
+        </div>
+      )}
+
+      {!isLoading && !error && connections.length > 0 && (
+        <div className="space-y-2">
+          {connections.map((c) => (
+            <Link
+              key={c.connection_id}
+              href={`/automations/connections/${c.connection_id}`}
+              className="block border border-border rounded-lg p-3 bg-card hover:border-rb/40 transition-colors"
+            >
+              <div className="flex items-center gap-3">
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center gap-2 mb-1 flex-wrap">
+                    <span className="font-semibold text-sm">{c.name}</span>
+                    <Badge
+                      variant={c.status === "active" ? "success" : "neutral"}
+                    >
+                      {c.status}
+                    </Badge>
+                    <Badge
+                      variant={
+                        c.health === "healthy"
+                          ? "success"
+                          : c.health === "degraded"
+                            ? "warning"
+                            : "neutral"
+                      }
+                    >
+                      {c.health}
+                    </Badge>
+                    <span className="text-xs text-muted-foreground flex items-center gap-1">
+                      {c.scope_type === "project" ? (
+                        <FolderKanban size={10} />
+                      ) : (
+                        <Globe size={10} />
+                      )}
+                      {c.scope_type}
+                    </span>
+                  </div>
+                  <div className="text-xs text-muted-foreground font-mono">
+                    id: {c.connection_id.slice(0, 12)}…
+                  </div>
+                </div>
+                <ChevronRight
+                  size={14}
+                  className="text-muted-foreground shrink-0"
+                />
+              </div>
+            </Link>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function countManifestFields(manifest: Record<string, unknown>): number {
+  const candidates = [
+    (manifest.auth as Record<string, unknown> | undefined)?.fields,
+    (manifest.config as Record<string, unknown> | undefined)?.fields,
+    manifest.fields,
+  ];
+  for (const candidate of candidates) {
+    if (Array.isArray(candidate)) return candidate.length;
+    if (candidate && typeof candidate === "object") {
+      return Object.keys(candidate).length;
+    }
+  }
+  return 0;
+}
+
