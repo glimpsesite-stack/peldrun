@@ -27,6 +27,7 @@ from omweb.automation.api.v1 import (
     execution_events,
     nodes,
     workflow_graphs,
+    workflow_publish,
 )
 
 
@@ -38,6 +39,13 @@ router.include_router(
 )
 router.include_router(
     workflow_graphs.router,
+    prefix="/workflows",
+)
+# Publish endpoints. Mounted at the same /workflows prefix so
+# `POST /workflows/{id}/publish` and `GET /workflows/{id}/publish-status`
+# sit next to the graph endpoints they complement.
+router.include_router(
+    workflow_publish.router,
     prefix="/workflows",
 )
 router.include_router(

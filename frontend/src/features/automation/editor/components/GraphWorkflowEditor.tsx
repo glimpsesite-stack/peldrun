@@ -42,6 +42,7 @@ import { EditorToolbar } from "./EditorToolbar";
 import { ExecutionPanel } from "./ExecutionPanel";
 import { NodeConfigPanel } from "./NodeConfigPanel";
 import { NodeLibrary } from "./NodeLibrary";
+import { PublishStatusBadge } from "./PublishStatusBadge";
 import { ValidationPanel } from "./ValidationPanel";
 import { WorkflowCanvas } from "./WorkflowCanvas";
 
@@ -153,6 +154,15 @@ export function GraphWorkflowEditor({
   return (
     <ReactFlowProvider>
       <div className="h-full w-full flex flex-col">
+        <div className="flex items-center gap-2 shrink-0 border-b border-border bg-background px-3 h-9">
+          <span className="text-[10px] uppercase tracking-wide font-semibold text-muted-foreground">
+            Version
+          </span>
+          <PublishStatusBadge
+            automationId={automationId}
+            fallbackVersion={graph?.version ?? null}
+          />
+        </div>
         <EditorToolbar
           automationId={automationId}
           validation={validation}

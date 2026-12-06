@@ -126,6 +126,28 @@ export interface NodeListQuery {
   latest_only?: boolean;
 }
 
+// ---------------------------------------------------------------------------
+// Publish types
+// ---------------------------------------------------------------------------
+
+export interface PublishResponse {
+  automation_id: string;
+  published_version: number;
+  previous_version: number;
+  /** ISO 8601 timestamp of the moment the version became active. */
+  published_at: string;
+}
+
+export interface PublishStatusResponse {
+  automation_id: string;
+  /** Version triggers will execute. `null` for a brand-new automation. */
+  active_version: number | null;
+  /** Newest saved version, or `null` if nothing has been saved yet. */
+  latest_version: number | null;
+  /** True when `active_version === latest_version`. */
+  is_published: boolean;
+}
+
 export const nodeCatalogApi = {
   list: (params: NodeListQuery = {}, signal?: AbortSignal) =>
     request<NodeListResponse>(`nodes${qs(params)}`, { signal }),
@@ -214,6 +236,31 @@ export const graphApi = {
     request<WorkflowGraphResponse>(
       `workflows/${encodeURIComponent(automationId)}/graph/migrate${qs({ version })}`,
       { method: "POST", signal },
+    ),
+
+  /**
+   * Promote a workflow version to active. Passing `undefined` for
+   * `targetVersion` publishes the latest saved version, which is
+   * what the editor's "Activate" button does.
+   */
+  publish: (
+    automationId: string,
+    targetVersion?: number,
+    expectedRevision?: number,
+    signal?: AbortSignal,
+  ) =>
+    request<PublishResponse>(
+      `workflows/${encodeURIComponent(automationId)}/publish${qs({
+        target_version: targetVersion,
+        expected_revision: expectedRevision,
+      })}`,
+      { method: "POST", signal },
+    ),
+
+  publishStatus: (automationId: string, signal?: AbortSignal) =>
+    request<PublishStatusResponse>(
+      `workflows/${encodeURIComponent(automationId)}/publish-status`,
+      { signal },
     ),
 };
 

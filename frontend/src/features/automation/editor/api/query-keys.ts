@@ -41,4 +41,9 @@ export const editorKeys = {
     root: () => [...editorKeys.all, "run"] as const,
     byId: (runId: string) => [...editorKeys.run.root(), runId] as const,
   },
+
+  publishStatus: {
+    byAutomation: (automationId: string) =>
+      [...editorKeys.graph.byAutomation(automationId), "publish-status"] as const,
+  },
 };

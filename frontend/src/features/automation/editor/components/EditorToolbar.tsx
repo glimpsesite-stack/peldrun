@@ -27,6 +27,7 @@ import {
   Play,
   Redo2,
   RotateCw,
+  Rocket,
   Save,
   Undo2,
 } from "lucide-react";
@@ -39,6 +40,8 @@ import { showToast } from "@/components/ui/ToastNotification";
 import { computeLayout } from "../lib/graph-layout";
 import { useEditorStore } from "../store/editor-store";
 import type { ValidateResponse } from "../types";
+import { usePublishGraph } from "../hooks/use-publish-graph";
+import { usePublishStatus } from "../hooks/use-publish-status";
 import { useSaveGraph } from "../hooks/use-save-graph";
 import { useTestGraph } from "../hooks/use-test-graph";
 import { useValidateGraph } from "../hooks/use-validate-graph";
@@ -285,6 +288,12 @@ export function EditorToolbar({
         </span>
       </Button>
 
+      {/* Activate — promotes the latest draft to the version triggers
+          execute. Only meaningful when a newer version exists than
+          the one currently active, and never while dirty edits are
+          pending (the user must save those first). */}
+      <ActivateButton automationId={automationId} disabled={dirty} />
+
       {/* Spacer + status area */}
       <div className="flex-1 flex items-center justify-center gap-2 min-w-0">
         <StatusIndicator
@@ -404,5 +413,59 @@ function StatusIndicator({
       <CheckCircle2 size={11} />
       All changes saved
     </span>
+  );
+}
+
+/**
+ * "Activate" action. Renders only when publish-status reports a
+ * draft newer than the active version. Uses the latest-version
+ * behavior of the endpoint (no explicit target) so the button is a
+ * single click — no picker needed until multi-version history UI
+ * lands.
+ */
+function ActivateButton({
+  automationId,
+  disabled,
+}: {
+  automationId: string;
+  disabled: boolean;
+}) {
+  const { status, isSupported } = usePublishStatus(automationId);
+  const publishMutation = usePublishGraph(automationId);
+
+  // Hide entirely when the backend does not expose publish-status
+  // (older deployments). The status badge falls back to the plain
+  // version label; no Activate means no confusion.
+  if (!isSupported || !status) return null;
+
+  const { active_version, latest_version, is_published } = status;
+
+  // Nothing to activate — either nothing saved, or the latest is
+  // already active.
+  if (latest_version === null || is_published) return null;
+
+  return (
+    <Button
+      size="sm"
+      onClick={() => publishMutation.mutate({})}
+      disabled={disabled || publishMutation.isPending}
+      className="h-8 gap-1.5 text-xs bg-amber-600 hover:bg-amber-700 text-white"
+      title={
+        disabled
+          ? "Save your changes first, then activate."
+          : `Activate v${latest_version} (currently active: v${active_version ?? "?"})`
+      }
+    >
+      {publishMutation.isPending ? (
+        <Loader2 size={13} className="animate-spin" />
+      ) : (
+        <Rocket size={13} />
+      )}
+      <span className="hidden sm:inline">
+        {publishMutation.isPending
+          ? "Activating…"
+          : `Activate v${latest_version}`}
+      </span>
+    </Button>
   );
 }
