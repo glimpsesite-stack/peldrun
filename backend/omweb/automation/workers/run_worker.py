@@ -74,7 +74,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import suppress
-from typing import Callable
+from typing import Any, Awaitable, Callable
 
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -147,6 +147,23 @@ DispatcherFactory = Callable[[Run, Automation, AsyncSession], StepDispatcher]
 """V1-only: builds a per-run ``StepDispatcher`` scoped to ``automation``."""
 
 
+ServiceFactory = Callable[
+    [Run, Automation, AsyncSession],
+    Awaitable[Any],
+]
+"""V2-only: builds a per-run ``ExecutionServices`` for a graph run.
+
+Called after the run and its parent automation have been loaded.
+The factory receives the worker's current ``AsyncSession`` and
+MUST NOT commit or close it — the worker owns the transaction
+boundary.
+
+When no factory is provided, V2 runs execute WITHOUT services.
+Core-only workflows work; integration nodes that require
+services (telegram, email, ai) raise a clear ``ExecutionError``.
+"""
+
+
 _DEFAULT_RETRY = RetryPolicy(
     max_attempts=3,
     initial_backoff_seconds=1.0,
@@ -210,6 +227,7 @@ class RunWorker:
         *,
         # --- V2 runtime (new) ---
         catalog: NodeCatalog | None = None,
+        service_factory: ServiceFactory | None = None,
         # --- V1 runtime (legacy, kept for backward compat) ---
         workflow_loader: WorkflowLoader | None = None,
         dispatcher: StepDispatcher | None = None,
@@ -269,6 +287,7 @@ class RunWorker:
         # Runtime-specific attributes.
         self._mode = "v2" if has_v2_params else "v1"
         self._catalog = catalog
+        self._service_factory = service_factory
         self._workflow_loader = workflow_loader
         self._dispatcher = dispatcher
         self._dispatcher_factory = dispatcher_factory
@@ -308,6 +327,7 @@ class RunWorker:
                         sess=sess,
                         scheduler=scheduler,
                         leased=leased,
+                        now_iso=now_iso,
                     )
             except (LeaseLostError, ConcurrencyError) as exc:
                 logger.warning(
@@ -550,6 +570,49 @@ class RunWorker:
             scheduler=scheduler,
         )
 
+        # Build ExecutionServices for this run (integration nodes
+        # need it; core-only workflows ignore it).
+        services = None
+        if self._service_factory is not None:
+            automation = await self._get_automation(
+                sess=sess, automation_id=run.automation_id
+            )
+            if automation is not None:
+                try:
+                    services = await self._service_factory(
+                        run, automation, sess
+                    )
+                except Exception:
+                    logger.exception(
+                        "run_worker.service_factory_error",
+                        extra={
+                            "run_id": run.id,
+                            "automation_id": run.automation_id,
+                        },
+                    )
+                    await self._fail_run_and_queue(
+                        run_repo=run_repo,
+                        run=run,
+                        scheduler=scheduler,
+                        leased=leased,
+                        error={
+                            "code": "service_factory_failed",
+                            "message": (
+                                "Could not build ExecutionServices "
+                                "for this run."
+                            ),
+                        },
+                    )
+                    return
+            else:
+                logger.warning(
+                    "run_worker.automation_missing",
+                    extra={
+                        "run_id": run.id,
+                        "automation_id": run.automation_id,
+                    },
+                )
+
         state = await executor.execute(
             graph=compiled,
             run_id=run.id,
@@ -557,6 +620,7 @@ class RunWorker:
             queue_item_id=leased.queue_item_id,
             worker_id=self._worker_id,
             now_fn=lambda: to_iso(self._clock.now()),
+            services=services,
         )
 
         await self._apply_lifecycle_to_run(
@@ -639,8 +703,17 @@ class RunWorker:
         sess: AsyncSession,
         scheduler: ExecutionSchedulerPort,
         leased: LeasedItem,
+        now_iso: str,
     ) -> None:
-        """Execute via the V1 WorkflowExecutor + StepDispatcher."""
+        """Execute via the V1 WorkflowExecutor + StepDispatcher.
+
+        ``now_iso`` is threaded through from ``run_once()`` so tests
+        using a fixed timestamp see consistent values across the run,
+        its step-runs, and the queue-item completion timestamp. This
+        matches the pre-refactor V1 worker behavior and preserves the
+        invariant that a single ``run_once(now_iso=...)`` invocation
+        stamps every write with the same instant.
+        """
         run_repo = SqlRunRepository(sess)
         step_repo = SqlStepRunRepository(sess)
 
@@ -660,7 +733,7 @@ class RunWorker:
             )
             await executor.execute(
                 leased.run_id,
-                now_iso=to_iso(self._clock.now()),
+                now_iso=now_iso,
             )
         except (LeaseLostError, ConcurrencyError):
             # Preserve lease-loss semantics for the caller.
@@ -689,12 +762,13 @@ class RunWorker:
                     "code": "worker_execution_error",
                     "message": "Unknown execution failure.",
                 },
+                now_iso=now_iso,
             )
         else:
             await scheduler.complete(
                 leased.queue_item_id,
                 worker_id=self._worker_id,
-                now_iso=to_iso(self._clock.now()),
+                now_iso=now_iso,
             )
 
     async def _resolve_dispatcher_v1(
@@ -798,20 +872,38 @@ class RunWorker:
         scheduler: ExecutionSchedulerPort,
         leased: LeasedItem,
         error: dict,
+        now_iso: str | None = None,
     ) -> None:
-        """Report an unexpected failure with exponential backoff."""
+        """Report an unexpected failure with exponential backoff.
+
+        ``leased.attempt`` is the queue's view of how many times
+        this item has been leased; ``compute_backoff_seconds`` maps
+        that to a delay. When ``attempt`` reaches the retry policy's
+        max, the queue dead-letters the item.
+
+        ``now_iso`` is optional. When supplied by the caller (e.g.
+        ``_execute_leased_item_v1`` threading the run's fixed
+        timestamp through), it is used for the queue write. When
+        omitted (the V2 path, or unexpected exceptions in
+        ``run_once`` itself), the worker's clock is consulted.
+        """
         backoff = compute_backoff_seconds(
             _DEFAULT_RETRY, attempt=max(1, leased.attempt)
         )
+        if now_iso is None:
+            now_iso = to_iso(self._clock.now())
         try:
             await scheduler.fail(
                 leased.queue_item_id,
                 worker_id=self._worker_id,
                 error=error,
-                now_iso=to_iso(self._clock.now()),
+                now_iso=now_iso,
                 retry_after_seconds=int(backoff),
             )
         except (ConcurrencyError, SQLAlchemyError):
+            # The lease is gone or the DB is unavailable. Nothing
+            # we can do — log and move on. Recovery will pick up
+            # the item when the lease expires.
             logger.exception(
                 "run_worker.fail_report_error",
                 extra={
@@ -845,5 +937,22 @@ class RunWorker:
                 extra={"worker_id": self._worker_id},
             )
 
+    # ------------------------------------------------------------------
+    # Automation lookup (V2 services)
+    # ------------------------------------------------------------------
 
-__all__ = ["DispatcherFactory", "RunWorker"]
+    async def _get_automation(
+        self,
+        *,
+        sess: AsyncSession,
+        automation_id: str,
+    ) -> Automation | None:
+        """Load the automation row for a run. Returns None if gone."""
+        from omweb.automation.adapters.persistence.repositories.automation_repo import (
+            SqlAutomationRepository,
+        )
+        automation_repo = SqlAutomationRepository(sess)
+        return await automation_repo.get(automation_id)
+
+
+__all__ = ["DispatcherFactory", "RunWorker", "ServiceFactory"]

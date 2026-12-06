@@ -34,7 +34,7 @@ import {
   AutomationForm,
   type AutomationFormValues,
 } from "@/features/automation/components/AutomationForm";
-import { WorkflowEditor } from "@/features/automation/components/WorkflowEditor";
+import { WorkflowEditorLauncher } from "@/features/automation/editor/components/WorkflowEditorLauncher";
 import type { UpdateAutomationRequest } from "@/features/automation/types";
 
 export default function EditAutomationPage() {
@@ -199,9 +199,7 @@ export default function EditAutomationPage() {
           </p>
         </div>
 
-        <div className="bg-card border border-border rounded-lg p-4">
-          <WorkflowEditor automationId={automationId} />
-        </div>
+        <WorkflowEditorLauncher automationId={automationId} />
       </section>
 
       <ConfirmDialog />

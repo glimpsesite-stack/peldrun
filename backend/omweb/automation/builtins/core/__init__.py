@@ -20,8 +20,6 @@ Adding a new core node:
     3. Append ``(<NAME>_DEFINITION, <Name>Executor())`` to
        ``_BUILTIN_NODES``.
     4. Add a test in ``tests/unit/builtins/test_<name>.py``.
-
-No external imports from omweb/peldrun are allowed here.
 """
 
 from __future__ import annotations
@@ -35,9 +33,21 @@ from omweb.automation.builtins.core.condition import (
     CONDITION_DEFINITION,
     ConditionExecutor,
 )
+from omweb.automation.builtins.core.delay import (
+    DELAY_DEFINITION,
+    DelayExecutor,
+)
 from omweb.automation.builtins.core.end import (
     END_DEFINITION,
     EndExecutor,
+)
+from omweb.automation.builtins.core.transform import (
+    TRANSFORM_DEFINITION,
+    TransformExecutor,
+)
+from omweb.automation.builtins.core.trigger import (
+    TRIGGER_DEFINITION,
+    TriggerExecutor,
 )
 from omweb.automation.domain.nodes.definition import NodeDefinition
 from omweb.automation.ports.node_executor import NodeExecutor
@@ -52,7 +62,10 @@ _BUILTIN_NODES: tuple[
     tuple[NodeDefinition, NodeExecutor], ...
 ] = (
     (CONDITION_DEFINITION, ConditionExecutor()),
+    (DELAY_DEFINITION, DelayExecutor()),
     (END_DEFINITION, EndExecutor()),
+    (TRANSFORM_DEFINITION, TransformExecutor()),
+    (TRIGGER_DEFINITION, TriggerExecutor()),
 )
 """The canonical list of core nodes.
 

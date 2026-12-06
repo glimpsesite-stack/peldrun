@@ -734,6 +734,9 @@ async def lifespan(app: FastAPI):
 
         from omweb.automation.workers.run_worker import RunWorker
         from omweb.automation.application.nodes.catalog import NodeCatalog
+        from omweb.automation.application.nodes.runtime_catalog import (
+            set_runtime_catalog,
+        )
         from omweb.automation.builtins.core import register_builtin_nodes
 
         # Build the process-wide Node Catalog. This is the single
@@ -743,6 +746,36 @@ async def lifespan(app: FastAPI):
         # happens ONCE, here, before the worker starts.
         _node_catalog = NodeCatalog()
         register_builtin_nodes(_node_catalog)
+
+        # Register integration nodes (HTTP, and later Telegram /
+        # Email / AI). Each integration package exposes a
+        # ``register_<vendor>_nodes(catalog)`` function. Call them
+        # after built-in nodes so the log reflects the actual
+        # registration order.
+        from omweb.automation.builtins.integrations.ai import (
+            register_ai_nodes,
+        )
+        from omweb.automation.builtins.integrations.email import (
+            register_email_nodes,
+        )
+        from omweb.automation.builtins.integrations.http import (
+            register_http_nodes,
+        )
+        from omweb.automation.builtins.integrations.telegram import (
+            register_telegram_nodes,
+        )
+        register_http_nodes(_node_catalog)
+        register_telegram_nodes(_node_catalog)
+        register_email_nodes(_node_catalog)
+        register_ai_nodes(_node_catalog)
+
+        # Expose the catalog as a process-wide singleton so the V2
+        # API endpoints (/api/automation/v2/nodes, .../workflows)
+        # can reach it via FastAPI's dependency injection instead
+        # of app.state plumbing. The V2 RunWorker (below) receives
+        # the same object via its constructor parameter.
+        set_runtime_catalog(_node_catalog)
+
         logger.info(
             "Node catalog initialized: %d node definition(s) "
             "registered.",
@@ -854,10 +887,41 @@ async def lifespan(app: FastAPI):
                 delivery_port=delivery,
             )
 
+        # Build a per-run ExecutionServices factory for the V2
+        # graph runtime. Reuses the same session-bound building
+        # blocks as the V1 dispatcher factory (broker, delivery,
+        # model gateway) so integration nodes see identical
+        # automation-scoped services in both modes.
+        async def _build_services_for_run(
+            run,
+            automation,
+            session,
+        ):
+            from omweb.automation.ports.execution_services import (
+                ExecutionServices,
+            )
+            gateway = PeldrunModelGateway(_vault_resolver)
+            broker = PolicyBroker(
+                approval_port=SqlApprovalRepository(session),
+                policy_repo=SqlPolicyRepository(session),
+                automation_repo=SqlAutomationRepository(session),
+                budget_port=SqlBudgetRepository(session),
+            )
+            delivery = SessionBoundOutboxAdapter(session)
+            return ExecutionServices(
+                policy_broker=broker,
+                delivery_port=delivery,
+                model_gateway=gateway,
+                automation_id=automation.id,
+                project_id=automation.project_id,
+                default_model=automation.model,
+            )
+
         _run_worker = RunWorker(
             db_config=_automation_db,
             worker_id="run-worker-main",
             catalog=_node_catalog,
+            service_factory=_build_services_for_run,
         )
 
         from omweb.automation.workers.recovery_worker import (
@@ -1720,6 +1784,26 @@ app.include_router(
     automation_router,
     prefix="/api/automation/v1",
     tags=["automation"],
+)
+
+# V2 automation API (graph platform — see ADR-002, ADR-006).
+#
+# Additive: the V1 API above stays in place for backward
+# compatibility. The V2 API is the surface used by the new
+# visual editor (Phase F1+).
+#
+# The import below is placed next to the include because it is
+# only needed once. If the import fails, it fails at import time
+# (not on first request) — the fail-fast contract the automation
+# package already follows.
+from omweb.automation.api.v2.router import (
+    router as automation_v2_router,
+)
+
+app.include_router(
+    automation_v2_router,
+    prefix="/api/automation/v2",
+    tags=["automation-v2"],
 )
 
 

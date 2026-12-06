@@ -169,6 +169,18 @@ class WorkflowVersionModel(Base, IdMixin):
         ISO_TS, nullable=False
     )
 
+    # Schema discriminator: 1 = V1 (steps in workflow_steps),
+    # 2 = V2 (nodes in workflow_nodes, edges in workflow_edges).
+    # Added by migration 20261206_add_graph_v2_schema. Existing
+    # rows received server_default="1"; new V2 rows are inserted
+    # with an explicit value of CURRENT_SCHEMA_VERSION.
+    schema_version: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=1,
+        server_default="1",
+    )
+
     # Opaque metadata bag (author, notes, tags, ...) as defined by
     # WorkflowVersion.metadata in the domain. Serialised by the mapper.
     metadata_json: Mapped[str] = mapped_column(

@@ -142,6 +142,7 @@ class GraphExecutor:
         worker_id: str | None = None,
         now_fn: Callable[[], str],
         cancel_event: asyncio.Event | None = None,
+        services: Any | None = None,
     ) -> GraphRunState:
         """Execute ``graph`` to a terminal state.
 
@@ -219,6 +220,7 @@ class GraphExecutor:
                     queue_item_id=queue_item_id,
                     worker_id=worker_id,
                     now_fn=now_fn,
+                    services=services,
                 )
                 await self.state_store.save(state)
 
@@ -243,6 +245,7 @@ class GraphExecutor:
         queue_item_id: str | None,
         worker_id: str | None,
         now_fn: Callable[[], str],
+        services: Any | None = None,
     ) -> None:
         node = graph.get_node(node_id)
         definition = graph.get_definition(node_id)
@@ -263,6 +266,7 @@ class GraphExecutor:
             ),
             credentials={},
             now_iso=now_fn(),
+            services=services,
         )
 
         # Heartbeat-wrapped execution.

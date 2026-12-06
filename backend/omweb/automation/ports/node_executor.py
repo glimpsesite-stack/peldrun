@@ -61,6 +61,15 @@ class ExecutionContext:
             Executors that need "current time" MUST use this value
             rather than calling ``datetime.now()`` — this is what
             makes replay and testing deterministic.
+        services: Optional service bag (policy broker, delivery port,
+            model gateway, automation scope). Nodes that need these
+            services read them from here. Nodes that do not (e.g.
+            ``core.transform``) ignore this field entirely. When
+            ``None``, executors that need a service will raise a
+            clear ``ExecutionError`` — this is the expected behavior
+            for runtimes that lack the service (unit tests, the
+            ``/test`` endpoint running without a live automation
+            context).
     """
 
     run_id: str
@@ -69,6 +78,13 @@ class ExecutionContext:
     data_context: dict[str, Any] = field(default_factory=dict)
     credentials: dict[str, Any] = field(default_factory=dict)
     now_iso: str = ""
+    services: Any | None = None
+    """Optional ``ExecutionServices`` instance. Typed as ``Any`` to
+    avoid a circular import (ports.execution_services imports the
+    PolicyBrokerPort, DeliveryPort, and ModelGateway protocols,
+    which in turn import from domain modules). Executors that need
+    the services import ``ExecutionServices`` and check
+    ``isinstance(context.services, ExecutionServices)`` before use."""
 
     def __post_init__(self) -> None:
         if not self.run_id:
