@@ -142,6 +142,7 @@ class UpdateAutomationRequest(BaseModel):
     expected_revision: int = Field(..., ge=1)
     name: str | None = Field(default=None, min_length=1, max_length=200)
     description: str | None = Field(default=None, max_length=2000)
+    workflow_version: int | None = Field(default=None, ge=1)
     triggers: list[dict[str, Any]] | None = None
     context_config: dict[str, Any] | None = None
     policies: dict[str, Any] | None = None
@@ -515,6 +516,7 @@ async def update_automation_endpoint(
                 expected_revision=payload.expected_revision,
                 name=payload.name,
                 description=payload.description,
+                workflow_version=payload.workflow_version,
                 triggers=(
                     tuple(payload.triggers)
                     if payload.triggers is not None

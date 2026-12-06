@@ -58,6 +58,7 @@ async def update_automation(
     expected_revision: int,
     name: str | None = None,
     description: str | None = None,
+    workflow_version: int | None = None,
     triggers: tuple[dict[str, Any], ...] | None = None,
     context_config: dict[str, Any] | None = None,
     policies: dict[str, Any] | None = None,
@@ -153,6 +154,11 @@ async def update_automation(
 
     if retention_policy is not None:
         updates["retention_policy"] = retention_policy
+
+    if workflow_version is not None:
+        if workflow_version < 1:
+            raise ValidationError("workflow_version must be >= 1.")
+        updates["workflow_version"] = workflow_version
 
     if (
         provider_id is not None

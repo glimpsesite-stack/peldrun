@@ -59,7 +59,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from omweb.automation.application.workflows.step_dispatcher import (
     StepDispatcher,
@@ -198,16 +198,28 @@ class WorkflowExecutor:
                 ),
             )
 
-        # Execute steps.
+        # Execute steps with a substitution context.
+        #
+        # ``context`` starts with the trigger (the run's own input
+        # payload, set by ``inbox_worker`` when the run was
+        # created). Each step's output is written back so later
+        # steps can reference ``{{<step_id>.<field>}}``. The AI
+        # task's prompts and the action's payload are substituted
+        # against this context before use.
         #
         # ``RunPausedForApproval`` is a control-flow signal, NOT
-        # an error. It is caught FIRST, before the generic
-        # exception handler, and transitions the run to
-        # ``WAITING_APPROVAL`` -- the approval UI drives the
-        # resume. All other exceptions continue to fail the run.
+        # an error. Caught first; transitions the run to
+        # ``WAITING_APPROVAL`` for the approval UI to resume.
+        run_context: dict[str, Any] = {
+            "trigger": dict(run.input_payload or {}),
+        }
         try:
             for step in workflow.steps:
-                await self._execute_step(run, step, now_iso=now_iso)
+                step_output = await self._execute_step(
+                    run, step, now_iso=now_iso, context=run_context
+                )
+                if step_output is not None:
+                    run_context[step.id] = step_output
         except RunPausedForApproval as pause:
             logger.info(
                 "execute.run_paused_for_approval",
@@ -256,7 +268,14 @@ class WorkflowExecutor:
         step: WorkflowStep,
         *,
         now_iso: str,
-    ) -> None:
+        context: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Execute one step. Returns the step's output dict, or None
+        if the step was skipped (already succeeded in a prior attempt).
+
+        The returned output feeds the run-level ``context`` dict so
+        later steps can reference it via ``{{<step_id>.<field>}}``.
+        """
         # Idempotency at step level: skip if this step already
         # succeeded in this run.
         existing = await self.step_run_repo.list_for_run_and_step(
@@ -264,7 +283,10 @@ class WorkflowExecutor:
         )
         for existing_sr in existing:
             if existing_sr.status is StepRunStatus.SUCCEEDED:
-                return
+                # Return the previously persisted output so the
+                # context still has this step's data.
+                prev = getattr(existing_sr, "output_payload", None)
+                return dict(prev) if isinstance(prev, dict) else None
 
         # Compute attempt number.
         attempt = await self.step_run_repo.next_attempt_number(
@@ -298,7 +320,7 @@ class WorkflowExecutor:
         # succeeds with a minimal payload -- identical to Phase 3
         # behavior, so existing callers and tests are unaffected.
         dispatch_result = await self._dispatch_step(
-            step, running, now_iso=now_iso
+            step, running, now_iso=now_iso, context=context
         )
 
         if dispatch_result is not None:
@@ -326,6 +348,7 @@ class WorkflowExecutor:
         await self.step_run_repo.update_status(
             succeeded, expected_status=StepRunStatus.RUNNING
         )
+        return output_payload
 
     async def _dispatch_step(
         self,
@@ -333,19 +356,19 @@ class WorkflowExecutor:
         step_run: StepRun,
         *,
         now_iso: str,
+        context: dict[str, Any] | None = None,
     ) -> StepResult | None:
         """Dispatch the step to the configured dispatcher.
 
-        Returns None when no dispatcher is configured (Phase 3
-        behavior): the step succeeds with a minimal payload and no
-        token usage. When a dispatcher IS present, its StepResult is
-        returned verbatim so ``_execute_step`` can persist the real
-        output payload and token usage.
+        ``context`` is the run-level substitution context (see
+        ``step_dispatcher.py`` module docstring). It is forwarded
+        verbatim to the dispatcher, which forwards it to each
+        executor that performs template substitution.
         """
         if self.dispatcher is None:
             return None
         return await self.dispatcher.execute(
-            step, step_run, now_iso=now_iso
+            step, step_run, now_iso=now_iso, context=context
         )
 
     async def _pause_run(
@@ -398,12 +421,19 @@ class WorkflowExecutor:
         await self.run_repo.update_status(
             failed, expected_status=RunStatus.RUNNING
         )
+        # NOTE: ``message`` is a reserved attribute on every
+        # ``LogRecord`` instance; passing it through ``extra`` raises
+        # ``KeyError: "Attempt to overwrite 'message'"`` at emit time
+        # and would swallow the real failure (the DB update above
+        # already succeeded, so the run would appear FAILED while the
+        # worker still saw an unhandled exception). ``error_message``
+        # is the non-reserved equivalent.
         logger.warning(
             "execute.run_failed",
             extra={
                 "run_id": run.id,
                 "code": code,
-                "message": message,
+                "error_message": message,
             },
         )
         return failed

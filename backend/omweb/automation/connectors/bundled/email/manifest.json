@@ -3,7 +3,6 @@
   "name": "Email (IMAP/SMTP)",
   "version": "1.0.0",
   "api_contract": "peldrun.connector.v1",
-  "description": "Inbound via IMAP polling, outbound via SMTP. Supports thread correlation through Message-ID, In-Reply-To, and References headers.",
   "runtime": {
     "type": "python",
     "entry_point": "connector:Connector"

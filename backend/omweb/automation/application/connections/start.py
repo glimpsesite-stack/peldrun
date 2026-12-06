@@ -46,12 +46,14 @@ signal. The runtime's ``is_running`` probe is authoritative.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import asdict, is_dataclass
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from omweb.automation.adapters.persistence.repositories.connector_repo import (
+    Connection,
     SqlConnectorRepository,
 )
 from omweb.automation.connectors.manifest import (
@@ -62,7 +64,16 @@ from omweb.automation.connectors.manifest import (
 from omweb.automation.connectors.supervisor import (
     ConnectorSupervisor,
 )
+from omweb.automation.ports.secret_store import (
+    SecretStore,
+    SecretStoreError,
+)
 from omweb.automation.shared.errors import ValidationError
+
+
+logger = logging.getLogger(
+    "omweb.automation.application.connections.start"
+)
 
 
 def _process_info_to_dict(info: Any) -> dict[str, Any]:
@@ -89,11 +100,136 @@ def _process_info_to_dict(info: Any) -> dict[str, Any]:
     }
 
 
+def _extract_secret_keys_from_manifest(
+    manifest: dict[str, Any],
+) -> list[str]:
+    """Return the ``secret: true`` field keys declared by the manifest.
+
+    Reads ``manifest["auth"]["fields"]`` -- the same declaration the
+    connection form renders. Each entry with ``secret: true`` names a
+    value that MUST come from ``SecretStore`` (never from
+    ``config_json``).
+
+    Returns an empty list when:
+      * the manifest declares no ``auth`` block (e.g. a connector
+        that needs no credentials),
+      * the ``auth`` block has no ``fields`` (legacy manifests before
+        the field-declaration contract; Telegram used to be like
+        this),
+      * the shape is anything unexpected (defensive -- a malformed
+        manifest was already caught at install time, but this helper
+        must not raise on the start path).
+    """
+    if not isinstance(manifest, dict):
+        return []
+    auth = manifest.get("auth")
+    if not isinstance(auth, dict):
+        return []
+    fields = auth.get("fields")
+    if not isinstance(fields, list):
+        return []
+
+    keys: list[str] = []
+    for field in fields:
+        if not isinstance(field, dict):
+            continue
+        if field.get("secret") is not True:
+            continue
+        key = field.get("key")
+        if isinstance(key, str) and key.strip():
+            keys.append(key.strip())
+    return keys
+
+
+async def _build_merged_config(
+    *,
+    conn: Connection,
+    package_manifest: dict[str, Any],
+    secret_store: SecretStore | None,
+) -> dict[str, Any]:
+    """Combine ``config_json`` with decrypted secrets for the connector.
+
+    The ``config_json`` column holds non-secret settings (bot_username,
+    imap_host, ...). Secret material (bot_token, imap_password, ...)
+    lives in ``connection_secrets`` and is fetched per start request.
+
+    Merge rules
+    -----------
+    * Non-secret values pass through from ``config_json`` verbatim.
+    * Secret values OVERRIDE any same-key value in ``config_json``.
+      This is deliberate: a stale value written to ``config_json`` by
+      an old migration or a manual SQL workaround must NOT shadow the
+      authoritative secret in the keyring.
+    * A missing secret (``get_secret`` returns ``None``) does not
+      overwrite -- the connector sees whatever the config carried. If
+      the secret is required, the connector's own ``initialize`` will
+      raise with a clear error; surfacing that to the operator is
+      better than silently injecting an empty string.
+    * A ``SecretStoreError`` (keyring unreachable, ciphertext
+      tampered) is logged at WARNING and skipped for that one key.
+      The start continues -- a broken keyring on one field must not
+      block a connector that does not strictly need it, and the
+      connector will fail with its own message if the field is truly
+      required.
+    """
+    merged: dict[str, Any] = dict(conn.config or {})
+
+    if secret_store is None:
+        # Caller did not supply a store (e.g. an older direct-import
+        # test path). Preserve the pre-existing behavior: config-only.
+        return merged
+
+    secret_keys = _extract_secret_keys_from_manifest(package_manifest)
+    if not secret_keys:
+        return merged
+
+    for key in secret_keys:
+        try:
+            value = await secret_store.get_secret(
+                connection_id=conn.connection_id,
+                secret_key=key,
+                project_id=conn.project_id,
+            )
+        except SecretStoreError as exc:
+            logger.warning(
+                "start.merge_secret_failed",
+                extra={
+                    "connection_id": conn.connection_id,
+                    "secret_key": key,
+                    "error": str(exc),
+                },
+            )
+            continue
+        except Exception as exc:
+            logger.warning(
+                "start.merge_secret_unexpected",
+                extra={
+                    "connection_id": conn.connection_id,
+                    "secret_key": key,
+                    "error": str(exc),
+                },
+            )
+            continue
+
+        if value is not None:
+            merged[key] = value
+            logger.debug(
+                "start.merged_secret",
+                extra={
+                    "connection_id": conn.connection_id,
+                    "secret_key": key,
+                },
+            )
+
+    return merged
+
+
 async def start_connection(
     *,
     session: AsyncSession,
     supervisor: ConnectorSupervisor,
     connection_id: str,
+    secret_store: SecretStore | None = None,
 ) -> dict[str, Any]:
     """Start (or confirm running) the connector for ``connection_id``.
 
@@ -168,11 +304,27 @@ async def start_connection(
             extra={"field": exc.field, "reason": exc.reason},
         ) from exc
 
+    # Merge secrets into the runtime config BEFORE handing it to the
+    # supervisor. Without this step, a connector whose auth is a
+    # secret field (Telegram bot_token, IMAP password, ...) receives
+    # an empty ``config`` dict and fails ``initialize`` with a
+    # message that does not point at the real problem.
+    #
+    # The merge is best-effort per key (see ``_build_merged_config``
+    # for the rationale). A keyring-wide outage produces a connector
+    # whose initialization fails at the connector's own validation
+    # step, not a hard 500 from this use case.
+    merged_config = await _build_merged_config(
+        conn=conn,
+        package_manifest=package.manifest,
+        secret_store=secret_store,
+    )
+
     info = await supervisor.ensure_running(
         manifest=manifest,
         source_hash=package.source_hash,
         installed_source_hash=None,  # Phase 11.1 skips on-disk check
-        connection_config=conn.config,
+        connection_config=merged_config,
     )
 
     return {

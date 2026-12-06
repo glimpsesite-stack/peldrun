@@ -5,42 +5,27 @@
 Design notes
 ------------
 
-1. **One executor per ``StepType``.** The dispatcher is a simple
-   ``dict[StepType, StepExecutor]`` lookup. No if/elif chain, no
-   registry with dynamic registration yet. Adding a new step type
-   means adding one ``_XxxExecutor`` class and one dict entry.
+1. **One executor per ``StepType``.** Simple ``dict[StepType,
+   StepExecutor]`` lookup. Adding a new step type means adding one
+   ``_XxxExecutor`` class and one dict entry.
 
-2. **Phase 4 scope.** Implemented here:
-       END, TRIGGER       -> no-op
-       AI_TASK            -> ModelGateway call
-       TRANSFORM          -> pass-through (real transform later)
-       CONDITION          -> first-branch selection (real eval later)
-       DELAY              -> ``asyncio.sleep``
-   Reserved for later phases: ACTION, APPROVAL, PARALLEL, MERGE,
-   LOOP. Attempting to execute one raises ``ExecutionError`` with a
-   clear message rather than silently doing nothing -- silent
-   no-ops hide bugs.
+2. **Phase 4 scope.** Implemented: END, TRIGGER, AI_TASK, TRANSFORM,
+   CONDITION, DELAY, ACTION. APPROVAL, PARALLEL, MERGE, LOOP still
+   reserved.
 
-3. **AI_TASK model resolution.** Priority:
-       1. ``step.settings["model"]`` (dict or ``ModelSelection``)
-       2. ``default_model`` passed to the constructor
-   ``_coerce_model_selection`` accepts both a dict (from JSON
-   workflow definitions) and a ``ModelSelection`` instance (from
-   programmatic construction). It returns ``None`` on malformed
-   input so the default model is tried next; if both fail, the
-   executor raises ``ExecutionError`` -- never sends a request with
-   a bogus model.
+3. **Template substitution.** Every executor receives a
+   ``context`` dict: ``{"trigger": <run.input_payload>, **step_outputs}``.
+   AI_TASK substitutes ``settings.system_prompt`` and
+   ``settings.user_prompt``. ACTION substitutes ``settings.payload``.
+   This makes workflows actually dynamic -- a step can reference
+   ``{{trigger.content}}`` or ``{{previous_step_id.field}}``.
 
-4. **No retries, no timeouts, no budgets here.** Those are the
-   executor's responsibility, coordinated by ``WorkflowExecutor``
-   with the ``WorkflowStep.retry`` policy and the run-level budget
-   envelope. The dispatcher's contract is: one call, one
-   ``StepResult``, or one error.
+4. **AI_TASK model resolution.** Priority: ``step.settings["model"]``
+   (dict or ``ModelSelection``), then ``default_model``. Never sends
+   a request with a bogus model.
 
-5. **``StepResult`` is immutable by convention.** Callers read
-   ``.output`` / ``.token_usage`` / ``.branch``; nothing mutates
-   the instance. ``__slots__`` enforces the shape and prevents
-   accidental attribute growth.
+5. **No retries, no timeouts, no budgets here.** Those belong to
+   ``WorkflowExecutor`` with the ``WorkflowStep.retry`` policy.
 """
 
 from __future__ import annotations
@@ -54,6 +39,7 @@ from omweb.automation.domain.workflow.step import StepType, WorkflowStep
 from omweb.automation.application.delivery.enqueue import (
     enqueue_delivery,
 )
+from omweb.automation.application.workflows.template import substitute
 from omweb.automation.ports.delivery import DeliveryPort
 from omweb.automation.ports.model_gateway import (
     ModelGateway,
@@ -75,17 +61,7 @@ from omweb.automation.shared.signals import (
 
 
 class StepResult:
-    """Result of executing one step.
-
-    Attributes:
-        output: The step's output dict, persisted verbatim on the
-            ``StepRun`` row. Always a dict -- no step returns ``None``.
-        token_usage: Optional ``{input_tokens, output_tokens}`` dict
-            for AI steps. ``None`` for non-AI steps and for AI steps
-            whose provider reported no usage.
-        branch: For CONDITION steps, the name of the chosen branch.
-            ``None`` for every other step type.
-    """
+    """Result of executing one step."""
 
     __slots__ = ("output", "token_usage", "branch")
 
@@ -108,11 +84,10 @@ class StepResult:
 class StepExecutor(Protocol):
     """Contract for one type of step.
 
-    Implementations MUST be safe to call concurrently from multiple
-    runs. They MUST NOT mutate ``step`` or ``step_run``. They MUST
-    translate any internal failure into an ``ExecutionError`` (or
-    ``DependencyUnavailableError`` for transient failures) so that
-    the executor's retry policy sees a consistent error taxonomy.
+    ``context`` is the run-level substitution context:
+        {"trigger": <run.input_payload>, "<step_id>": <output>, ...}
+    Executors that use templates (AI_TASK, ACTION) read from it.
+    Executors that don't (END, TRIGGER, CONDITION, DELAY) ignore it.
     """
 
     async def execute(
@@ -121,40 +96,28 @@ class StepExecutor(Protocol):
         step_run: StepRun,
         *,
         now_iso: str,
+        context: dict[str, Any] | None = None,
     ) -> StepResult: ...
 
 
 # ---------------------------------------------------------------------------
-# Model coercion helper
+# Model coercion helper (unchanged)
 # ---------------------------------------------------------------------------
 
 
 def _coerce_model_selection(raw: Any) -> ModelSelection | None:
-    """Coerce a workflow step's ``settings["model"]`` into ``ModelSelection``.
-
-    Accepts:
-      * ``ModelSelection`` instance (programmatic workflows).
-      * dict with ``provider_id`` and ``model_id`` keys (JSON-loaded
-        workflows).
-
-    Returns ``None`` for absent / malformed input so the caller can
-    fall back to ``default_model``. Never raises -- a broken per-step
-    model override must not crash the dispatcher.
-    """
     if raw is None:
         return None
     if isinstance(raw, ModelSelection):
         return raw
     if not isinstance(raw, dict):
         return None
-
     provider_id = raw.get("provider_id")
     model_id = raw.get("model_id")
     if not isinstance(provider_id, str) or not provider_id.strip():
         return None
     if not isinstance(model_id, str) or not model_id.strip():
         return None
-
     connection_id = raw.get("connection_id")
     return ModelSelection(
         provider_id=provider_id.strip(),
@@ -173,25 +136,21 @@ def _coerce_model_selection(raw: Any) -> ModelSelection | None:
 
 
 class _NoopExecutor:
-    """Handles END and TRIGGER -- no work to perform."""
-
     async def execute(
         self,
         step: WorkflowStep,
         step_run: StepRun,
         *,
         now_iso: str,
+        context: dict[str, Any] | None = None,
     ) -> StepResult:
         return StepResult(
-            output={
-                "step_id": step.id,
-                "step_type": step.type.value,
-            }
+            output={"step_id": step.id, "step_type": step.type.value}
         )
 
 
 class _AiTaskExecutor:
-    """Executes AI_TASK steps via the ``ModelGateway`` port."""
+    """Executes AI_TASK steps -- with template substitution on prompts."""
 
     def __init__(
         self,
@@ -207,16 +166,36 @@ class _AiTaskExecutor:
         step_run: StepRun,
         *,
         now_iso: str,
+        context: dict[str, Any] | None = None,
     ) -> StepResult:
         model = (
             _coerce_model_selection(step.settings.get("model"))
             or self._default_model
         )
 
+        # Substitute {{path}} placeholders in prompt templates using
+        # the run context. A step without context (e.g. test harness)
+        # passes None; we treat it as an empty dict so substitution is
+        # a no-op on any placeholder (leaves it visible).
+        ctx = context or {}
+
+        raw_system = step.settings.get("system_prompt", "")
+        raw_user = step.settings.get("user_prompt", "")
+        system_prompt = (
+            substitute(raw_system, ctx)
+            if isinstance(raw_system, str)
+            else str(raw_system)
+        )
+        user_prompt = (
+            substitute(raw_user, ctx)
+            if isinstance(raw_user, str)
+            else str(raw_user)
+        )
+
         request = StructuredGenerationRequest(
             model=model,
-            system_prompt=step.settings.get("system_prompt", ""),
-            user_prompt=step.settings.get("user_prompt", ""),
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
             output_schema=step.output_schema or {"type": "object"},
             max_output_tokens=int(
                 step.settings.get("max_output_tokens", 2000)
@@ -224,10 +203,6 @@ class _AiTaskExecutor:
             timeout_seconds=step.timeout_seconds,
         )
 
-        # The gateway already translates ProviderError subclasses into
-        # automation errors (ConfigurationError, DependencyUnavailable,
-        # ExecutionError). No wrapping is needed here -- the raised
-        # exception is already actionable.
         result = await self._gateway.generate_structured(request)
 
         token_usage: dict | None = None
@@ -244,41 +219,31 @@ class _AiTaskExecutor:
 
 
 class _TransformExecutor:
-    """Phase 4: pure pass-through of ``settings["transform"]``.
-
-    A real JSON transform DSL lands in a later phase. The current
-    pass-through is sufficient for workflows that use TRANSFORM as
-    a static data injector between steps.
-    """
-
     async def execute(
         self,
         step: WorkflowStep,
         step_run: StepRun,
         *,
         now_iso: str,
+        context: dict[str, Any] | None = None,
     ) -> StepResult:
         raw = step.settings.get("transform")
         output = dict(raw) if isinstance(raw, dict) else {}
+        # Transform supports substitution so it can copy fields from
+        # the trigger or prior steps (e.g. {"text": "{{trigger.content}}"}).
+        if context:
+            output = substitute(output, context)
         return StepResult(output=output)
 
 
 class _ConditionExecutor:
-    """Phase 4: choose the first declared branch.
-
-    A real condition DSL (equals / contains / threshold operators)
-    lands in a later phase. For now the executor surfaces the
-    available branch names so downstream tooling can validate the
-    workflow graph, and selects the first one so the run can
-    progress deterministically.
-    """
-
     async def execute(
         self,
         step: WorkflowStep,
         step_run: StepRun,
         *,
         now_iso: str,
+        context: dict[str, Any] | None = None,
     ) -> StepResult:
         branches = list((step.branches or {}).keys())
         return StepResult(
@@ -288,14 +253,13 @@ class _ConditionExecutor:
 
 
 class _DelayExecutor:
-    """Sleeps for the configured duration before succeeding."""
-
     async def execute(
         self,
         step: WorkflowStep,
         step_run: StepRun,
         *,
         now_iso: str,
+        context: dict[str, Any] | None = None,
     ) -> StepResult:
         raw_seconds = step.settings.get("seconds", 0)
         seconds = float(raw_seconds) if isinstance(
@@ -306,42 +270,8 @@ class _DelayExecutor:
         return StepResult(output={"delayed_seconds": seconds})
 
 
-# ---------------------------------------------------------------------------
-# Dispatcher
-# ---------------------------------------------------------------------------
-
-
 class _ActionExecutor:
-    """Authorizes ACTION steps and, when configured, enqueues delivery.
-
-    Phase 10 scope:
-
-      * ``allow``:
-          - when the step declares ``connection_id`` and
-            ``channel_kind`` in its settings AND a
-            ``DeliveryPort`` was injected -> the step enqueues
-            an outbox item representing the actual side effect.
-            The outbox worker will deliver it asynchronously.
-          - otherwise (Phase 9 fallback) -> the step succeeds
-            with the decision recorded but no side effect is
-            dispatched. Backward-compatible with existing
-            Phase 9 tests.
-
-      * ``deny``:
-          - raises ``ExecutionError(code="action_denied")``;
-            the executor fails the run.
-
-      * ``require_approval``:
-          - raises ``RunPausedForApproval`` -- the executor
-            transitions the run to ``WAITING_APPROVAL`` (NOT
-            FAILED). The approval UI drives the resume.
-
-    The outbox idempotency key is ``f"{run_id}:{step_id}"``.
-    Re-running the same step (after approval, after a crash, or
-    after any retry) reuses the same key, so the outbox's own
-    idempotency contract guarantees exactly one delivery per
-    ``(run, step)`` pair.
-    """
+    """Authorizes ACTION steps and enqueues delivery (with substitution)."""
 
     def __init__(
         self,
@@ -365,6 +295,7 @@ class _ActionExecutor:
         step_run: StepRun,
         *,
         now_iso: str,
+        context: dict[str, Any] | None = None,
     ) -> StepResult:
         settings = step.settings or {}
         action_type = settings.get("action_type") or step.permission
@@ -388,6 +319,13 @@ class _ActionExecutor:
             if isinstance(raw_payload, dict)
             else {}
         )
+
+        # Substitute templates in the payload BEFORE handing it to
+        # the broker. The broker's policies might inspect actual
+        # field values (e.g. block sends to certain recipients),
+        # so it must see the resolved values, not the placeholders.
+        if context:
+            payload = substitute(payload, context)
 
         raw_connection_id = settings.get("connection_id")
         connection_id: str | None = (
@@ -500,19 +438,7 @@ class _ActionExecutor:
 
 
 class StepDispatcher:
-    """Dispatches steps to executors by ``StepType``.
-
-    Constructed once per run (or once per workflow version) and
-    reused across the steps of that run. The dispatcher itself is
-    stateless -- all mutable state lives on ``Run`` / ``StepRun``
-    and is managed by ``WorkflowExecutor``.
-
-    Optional ``policy_broker``: when provided together with
-    ``automation_id``, the dispatcher registers an ACTION
-    executor. When either is missing, ACTION remains unsupported
-    and raises ``ExecutionError`` exactly as in earlier phases
-    (guaranteed backward compatibility with existing tests).
-    """
+    """Dispatches steps to executors by ``StepType``."""
 
     def __init__(
         self,
@@ -532,8 +458,6 @@ class StepDispatcher:
             StepType.TRANSFORM: _TransformExecutor(),
             StepType.CONDITION: _ConditionExecutor(),
             StepType.DELAY: _DelayExecutor(),
-            # ACTION registered only when the broker is wired.
-            # APPROVAL, PARALLEL, MERGE, LOOP still reserved.
         }
         if policy_broker is not None and automation_id:
             self._executors[StepType.ACTION] = _ActionExecutor(
@@ -549,21 +473,21 @@ class StepDispatcher:
         step_run: StepRun,
         *,
         now_iso: str,
+        context: dict[str, Any] | None = None,
     ) -> StepResult:
-        """Run ``step`` through its type-specific executor."""
         executor = self._executors.get(step.type)
         if executor is None:
             raise ExecutionError(
                 f"No executor registered for step type "
-                f"'{step.type.value}'. This step type is reserved for "
-                f"a later phase and is not supported in the current "
-                f"workflow engine version.",
+                f"'{step.type.value}'. Reserved for a later phase.",
                 extra={
                     "step_id": step.id,
                     "step_type": step.type.value,
                 },
             )
-        return await executor.execute(step, step_run, now_iso=now_iso)
+        return await executor.execute(
+            step, step_run, now_iso=now_iso, context=context
+        )
 
 
 __all__ = ["StepDispatcher", "StepExecutor", "StepResult"]

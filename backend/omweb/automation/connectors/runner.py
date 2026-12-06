@@ -59,6 +59,30 @@ import os
 import sys
 from typing import Any
 
+# ---------------------------------------------------------------------------
+# Windows event loop policy
+# ---------------------------------------------------------------------------
+#
+# Windows ships `ProactorEventLoop` as the default asyncio event loop
+# since Python 3.8. Proactor does NOT support `loop.connect_read_pipe()`
+# on STDIN/STDOUT — the call raises `NotImplementedError`. The runner
+# drives its JSON-RPC loop by attaching asyncio StreamReader/Writer to
+# the process's STDIO, so the child process crashes immediately on
+# Windows without this override.
+#
+# `WindowsSelectorEventLoopPolicy` uses the older `SelectorEventLoop`,
+# which DOES support `connect_read_pipe` on Windows (via the Winsock
+# selector underneath). The trade-off — that Selector does not support
+# subprocess pipes — is irrelevant here: the runner never spawns child
+# processes of its own.
+#
+# This block MUST run before `asyncio.run()` is called (see
+# `main()` below). It has no effect on POSIX platforms.
+# No event loop policy override is needed. The runner uses
+# `asyncio.to_thread` for stdin reads, which works on BOTH the
+# default ProactorEventLoop and the older SelectorEventLoop on
+# Windows. See `_run_loop` for the rationale.
+
 from omweb.automation.connectors.rpc import (
     RpcInboundRequest,
     RpcProtocolError,
@@ -185,20 +209,43 @@ async def _maybe_await(value: Any) -> Any:
 async def _run_loop(
     runner: _ConnectorRunner,
 ) -> int:
-    """Read JSON-RPC from stdin, dispatch, write JSON-RPC to stdout."""
-    reader = asyncio.StreamReader()
-    protocol = asyncio.StreamReaderProtocol(reader)
-    loop = asyncio.get_running_loop()
-    await loop.connect_read_pipe(
-        lambda: protocol,
-        sys.stdin.buffer,
-    )
+    """Read JSON-RPC from stdin, dispatch, write JSON-RPC to stdout.
 
+    Cross-platform stdin reading strategy
+    -------------------------------------
+    The naive ``loop.connect_read_pipe()`` approach fails on Windows:
+
+      * ProactorEventLoop (the default since Python 3.8) does NOT
+        support ``connect_read_pipe`` on STDIN; it raises
+        ``NotImplementedError``.
+
+      * SelectorEventLoop (the older alternative) implements
+        ``connect_read_pipe`` via ``add_reader``, which on Windows
+        is backed by ``select.select()`` -- and Windows' ``select``
+        only accepts sockets, not pipe handles. STDIN is a file
+        handle, so ``add_reader`` raises ``ValueError``.
+
+    Both Windows event loops are unusable for pipe-based asyncio
+    I/O. The pragmatic fix: use a blocking ``readline`` inside
+    ``asyncio.to_thread``. This works on every platform:
+
+      * ``stdin.buffer.readline()`` is a plain blocking call --
+        safe to run in a worker thread.
+
+      * ``to_thread`` bridges it back into the event loop.
+
+      * The loop itself is free to process async connector
+        methods while the read is in flight.
+
+    The runner handles one request at a time, so there is no
+    concurrency risk on the thread pool.
+    """
     writer = sys.stdout.buffer
+    stdin = sys.stdin.buffer
 
     while True:
         try:
-            raw_line = await reader.readline()
+            raw_line = await asyncio.to_thread(stdin.readline)
         except asyncio.CancelledError:
             return 0
         except Exception as exc:

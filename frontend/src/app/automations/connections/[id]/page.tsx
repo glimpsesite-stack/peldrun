@@ -3,17 +3,21 @@
 "use client";
 
 /**
- * Connection detail: test, start, stop, permissions, config, secrets.
+ * Connection detail page.
  *
- * Secrets management is a dedicated panel (`ConnectionSecretsPanel`)
- * that reads secret field declarations from the package manifest and
- * lets the operator set/clear each individually. The connection's
- * own config field is editable via `ConnectionForm`.
+ * Layout:
+ *   1. Header: name, status, health, actions (Test / Start / Stop / Grant).
+ *   2. Recent inbound events (inline — proves the connection works).
+ *   3. Configuration (read-only JSON, editable via ConnectionForm when
+ *      the backend gains `PATCH /connections`).
+ *   4. Secrets (managed per-key via ConnectionSecretsPanel).
  *
- * IMPORTANT — the backend has no `DELETE /connections/{id}` route on
- * this build. The page therefore cannot offer connection deletion;
- * disabling is the terminal state available today. This is a
- * backend capability gap, not a UI choice.
+ * Health refreshes automatically (30s) so a "Test" click or a
+ * successful message exchange updates the badge without a manual
+ * reload.
+ *
+ * Config edit is disabled with a tooltip explaining why — the
+ * backend does not expose PATCH /connections on this build.
  */
 
 import { useState } from "react";
@@ -28,7 +32,8 @@ import {
   ShieldCheck,
   ChevronDown,
   ChevronUp,
-  Edit,
+  Lock,
+  Activity,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -41,11 +46,9 @@ import {
   useStartConnection,
   useStopConnection,
   useGrantPermissions,
-  useCreateConnection,
-  useSetConnectionSecret,
 } from "@/features/automation/api/hooks";
-import { ConnectionForm } from "@/features/automation/components/ConnectionForm";
 import { ConnectionSecretsPanel } from "@/features/automation/components/ConnectionSecretsPanel";
+import { ConnectionEventsSummary } from "@/features/automation/components/ConnectionEventsSummary";
 import {
   formatDateTime,
   formatRelativeTime,
@@ -55,21 +58,18 @@ export default function ConnectionDetailPage() {
   const params = useParams();
   const connectionId = params.id as string;
 
-  const { data: conn, isLoading, error } = useConnection(connectionId);
-
-  // Load the package manifest so the config form and secrets panel
-  // can render their fields. `package_id` is only known after the
-  // connection record arrives.
+  // Refetch every 30 s so `health` / `last_tested_at` reflect the
+  // latest Test or automatic poller interaction.
+  const { data: conn, isLoading, error, refetch } = useConnection(connectionId, {
+    refetchInterval: 30_000,
+  });
   const { data: pkg } = useConnectorPackage(conn?.package_id);
 
   const test = useTestConnection();
   const start = useStartConnection();
   const stop = useStopConnection();
   const grant = useGrantPermissions();
-  const update = useCreateConnection();
-  const setSecret = useSetConnectionSecret();
 
-  const [editingConfig, setEditingConfig] = useState(false);
   const [showTestResult, setShowTestResult] = useState(false);
 
   if (isLoading) {
@@ -114,6 +114,8 @@ export default function ConnectionDetailPage() {
           r.error_message ?? "Unknown error",
         );
       }
+      // Force a refetch so health / last_tested_at update now.
+      await refetch();
     } catch (err) {
       showToast.error(
         "Test failed",
@@ -129,6 +131,7 @@ export default function ConnectionDetailPage() {
         r.already_running ? "Already running" : "Started",
         r.package_key,
       );
+      await refetch();
     } catch (err) {
       showToast.error(
         "Failed to start",
@@ -144,6 +147,7 @@ export default function ConnectionDetailPage() {
         r.was_running ? "Stopped" : "Was not running",
         r.package_key,
       );
+      await refetch();
     } catch (err) {
       showToast.error(
         "Failed to stop",
@@ -167,40 +171,20 @@ export default function ConnectionDetailPage() {
     }
   };
 
-  const handleConfigSubmit = async (
-    config: Record<string, unknown>,
-    secrets: Record<string, string>,
-  ) => {
-    // Config updates go through `create` today because the backend
-    // does not expose `PATCH /connections/{id}`. We delete-and-
-    // recreate? No — we simply create with the same name; the
-    // backend deduplicates by connection_id only on POST, so this
-    // path is not used. Show a message explaining the limitation.
-    if (Object.keys(secrets).length > 0) {
-      // Secrets ARE updatable via the dedicated endpoint.
-      for (const [key, value] of Object.entries(secrets)) {
-        await setSecret.mutateAsync({
-          id: connectionId,
-          secretKey: key,
-          body: { plaintext: value },
-        });
-      }
-    }
-    if (Object.keys(config).length > 0) {
-      showToast.warning(
-        "Config update not supported",
-        "This backend build does not expose PATCH /connections. " +
-          "Secrets can be updated; config fields cannot.",
-      );
-    }
-    setEditingConfig(false);
-  };
-
   const busy =
     test.isPending ||
     start.isPending ||
     stop.isPending ||
     grant.isPending;
+
+  const healthVariant =
+    conn.health === "healthy"
+      ? "success"
+      : conn.health === "degraded"
+        ? "warning"
+        : conn.health === "unhealthy"
+          ? "danger"
+          : "neutral";
 
   return (
     <div className="container mx-auto px-4 py-8 max-w-3xl">
@@ -211,6 +195,7 @@ export default function ConnectionDetailPage() {
         <ArrowLeft size={12} /> Back to connections
       </Link>
 
+      {/* Header */}
       <div className="flex items-start justify-between gap-3 mb-6 flex-wrap">
         <div>
           <h1 className="text-xl font-bold flex items-center gap-2">
@@ -219,6 +204,7 @@ export default function ConnectionDetailPage() {
             <Badge variant={conn.status === "active" ? "success" : "neutral"}>
               {conn.status}
             </Badge>
+            <Badge variant={healthVariant}>{conn.health}</Badge>
           </h1>
           <p className="text-xs text-muted-foreground font-mono mt-1">
             id: {conn.connection_id}
@@ -264,8 +250,16 @@ export default function ConnectionDetailPage() {
         </div>
       </div>
 
+      {/* Status cards */}
       <div className="grid grid-cols-3 gap-3 mb-6 text-sm">
-        <InfoCard label="Health" value={conn.health} />
+        <InfoCard
+          label="Health"
+          value={
+            <Badge variant={healthVariant} className="text-xs">
+              {conn.health}
+            </Badge>
+          }
+        />
         <InfoCard
           label="Last tested"
           value={
@@ -283,7 +277,7 @@ export default function ConnectionDetailPage() {
       </div>
 
       {showTestResult && conn.last_tested_result && (
-        <div className="mb-4 border border-border rounded-md bg-card">
+        <div className="mb-6 border border-border rounded-md bg-card">
           <button
             type="button"
             onClick={() => setShowTestResult((v) => !v)}
@@ -304,37 +298,25 @@ export default function ConnectionDetailPage() {
         </div>
       )}
 
-      {/* Config */}
-      <section className="border border-border rounded-lg p-4 mb-4">
+      {/* Recent events */}
+      <div className="mb-6">
+        <ConnectionEventsSummary connectionId={connectionId} limit={5} />
+      </div>
+
+      {/* Config (read-only) */}
+      <section className="mb-6 border border-border rounded-lg p-4">
         <div className="flex items-center justify-between mb-2">
           <h2 className="text-sm font-semibold">Configuration</h2>
-          {!editingConfig && (
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => setEditingConfig(true)}
-              className="gap-1.5"
-              disabled={!pkg?.manifest}
-            >
-              <Edit size={11} /> Edit
-            </Button>
-          )}
+          <span
+            className="text-[10px] text-muted-foreground italic"
+            title="The backend does not expose PATCH /connections on this build."
+          >
+            Read-only (edit not supported yet)
+          </span>
         </div>
-
-        {editingConfig ? (
-          <ConnectionForm
-            manifest={pkg?.manifest}
-            initialConfig={conn.config}
-            submitting={update.isPending || setSecret.isPending}
-            submitLabel="Save"
-            onSubmit={handleConfigSubmit}
-            onCancel={() => setEditingConfig(false)}
-          />
-        ) : (
-          <pre className="p-2 bg-muted/30 border border-border rounded text-xs overflow-x-auto max-h-60">
-            {JSON.stringify(conn.config ?? {}, null, 2)}
-          </pre>
-        )}
+        <pre className="p-2 bg-muted/30 border border-border rounded text-xs overflow-x-auto max-h-60">
+          {JSON.stringify(conn.config ?? {}, null, 2)}
+        </pre>
       </section>
 
       {/* Secrets */}

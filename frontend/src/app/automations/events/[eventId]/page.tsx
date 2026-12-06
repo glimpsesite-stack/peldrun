@@ -3,34 +3,38 @@
 "use client";
 
 /**
- * Inbox event detail page.
+ * Event detail page.
  *
- * Shows one event's full payload, error history (if the event
- * died), and offers the same `POST /events/{id}/replay` action
- * available from the list view.
+ * Splits the payload into:
+ *   * a rendered "message card" (sender + content + timestamp),
+ *   * a raw JSON tree (collapsed by default) for debugging.
  *
- * The `useEvent` hook (see `api/hooks.ts`) auto-polls while the
- * event is pending / processing / dead, so the status badge updates
- * on its own after a replay without requiring a manual refresh.
+ * This separation matters because the message card is what an
+ * operator wants to see 95% of the time, while the raw JSON is
+ * what they need on the other 5% — mixing them makes both useless.
  */
 
 import { useState } from "react";
-import { useParams, useRouter } from "next/navigation";
+import { useParams } from "next/navigation";
 import Link from "next/link";
 import {
   ArrowLeft,
   Inbox,
   RotateCw,
   AlertCircle,
+  ChevronDown,
+  ChevronUp,
+  Plug,
   Clock,
   Hash,
-  Plug,
+  ChevronRight,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Badge } from "@/components/ui/badge";
 import { showToast } from "@/components/ui/ToastNotification";
 import { useEvent, useReplayEvent } from "@/features/automation/api/hooks";
+import { EventPreview } from "@/features/automation/components/EventPreview";
 import {
   formatDateTime,
   formatRelativeTime,
@@ -49,7 +53,6 @@ const STATUS_VARIANT: Record<
 
 export default function EventDetailPage() {
   const params = useParams();
-  const router = useRouter();
   const eventId = params.eventId as string;
 
   const { data: event, isLoading, error, refetch } = useEvent(eventId);
@@ -58,6 +61,7 @@ export default function EventDetailPage() {
   const [replaying, setReplaying] = useState(false);
   const [mode, setMode] = useState<"requeue" | "rerun">("requeue");
   const [replayKey, setReplayKey] = useState("");
+  const [showRaw, setShowRaw] = useState(false);
 
   if (isLoading) {
     return (
@@ -119,7 +123,6 @@ export default function EventDetailPage() {
         eventId.slice(0, 8),
       );
       setReplayKey("");
-      router.refresh();
     } catch (err) {
       showToast.error(
         "Failed to replay",
@@ -157,17 +160,28 @@ export default function EventDetailPage() {
         </div>
       </div>
 
+      {/* Message card */}
+      <section className="mb-6 border border-border rounded-lg p-4 bg-card">
+        <h2 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-3">
+          Message
+        </h2>
+        <EventPreview event={event} />
+      </section>
+
       {/* Info grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-6">
         <Info icon={<Hash size={13} />} label="Event ID">
-          <span className="font-mono text-xs">{event.event_id}</span>
+          <span className="font-mono text-xs break-all">
+            {event.event_id}
+          </span>
         </Info>
         <Info icon={<Plug size={13} />} label="Connection">
           <Link
             href={`/automations/connections/${event.connection_id}`}
-            className="font-mono text-xs hover:underline"
+            className="font-mono text-xs hover:underline inline-flex items-center gap-1"
           >
             {truncateId(event.connection_id, 10)}
+            <ChevronRight size={10} />
           </Link>
         </Info>
         <Info icon={<Clock size={13} />} label="Attempt">
@@ -194,7 +208,7 @@ export default function EventDetailPage() {
         )}
       </div>
 
-      {/* Error (dead events) */}
+      {/* Error */}
       {event.error && (
         <div className="mb-4 p-3 bg-destructive/10 border border-destructive/30 rounded-md">
           <div className="flex items-center gap-2 text-sm font-medium text-destructive mb-1">
@@ -207,14 +221,21 @@ export default function EventDetailPage() {
         </div>
       )}
 
-      {/* Payload */}
-      <section className="mb-6">
-        <h2 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider mb-2">
-          Payload
-        </h2>
-        <pre className="p-3 bg-muted/30 border border-border rounded-md text-xs overflow-x-auto max-h-96">
-          {JSON.stringify(event.payload ?? {}, null, 2)}
-        </pre>
+      {/* Raw payload (collapsible) */}
+      <section className="mb-6 border border-border rounded-lg bg-card">
+        <button
+          type="button"
+          onClick={() => setShowRaw((v) => !v)}
+          className="w-full flex items-center justify-between px-3 py-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground hover:text-foreground"
+        >
+          <span>Raw payload</span>
+          {showRaw ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+        </button>
+        {showRaw && (
+          <pre className="px-3 pb-3 text-[11px] overflow-x-auto max-h-96">
+            {JSON.stringify(event.payload, null, 2)}
+          </pre>
+        )}
       </section>
 
       {/* Replay */}
@@ -231,18 +252,12 @@ export default function EventDetailPage() {
               className="w-full px-2 py-1.5 bg-background border border-border rounded-md text-sm"
             >
               <option value="requeue">
-                Requeue — safe re-dispatch, no duplicate runs
+                Requeue — safe re-dispatch
               </option>
               <option value="rerun">
-                Rerun — create a new run (requires replay key)
+                Rerun — new run (requires key)
               </option>
             </select>
-            <p className="text-xs text-muted-foreground mt-1">
-              {mode === "requeue"
-                ? "Requires no input — run creation is idempotent."
-                : "Use only when the original run completed but the work " +
-                  "must be redone."}
-            </p>
           </div>
 
           {mode === "rerun" && (

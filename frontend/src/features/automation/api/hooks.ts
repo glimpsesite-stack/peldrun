@@ -403,30 +403,38 @@ export function useCancelRun() {
 
 // ── Inbox events ────────────────────────────────────────────────────
 
-export function useEvents(params: EventListQuery = {}) {
+export function useEvents(
+  params: EventListQuery = {},
+  options?: { refetchInterval?: number },
+) {
   return useQuery({
     queryKey: automationKeys.events.list(params),
     queryFn: ({ signal }) => automationApi.events.list(params, signal),
+    refetchInterval: options?.refetchInterval ?? false,
   });
 }
 
-export function useEvent(id: string | undefined) {
+export function useEvent(
+  id: string | undefined,
+  options?: { refetchInterval?: number | false },
+) {
   return useQuery({
     queryKey: automationKeys.events.detail(id ?? ""),
     queryFn: ({ signal }) => automationApi.events.get(id!, signal),
     enabled: Boolean(id),
-    // Poll while the event is pending / processing. Dead events
-    // also poll — the operator may fix the upstream cause and replay
-    // it from another tab, and we want the status badge to reflect
-    // that without a manual refresh.
-    refetchInterval: (query) => {
-      const data = query.state.data as { status?: string } | undefined;
-      const status = data?.status;
-      if (!status) return false;
-      return ["pending", "processing", "dead"].includes(status)
-        ? 5000
-        : false;
-    },
+    // Default: poll while the event is pending / processing / dead.
+    // Callers can override with an explicit refetchInterval (e.g.
+    // to disable polling on the detail page for a terminal event).
+    refetchInterval:
+      options?.refetchInterval ??
+      ((query) => {
+        const data = query.state.data as { status?: string } | undefined;
+        const status = data?.status;
+        if (!status) return false;
+        return ["pending", "processing", "dead"].includes(status)
+          ? 5000
+          : false;
+      }),
   });
 }
 
@@ -620,11 +628,15 @@ export function useConnections(params: ConnectionListQuery = {}) {
   });
 }
 
-export function useConnection(id: string | undefined) {
+export function useConnection(
+  id: string | undefined,
+  options?: { refetchInterval?: number },
+) {
   return useQuery({
     queryKey: automationKeys.connections.detail(id ?? ""),
     queryFn: ({ signal }) => automationApi.connections.get(id!, signal),
     enabled: Boolean(id),
+    refetchInterval: options?.refetchInterval ?? false,
   });
 }
 

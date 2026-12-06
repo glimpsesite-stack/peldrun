@@ -338,6 +338,35 @@ async def create_workflow_endpoint(
                     now_iso=now_iso,
                 )
 
+            # [ROOT CAUSE FIX]
+            # The UI saves a new workflow version here, but the
+            # automation row still points at the OLD version until
+            # an explicit PATCH /automations/{id} is issued.
+            #
+            # Because `RunWorker` resolves the active workflow via
+            # `automation.workflow_version`, failing to update it
+            # here means new runs continue executing the old
+            # workflow (e.g. hardcoded responses). We bind the
+            # activation to the same transaction to keep the two
+            # tables consistent.
+            from omweb.automation.adapters.persistence.repositories.automation_repo import (
+                SqlAutomationRepository,
+            )
+            from omweb.automation.application.automations.update import (
+                update_automation,
+            )
+
+            auto_repo = SqlAutomationRepository(sess)
+            automation = await auto_repo.get(automation_id)
+            if automation is not None:
+                await update_automation(
+                    session=sess,
+                    automation_id=automation_id,
+                    expected_revision=automation.revision,
+                    workflow_version=next_version,
+                    now_iso=now_iso,
+                )
+
             # Re-read the definition so the response carries the
             # updated `current_version`.
             refreshed = await repo.get_definition(definition.id)

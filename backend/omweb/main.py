@@ -586,6 +586,59 @@ async def lifespan(app: FastAPI):
         from omweb.automation.adapters.persistence.repositories.connector_repo import (
             SqlConnectorRepository,
         )
+        from omweb.automation.connectors.package_manager import (
+            bootstrap_bundled_packages,
+        )
+        from omweb.automation.shared.clock import SystemClock, to_iso
+
+        # --- Seed bundled connector packages into the DB ---
+        #
+        # This MUST run before we hydrate permission grants below,
+        # because the grants are keyed by ``package_key`` and a
+        # bundled package has no grants until its row exists.
+        #
+        # Without this block, ``GET /connectors`` returns an empty
+        # list even though ``bundled/telegram/manifest.json`` and
+        # ``bundled/email/manifest.json`` exist on disk: the API
+        # reads from ``connector_packages`` (DB), not from the
+        # filesystem. The registry has always been able to see the
+        # files; what was missing was this translation step.
+        #
+        # Failure handling: a seed failure logs at ERROR (this is
+        # a visible functional regression — the UI would show
+        # zero connectors) but does NOT abort the automation
+        # platform bootstrap. The rest of block 0f can still run,
+        # and an operator who fixes the DB manually will see the
+        # packages reappear on the next restart without any other
+        # intervention.
+        try:
+            _seed_result = await bootstrap_bundled_packages(
+                session_factory=_automation_db.session_factory,
+                packages_root=_automation_paths.connector_packages_dir,
+                now_iso=to_iso(SystemClock().now()),
+            )
+            if _seed_result.inserted or _seed_result.updated:
+                logger.info(
+                    "Bundled connector packages seeded: "
+                    "inserted=%d, updated=%d, skipped=%d",
+                    _seed_result.inserted,
+                    _seed_result.updated,
+                    _seed_result.skipped,
+                )
+            else:
+                logger.debug(
+                    "Bundled connector packages already seeded "
+                    "(inserted=0, updated=0, skipped=%d).",
+                    _seed_result.skipped,
+                )
+        except Exception as _seed_err:
+            logger.error(
+                "Bundled connector package seeding failed. "
+                "/connectors will return an empty list until "
+                "this is fixed. Error: %s",
+                _seed_err,
+                exc_info=True,
+            )
 
         _connector_runtime = SubprocessRuntime()
 
@@ -686,17 +739,117 @@ async def lifespan(app: FastAPI):
         _workflow_loader = RepoWorkflowLoader(
             _automation_db.session_factory
         )
+
+        # --- RunWorker with per-run dispatcher factory ---
+        #
+        # Every run belongs to a different automation, and every
+        # automation has its own model, policies, and scope. The
+        # dispatcher MUST therefore be built per run -- a shared
+        # dispatcher would leak the first automation's configuration
+        # into every subsequent run (wrong model, wrong policies,
+        # wrong automation_id on ActionRequests).
+        #
+        # The factory below is invoked from ``RunWorker.run_once``
+        # AFTER the worker has leased a run and loaded BOTH the run
+        # and its parent automation from the database. The worker
+        # passes its CURRENT AsyncSession -- so the broker and its
+        # session-bound repositories share the worker's transaction
+        # boundary. The worker owns commit/rollback; the factory
+        # only constructs objects.
+        #
+        # What is shared and built ONCE here (safe: no per-run
+        # state):
+        #   * VaultResolver         -- stateless; reads models_vault.
+        #   * OutboxDeliveryAdapter -- opens its own session per call.
+        #
+        # What is built PER RUN inside the factory:
+        #   * PeldrunModelGateway   -- cheap, delegates to the vault.
+        #   * PolicyBroker          -- holds the run's session-bound
+        #                              repositories (approval, policy,
+        #                              automation, budget).
+        #   * StepDispatcher        -- embeds automation.id,
+        #                              automation.model, and
+        #                              automation.project_id.
+        from omweb.automation.adapters.models.peldrun_model_gateway import (
+            PeldrunModelGateway,
+        )
+        from omweb.automation.adapters.models.vault_resolver import (
+            VaultResolver,
+        )
+        from omweb.automation.adapters.persistence.repositories.approval_repo import (
+            SqlApprovalRepository,
+        )
+        from omweb.automation.adapters.persistence.repositories.automation_repo import (
+            SqlAutomationRepository,
+        )
+        from omweb.automation.adapters.persistence.repositories.budget_repo import (
+            SqlBudgetRepository,
+        )
+        from omweb.automation.adapters.persistence.repositories.policy_repo import (
+            SqlPolicyRepository,
+        )
+        from omweb.automation.application.actions.broker import (
+            PolicyBroker,
+        )
+        from omweb.automation.application.actions.session_bound_outbox_adapter import (
+            SessionBoundOutboxAdapter,
+        )
+        from omweb.automation.application.workflows.step_dispatcher import (
+            StepDispatcher,
+        )
+
+        _vault_resolver = VaultResolver()
+
+        def _build_dispatcher_for_run(
+            run,
+            automation,
+            session,
+        ) -> StepDispatcher:
+            """Build a StepDispatcher scoped to ``automation``.
+
+            See ``DispatcherFactory`` in ``run_worker.py`` for the
+            full contract. Called once per leased run, with the
+            worker's current ``AsyncSession``. The returned
+            dispatcher uses:
+
+              * ``automation.model`` as the default AI model, so
+                every AI_TASK resolves against the automation's
+                actual provider/model pair (from the vault).
+              * ``automation.id`` and ``automation.project_id`` on
+                every ``ActionRequest``, so policies see the
+                correct scope.
+              * A real ``PolicyBroker`` backed by session-bound
+                repositories, so policy rules are actually
+                evaluated (no more "accept everything").
+              * A ``SessionBoundOutboxAdapter`` bound to THIS
+                worker's session, so outbox INSERTs run inside the
+                same SQLite transaction as the step-run UPDATE.
+                Opening a second connection here (as the old
+                ``OutboxDeliveryAdapter`` did) causes
+                ``database is locked`` errors on SQLite.
+            """
+            gateway = PeldrunModelGateway(_vault_resolver)
+            broker = PolicyBroker(
+                approval_port=SqlApprovalRepository(session),
+                policy_repo=SqlPolicyRepository(session),
+                automation_repo=SqlAutomationRepository(session),
+                budget_port=SqlBudgetRepository(session),
+            )
+            delivery = SessionBoundOutboxAdapter(session)
+            return StepDispatcher(
+                model_gateway=gateway,
+                default_model=automation.model,
+                policy_broker=broker,
+                automation_id=automation.id,
+                project_id=automation.project_id,
+                delivery_port=delivery,
+            )
+
         _run_worker = RunWorker(
             db_config=_automation_db,
             worker_id="run-worker-main",
             workflow_loader=_workflow_loader,
-            # No dispatcher yet: Phase 4's StepDispatcher wiring
-            # depends on the model gateway + context resolver,
-            # neither of which is initialized in main.py yet.
-            # With dispatcher=None, steps succeed with minimal
-            # payloads -- the execution pipeline itself is fully
-            # exercised, which validates the queue + repo wiring.
-            dispatcher=None,
+            dispatcher_factory=_build_dispatcher_for_run,
         )
 
         from omweb.automation.workers.recovery_worker import (
@@ -705,6 +858,23 @@ async def lifespan(app: FastAPI):
         _recovery_worker = RecoveryWorker(
             db_config=_automation_db,
             worker_id="recovery-worker-main",
+        )
+
+        # Poll running connectors for inbound messages. This is the
+        # PULL side of the connector protocol: the connector process
+        # exposes ``connector.fetch_inbound`` but holds no scheduler
+        # of its own. The poller drives it on an interval, inserts
+        # every new message into ``inbox_events``, and lets the
+        # ``inbox_worker`` (below) dispatch matching automations.
+        from omweb.automation.workers.connector_poller import (
+            ConnectorPoller,
+        )
+        _connector_poller = ConnectorPoller(
+            db_config=_automation_db,
+            runtime=_connector_runtime,
+            worker_id="connector-poller-main",
+            poll_interval_seconds=5.0,
+            max_messages_per_poll=100,
         )
 
         # NOTE: RunWorker is intentionally NOT started here yet.
@@ -725,10 +895,19 @@ async def lifespan(app: FastAPI):
         from omweb.automation.workers.supervisor import (
             WorkerSupervisor,
         )
-        # Insertion order == shutdown order. Inbox stops first so
-        # no new runs are enqueued while we drain; outbox stops
-        # last so in-flight deliveries complete.
+        # Insertion order == shutdown order:
+        #
+        #   1. connector_poller -- stops first so no new events get
+        #      inserted while inbox_worker is trying to drain.
+        #   2. inbox            -- dispatches events to runs.
+        #   3. scheduler        -- creates scheduled runs.
+        #   4. recovery         -- requeues orphaned runs.
+        #   5. run              -- executes workflows.
+        #   6. outbox           -- delivers outbound messages
+        #                          (stops last; in-flight deliveries
+        #                          complete).
         _worker_supervisor = WorkerSupervisor({
+            "connector_poller": _connector_poller.run,
             "inbox": _inbox_worker.run,
             "scheduler": _scheduler_worker.run,
             "recovery": _recovery_worker.run,
@@ -745,6 +924,7 @@ async def lifespan(app: FastAPI):
         # channel adapters built here.
         app.state.channel_resolver = _resolve_channel
         app.state.worker_supervisor = _worker_supervisor
+        app.state.connector_poller = _connector_poller
         app.state.outbox_worker = _outbox_worker
         app.state.inbox_worker = _inbox_worker
         app.state.scheduler_worker = _scheduler_worker

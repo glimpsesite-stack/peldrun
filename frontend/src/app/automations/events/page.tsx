@@ -5,25 +5,34 @@
 /**
  * Inbox events list.
  *
- * Shows every event received from connectors. Each card links to
- * the event's detail page, which exposes the full payload and the
- * replay controls (requeue / rerun).
+ * Auto-refreshes every 5 seconds because the connector poller
+ * (`workers/connector_poller.py`) inserts new events on the same
+ * cadence. A manual refresh is still available via the Retry button
+ * when the query has errored.
  *
- * Dead events have exhausted their retry budget. The "Requeue"
- * button on the list calls the same endpoint as the detail page's
- * "Replay" button (mode=requeue) — it exists here so an operator
- * can unclog several dead events in one pass without opening each.
+ * Each row renders `EventPreview` so the operator sees WHO sent WHAT
+ * — not just the truncated event id and the event_type tag.
  */
 
 import { useState } from "react";
 import Link from "next/link";
-import { Inbox, RotateCw, Filter, ChevronRight } from "lucide-react";
+import {
+  Inbox,
+  RotateCw,
+  Filter,
+  ChevronRight,
+  RefreshCw,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Badge } from "@/components/ui/badge";
 import { showToast } from "@/components/ui/ToastNotification";
-import { useEvents, useReplayEvent } from "@/features/automation/api/hooks";
+import {
+  useEvents,
+  useReplayEvent,
+} from "@/features/automation/api/hooks";
 import type { EventListQuery } from "@/features/automation/api/client";
+import { EventPreview } from "@/features/automation/components/EventPreview";
 import {
   formatRelativeTime,
   truncateId,
@@ -41,15 +50,35 @@ const VARIANT: Record<
   dead: "danger",
 };
 
+const STATUS_LABEL: Record<string, string> = {
+  pending: "Pending",
+  processing: "Processing",
+  done: "Done",
+  dead: "Dead",
+};
+
 export default function EventsPage() {
   const [status, setStatus] = useState<StatusFilter>("all");
-  const { data, isLoading, error, refetch } = useEvents({
-    status,
-    limit: 100,
-  });
-  const replay = useReplayEvent();
+  const [isRefreshing, setIsRefreshing] = useState(false);
 
+  const { data, isLoading, error, refetch } = useEvents(
+    { status, limit: 100 },
+    // Pass an options arg so the hook can poll. If your
+    // `useEvents` doesn't support options yet, add it below.
+    { refetchInterval: 5000 },
+  );
+
+  const replay = useReplayEvent();
   const items = data?.items ?? [];
+
+  const handleManualRefresh = async () => {
+    setIsRefreshing(true);
+    try {
+      await refetch();
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
 
   const handleReplay = async (id: string) => {
     try {
@@ -68,15 +97,30 @@ export default function EventsPage() {
 
   return (
     <div className="container mx-auto px-4 py-8 max-w-6xl">
-      <div className="mb-6">
-        <h1 className="text-2xl font-bold flex items-center gap-2">
-          <Inbox className="text-primary" size={22} />
-          Inbox
-        </h1>
-        <p className="text-muted-foreground text-sm mt-1">
-          Events received from connectors. Dead events have exhausted
-          their retry budget.
-        </p>
+      <div className="mb-6 flex items-start justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold flex items-center gap-2">
+            <Inbox className="text-primary" size={22} />
+            Inbox
+          </h1>
+          <p className="text-muted-foreground text-sm mt-1">
+            Messages received from connectors. Auto-refreshes every
+            5 seconds.
+          </p>
+        </div>
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={handleManualRefresh}
+          disabled={isRefreshing}
+          className="gap-1.5"
+        >
+          <RefreshCw
+            size={12}
+            className={isRefreshing ? "animate-spin" : ""}
+          />
+          {isRefreshing ? "Refreshing…" : "Refresh"}
+        </Button>
       </div>
 
       <div className="flex items-center gap-2 mb-4">
@@ -97,7 +141,7 @@ export default function EventsPage() {
         </div>
       </div>
 
-      {isLoading && (
+      {isLoading && items.length === 0 && (
         <div className="space-y-2">
           {Array.from({ length: 3 }).map((_, i) => (
             <Skeleton key={i} className="h-20 w-full" />
@@ -128,14 +172,15 @@ export default function EventsPage() {
             size={40}
             className="mx-auto text-muted-foreground mb-3 opacity-50"
           />
-          <h3 className="text-lg font-semibold mb-1">No events</h3>
-          <p className="text-sm text-muted-foreground">
+          <h3 className="text-lg font-semibold mb-1">No events yet</h3>
+          <p className="text-sm text-muted-foreground max-w-md mx-auto">
             Events appear here when a connector receives a message.
+            Send one from your Telegram bot to test.
           </p>
         </div>
       )}
 
-      {!isLoading && !error && items.length > 0 && (
+      {items.length > 0 && (
         <div className="space-y-2">
           {items.map((ev) => (
             <div
@@ -147,34 +192,28 @@ export default function EventsPage() {
                   href={`/automations/events/${ev.event_id}`}
                   className="flex-1 min-w-0 hover:opacity-90 transition-opacity"
                 >
-                  <div className="flex items-center gap-2 mb-1 flex-wrap">
+                  <div className="flex items-center gap-2 mb-2 flex-wrap">
                     <Badge variant={VARIANT[ev.status] ?? "neutral"}>
-                      {ev.status}
+                      {STATUS_LABEL[ev.status] ?? ev.status}
                     </Badge>
-                    <span className="font-mono text-xs text-muted-foreground">
-                      {truncateId(ev.event_id)}
-                    </span>
-                    <span className="text-xs font-medium">
+                    <span className="text-xs text-muted-foreground">
                       {ev.event_type}
                     </span>
-                  </div>
-                  <div className="text-xs text-muted-foreground space-y-0.5">
-                    <div>
-                      Connection:{" "}
-                      <span className="font-mono">
-                        {truncateId(ev.connection_id)}
+                    {ev.attempt > 0 && (
+                      <span className="text-[10px] text-muted-foreground">
+                        attempt {ev.attempt}/{ev.max_attempts}
                       </span>
-                    </div>
-                    <div>
-                      Received {formatRelativeTime(ev.created_at)} ·
-                      Attempts {ev.attempt}/{ev.max_attempts}
-                    </div>
-                    {ev.error && (
-                      <div className="text-destructive">
-                        Error: {JSON.stringify(ev.error).slice(0, 120)}
-                      </div>
                     )}
+                    <span className="text-[10px] text-muted-foreground font-mono ml-auto">
+                      {truncateId(ev.event_id, 6)}
+                    </span>
                   </div>
+                  <EventPreview event={ev} />
+                  {ev.error && (
+                    <p className="text-xs text-destructive mt-2 truncate">
+                      {JSON.stringify(ev.error).slice(0, 120)}
+                    </p>
+                  )}
                 </Link>
                 <div className="flex items-center gap-1 shrink-0">
                   {ev.status === "dead" && (

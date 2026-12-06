@@ -101,6 +101,9 @@ from omweb.automation.connectors.supervisor import (
     RestartBackoffError,
     SourceHashMismatchError,
 )
+from omweb.automation.ports.connector_runtime import (
+    ConnectorStartupError,
+)
 from omweb.automation.connectors.manifest import (
     ManifestValidationError,
 )
@@ -324,6 +327,21 @@ def _http_from_error(exc: Exception) -> HTTPException:
                 "backoff_seconds": exc.backoff_seconds,
             },
         )
+    if isinstance(exc, ConnectorStartupError):
+        # A connector failed to start (spawn, initialize, or the
+        # child exited before responding). The operator needs the
+        # ``reason`` to diagnose; check the server log for the
+        # child's stderr lines (logged at WARNING by
+        # ``subprocess_runtime._log_stderr_line``).
+        return HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "error": "connector_startup_failed",
+                "message": exc.reason,
+                "package_key": exc.package_key,
+                "version": exc.version,
+            },
+        )
     if isinstance(exc, NotFoundError):
         return HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -541,6 +559,7 @@ async def test_connection_endpoint(
 )
 async def start_connection_endpoint(
     connection_id: str,
+    request: Request,
     db: DatabaseConfig = Depends(get_db_config),
     supervisor: ConnectorSupervisor = Depends(
         get_connector_supervisor
@@ -564,10 +583,16 @@ async def start_connection_endpoint(
     """
     async with db.session_factory() as sess:
         try:
+            # Build the SecretStore bound to THIS session so it can
+            # decrypt keyring / encrypted_db secrets for the merge in
+            # `start_connection`. This is the SAME helper the
+            # /secrets endpoints use — one code path, one behavior.
+            store = _build_store_for_request(request, sess)
             result = await start_connection_usecase(
                 session=sess,
                 supervisor=supervisor,
                 connection_id=connection_id,
+                secret_store=store,
             )
         except Exception as exc:
             raise _http_from_error(exc) from exc
@@ -761,6 +786,175 @@ async def delete_connection_secret_endpoint(
         secret_key=secret_key,
         deleted=removed,
     )
+
+
+# ---------------------------------------------------------------------------
+# DEBUG: manual fetch_inbound trigger
+# ---------------------------------------------------------------------------
+#
+# TEMPORARY endpoint used during initial connector bring-up to
+# verify that `fetch_inbound` works end-to-end. Remove (or gate
+# behind a feature flag / admin check) before production.
+#
+# The production poller will invoke the same RPC method on a
+# timer; this endpoint just lets an operator trigger one call
+# by hand and inspect the raw messages that Telegram returned.
+# It does NOT insert into `inbox_events`.
+
+
+@router.post(
+    "/{connection_id}/debug/fetch-inbound",
+    summary="(DEBUG) Manually trigger one fetch_inbound call",
+)
+async def debug_fetch_inbound_endpoint(
+    connection_id: str,
+    db: DatabaseConfig = Depends(get_db_config),
+    supervisor: ConnectorSupervisor = Depends(
+        get_connector_supervisor
+    ),
+) -> dict:
+    async with db.session_factory() as sess:
+        repo = SqlConnectorRepository(sess)
+        conn = await repo.get_connection(connection_id)
+        if conn is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"error": "not_found", "message": "connection not found"},
+            )
+        package = await repo.get_package(conn.package_id)
+        if package is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"error": "not_found", "message": "package not found"},
+            )
+
+    runtime = getattr(supervisor, "_runtime", None)
+    if runtime is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "error": "no_runtime",
+                "message": "supervisor has no runtime reference",
+            },
+        )
+
+    if not await runtime.is_running(
+        package_key=package.package_key,
+        version=package.version,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "not_running",
+                "message": "connector process is not running",
+            },
+        )
+
+    try:
+        response = await runtime.call(
+            package_key=package.package_key,
+            version=package.version,
+            method="connector.fetch_inbound",
+            params={"limit": 100},
+            timeout_seconds=10,
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "error": "fetch_failed",
+                "message": str(exc),
+            },
+        )
+
+    return {
+        "connection_id": connection_id,
+        "package_key": package.package_key,
+        "version": package.version,
+        "raw_result": response.result if response.result else {},
+    }
+
+
+@router.post(
+    "/{connection_id}/debug/reset-runtime",
+    summary="(DEBUG) Force-kill any stale process for this package",
+)
+async def debug_reset_runtime_endpoint(
+    connection_id: str,
+    db: DatabaseConfig = Depends(get_db_config),
+    supervisor: ConnectorSupervisor = Depends(
+        get_connector_supervisor
+    ),
+) -> dict:
+    """Clean up zombie processes for this connection's package.
+
+    Bring-up helper. A crashed connector can leave its
+    ``_processes[(package_key, version)]`` handle in the runtime's
+    dict with ``returncode=None`` (never reaped), causing
+    ``is_running()`` to return True even though no OS process
+    exists. This endpoint force-terminates and removes that entry.
+
+    Safe to call any time -- no-op when the process is already
+    clean. Idempotent.
+    """
+    async with db.session_factory() as sess:
+        repo = SqlConnectorRepository(sess)
+        conn = await repo.get_connection(connection_id)
+        if conn is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"error": "not_found"},
+            )
+        package = await repo.get_package(conn.package_id)
+        if package is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"error": "not_found"},
+            )
+
+    runtime = getattr(supervisor, "_runtime", None)
+    if runtime is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "error": "no_runtime",
+                "message": "supervisor has no _runtime attribute",
+                "supervisor_attrs": [
+                    a for a in dir(supervisor) if not a.startswith("__")
+                ],
+            },
+        )
+
+    # Best-effort: call runtime.stop() which force-terminates and
+    # reaps the process. This is a no-op if the process is gone.
+    stop_ok = True
+    stop_error: str | None = None
+    try:
+        await runtime.stop(
+            package_key=package.package_key,
+            version=package.version,
+        )
+    except Exception as exc:
+        stop_ok = False
+        stop_error = f"{type(exc).__name__}: {exc}"
+
+    # After stop(), also clear the dict entry in case stop() left it.
+    processes = getattr(runtime, "_processes", None)
+    cleared = 0
+    if isinstance(processes, dict):
+        key = (package.package_key, package.version)
+        if key in processes:
+            processes.pop(key, None)
+            cleared = 1
+
+    return {
+        "connection_id": connection_id,
+        "package_key": package.package_key,
+        "version": package.version,
+        "stop_ok": stop_ok,
+        "stop_error": stop_error,
+        "cleared_entries": cleared,
+    }
 
 
 __all__ = ["router"]

@@ -94,6 +94,16 @@ _MANIFEST_FILENAME = "manifest.json"
 _TMP_DIRNAME = ".tmp"
 _TRASH_DIRNAME = ".trash"
 
+#: Canonical location of the bundled manifests IN THE SOURCE TREE.
+#:
+#: This is `backend/omweb/automation/connectors/bundled/` — where the
+#: platform's built-in connectors live in the repository. The registry
+#: scans ``<packages_root>/bundled/`` (a DIFFERENT location under
+#: STORAGE_ROOT) and has no way to reach this directory. The bootstrap
+#: function must mirror the two so a fresh install boots with the
+#: bundled connectors discoverable.
+_SOURCE_BUNDLED_DIR = Path(__file__).resolve().parent / "bundled"
+
 
 # ---------------------------------------------------------------------------
 # DTOs
@@ -168,6 +178,73 @@ def _bundled_dir_for(
 
 def _hash_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _ensure_bundled_mirrored(packages_root: Path) -> int:
+    """Copy bundled manifests from the source tree into ``packages_root``.
+
+    The registry only sees manifests that live under
+    ``<packages_root>/bundled/``. But the source tree ships them at
+    ``<package_manager.py location>/bundled/`` -- a totally different
+    path the registry never looks at. This function bridges the two.
+
+    Copy semantics:
+
+      * A package subdirectory is copied ONLY when its destination
+        does not yet contain ``manifest.json``. Running the function
+        twice is a no-op the second time.
+      * Existing destination manifests are NEVER overwritten. If the
+        operator deliberately edited one on disk, that edit must
+        survive a bootstrap -- the ``source_hash`` mismatch check in
+        ``bootstrap_bundled_packages`` will report it separately.
+
+    Returns the number of package subdirectories newly mirrored
+    (zero on every run after the first).
+    """
+    if not _SOURCE_BUNDLED_DIR.is_dir():
+        logger.warning(
+            "connector.bundled.source_dir_missing",
+            extra={"path": str(_SOURCE_BUNDLED_DIR)},
+        )
+        return 0
+
+    dest_root = packages_root / "bundled"
+    dest_root.mkdir(parents=True, exist_ok=True)
+
+    mirrored = 0
+    for src_pkg in _SOURCE_BUNDLED_DIR.iterdir():
+        if not src_pkg.is_dir():
+            continue
+        if not (src_pkg / _MANIFEST_FILENAME).is_file():
+            continue
+
+        dest_pkg = dest_root / src_pkg.name
+        dest_manifest = dest_pkg / _MANIFEST_FILENAME
+
+        if dest_manifest.is_file():
+            continue
+
+        try:
+            shutil.copytree(src_pkg, dest_pkg, dirs_exist_ok=True)
+            mirrored += 1
+            logger.info(
+                "connector.bundled.mirrored",
+                extra={
+                    "package": src_pkg.name,
+                    "from": str(src_pkg),
+                    "to": str(dest_pkg),
+                },
+            )
+        except Exception as exc:
+            logger.warning(
+                "connector.bundled.mirror_failed",
+                extra={
+                    "package": src_pkg.name,
+                    "error": str(exc),
+                },
+            )
+
+    return mirrored
 
 
 # ---------------------------------------------------------------------------
@@ -506,8 +583,232 @@ async def uninstall_package(
         removed_dir=removed_dir,
     )
 
+# ---------------------------------------------------------------------------
+# Bundled package bootstrap
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class BootstrapResult:
+    """Result of one bootstrap pass over the bundled directory.
+
+    Attributes:
+        inserted: Number of new ``connector_packages`` rows added.
+        updated: Number of rows whose ``source_hash`` changed (a
+            bundled manifest was edited since the last bootstrap).
+        skipped: Number of packages already present with a matching
+            hash — no work needed.
+    """
+
+    inserted: int
+    updated: int
+    skipped: int
+
+
+async def bootstrap_bundled_packages(
+    *,
+    session_factory,
+    packages_root: Path,
+    now_iso: str,
+) -> BootstrapResult:
+    """Ensure every bundled connector package has a ``connector_packages`` row.
+
+    The registry (``ConnectorRegistry.scan``) can see the bundled
+    manifests on disk, but ``GET /connectors`` reads from the
+    ``connector_packages`` table — NOT from the filesystem. Without
+    this function, the DB stays empty and bundled connectors never
+    appear in the UI, even though their manifest.json files are
+    present and valid.
+
+    Behavior
+    --------
+    For each manifest discovered under ``<packages_root>/bundled/``:
+
+      * If ``(package_key, version)`` does NOT exist in the DB —
+        insert a new row with ``source="bundled"``, ``status="active"``,
+        and the SHA-256 of the raw manifest bytes as ``source_hash``.
+      * If it exists but the on-disk ``source_hash`` differs from
+        the stored one, log a WARNING. We do NOT auto-update:
+        ``source_hash`` is the tamper-detection contract (see
+        ``registry.py`` §7.4). If the operator edited the manifest
+        deliberately, the correct action is to re-install — this
+        function is only for first-time bootstrap.
+      * If it exists with a matching hash — no-op (idempotent).
+
+    The manifest dict is read fresh from disk (not from the parsed
+    DTO) so the stored ``manifest_json`` matches what the supervisor
+    will read from the exact same file. This avoids any subtle
+    divergence between the DTO's normalization and the raw JSON.
+
+    Failure handling
+    ----------------
+    A single package's insert failure is logged at WARNING and
+    counted in ``skipped``; the loop continues. This lets one
+    malformed bundled package (an unusual scenario) be diagnosed
+    without preventing the others from appearing in the UI.
+    """
+    # Lazy import — keeps ``package_manager`` importable in contexts
+    # that never touch the registry (e.g. unit tests for
+    # ``uninstall_package`` alone).
+    import json
+
+    from omweb.automation.adapters.persistence.repositories.connector_repo import (
+        SqlConnectorRepository,
+    )
+    from omweb.automation.connectors.registry import ConnectorRegistry
+
+    # Materialize the source-tree bundled manifests into
+    # <packages_root>/bundled/ -- the ONLY location the registry
+    # scans. Without this step, a fresh install boots with a
+    # completely empty connector_packages table (the registry
+    # finds nothing, so bootstrap finds nothing to insert).
+    mirrored = _ensure_bundled_mirrored(packages_root)
+    if mirrored > 0:
+        logger.info(
+            "Mirrored %d bundled connector package(s) into %s",
+            mirrored,
+            packages_root / "bundled",
+        )
+
+    registry = ConnectorRegistry(packages_root=packages_root)
+    scan = await registry.scan()
+
+    logger.info(
+        "ConnectorRegistry scan: valid=%d, broken=%d",
+        len(scan.valid),
+        len(scan.broken),
+    )
+    for _broken in scan.broken:
+        logger.warning(
+            "connector.manifest.broken: %s (%s)",
+            _broken.file_path,
+            _broken.reason,
+        )
+
+    inserted = 0
+    updated = 0
+    skipped = 0
+
+    for entry in scan.valid:
+        if entry.source != "bundled":
+            continue
+
+        manifest = entry.manifest
+
+        try:
+            raw_bytes = entry.file_path.read_bytes()
+            raw_manifest = json.loads(raw_bytes.decode("utf-8"))
+        except Exception as exc:
+            logger.warning(
+                "bootstrap_bundled_packages.read_failed",
+                extra={
+                    "file": str(entry.file_path),
+                    "error": str(exc),
+                },
+            )
+            skipped += 1
+            continue
+
+        if not isinstance(raw_manifest, dict):
+            logger.warning(
+                "bootstrap_bundled_packages.invalid_manifest_shape",
+                extra={
+                    "file": str(entry.file_path),
+                    "type": type(raw_manifest).__name__,
+                },
+            )
+            skipped += 1
+            continue
+
+        display_name = (
+            raw_manifest.get("name")
+            or raw_manifest.get("id")
+            or manifest.package_key
+        )
+
+        async with session_factory() as sess:
+            repo = SqlConnectorRepository(sess)
+            try:
+                existing = await repo.find_package_by_key_version(
+                    package_key=manifest.package_key,
+                    version=manifest.version,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "bootstrap_bundled_packages.lookup_failed",
+                    extra={
+                        "package_key": manifest.package_key,
+                        "version": manifest.version,
+                        "error": str(exc),
+                    },
+                )
+                await sess.rollback()
+                skipped += 1
+                continue
+
+            if existing is None:
+                try:
+                    await repo.add_package(
+                        package_key=manifest.package_key,
+                        version=manifest.version,
+                        name=str(display_name),
+                        manifest=raw_manifest,
+                        source="bundled",
+                        source_hash=entry.source_hash,
+                        now_iso=now_iso,
+                    )
+                    await sess.commit()
+                    inserted += 1
+                    logger.info(
+                        "bootstrap_bundled_packages.inserted",
+                        extra={
+                            "package_key": manifest.package_key,
+                            "version": manifest.version,
+                        },
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "bootstrap_bundled_packages.insert_failed",
+                        extra={
+                            "package_key": manifest.package_key,
+                            "version": manifest.version,
+                            "error": str(exc),
+                        },
+                    )
+                    await sess.rollback()
+                    skipped += 1
+                continue
+
+            # Existing row — check the hash.
+            if existing.source_hash != entry.source_hash:
+                logger.warning(
+                    "bootstrap_bundled_packages.hash_mismatch",
+                    extra={
+                        "package_key": manifest.package_key,
+                        "version": manifest.version,
+                        "db_hash": existing.source_hash,
+                        "disk_hash": entry.source_hash,
+                        "hint": (
+                            "Bundled manifest changed since install. "
+                            "This is a tamper signal — the supervisor "
+                            "will refuse to launch this package until "
+                            "the DB hash is reconciled."
+                        ),
+                    },
+                )
+                updated += 1
+            else:
+                skipped += 1
+
+    return BootstrapResult(
+        inserted=inserted,
+        updated=updated,
+        skipped=skipped,
+    )
 
 __all__ = [
+    "BootstrapResult",
+    "bootstrap_bundled_packages",
     "InstallResult",
     "UninstallResult",
     "install_package_from_zip",
