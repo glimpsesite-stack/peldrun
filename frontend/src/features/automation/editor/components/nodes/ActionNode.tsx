@@ -95,9 +95,17 @@ function buildSubtitle(
       return to ? `to ${to}` : "No recipient";
     }
     case "ai.task": {
+      // `ai.task` stores its instructions under `user_prompt` and
+      // `system_prompt` — not the generic `prompt` key used by other
+      // nodes. Prefer `user_prompt` (the one that changes per run),
+      // fall back to `system_prompt` if only that was set.
       const prompt =
-        parameters.prompt ?? parameters.instruction ?? parameters.input;
-      const promptStr = truncate(prompt, 32);
+        parameters.user_prompt ??
+        parameters.prompt ??
+        parameters.system_prompt ??
+        parameters.instruction ??
+        parameters.input;
+      const promptStr = truncate(prompt, 40);
       return promptStr ? `"${promptStr}"` : "No prompt configured";
     }
     default:

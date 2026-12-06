@@ -34,6 +34,7 @@ import type {
   UISchemaSelectOption,
 } from "../types";
 import { CredentialSection } from "./forms/CredentialSection";
+import { TemplatedInput } from "./forms/TemplatedInput";
 
 export function NodeConfigPanel() {
   const selectedNodeId = useEditorStore((s) => s.selectedNodeId);
@@ -173,6 +174,7 @@ function NodeForm({ nodeId, definition }: NodeFormProps) {
             <FieldRow
               key={field.name}
               field={field}
+              nodeId={nodeId}
               value={parameters[field.name]}
               credentialValue={credentialRefs[field.name]}
               onParameterChange={(v) =>
@@ -197,6 +199,7 @@ function NodeForm({ nodeId, definition }: NodeFormProps) {
 
 interface FieldRowProps {
   field: UISchemaField;
+  nodeId: string;
   value: unknown;
   credentialValue: string | undefined;
   onParameterChange: (value: unknown) => void;
@@ -205,6 +208,7 @@ interface FieldRowProps {
 
 function FieldRow({
   field,
+  nodeId,
   value,
   credentialValue,
   onParameterChange,
@@ -222,6 +226,7 @@ function FieldRow({
       </label>
       <FieldWidget
         field={field}
+        nodeId={nodeId}
         value={value}
         credentialValue={credentialValue}
         onParameterChange={onParameterChange}
@@ -242,6 +247,7 @@ function FieldRow({
 
 interface FieldWidgetProps {
   field: UISchemaField;
+  nodeId: string;
   value: unknown;
   credentialValue: string | undefined;
   onParameterChange: (value: unknown) => void;
@@ -253,7 +259,7 @@ function FieldWidget(props: FieldWidgetProps) {
 
   switch (field.type) {
     case "textarea":
-      return <TextareaWidget {...props} />;
+      return <TemplatedTextareaWidget {...props} />;
     case "number":
       return <NumberWidget {...props} />;
     case "boolean":
@@ -263,7 +269,7 @@ function FieldWidget(props: FieldWidgetProps) {
     case "multiselect":
       return <MultiSelectWidget {...props} />;
     case "expression":
-      return <ExpressionWidget {...props} />;
+      return <TemplatedExpressionWidget {...props} />;
     case "json":
       return <JsonWidget {...props} />;
     case "credential_selector":
@@ -273,8 +279,88 @@ function FieldWidget(props: FieldWidgetProps) {
       return <TextWidget {...props} hint="Selection UI coming soon" />;
     case "text":
     default:
-      return <TextWidget {...props} />;
+      return <TemplatedTextWidget {...props} />;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Templated widgets — every text-like field gets a variable picker.
+// ---------------------------------------------------------------------------
+
+function TemplatedTextWidget({
+  field,
+  value,
+  onParameterChange,
+  nodeId,
+}: FieldWidgetProps & { nodeId: string }) {
+  const current =
+    value === undefined || value === null ? "" : String(value);
+  return (
+    <TemplatedInput
+      nodeId={nodeId}
+      value={current}
+      onChange={(v) => onParameterChange(v)}
+      placeholder={field.placeholder ?? ""}
+    />
+  );
+}
+
+function TemplatedTextareaWidget({
+  field,
+  value,
+  onParameterChange,
+  nodeId,
+}: FieldWidgetProps & { nodeId: string }) {
+  const current =
+    value === undefined || value === null ? "" : String(value);
+  return (
+    <TemplatedInput
+      nodeId={nodeId}
+      value={current}
+      onChange={(v) => onParameterChange(v)}
+      placeholder={field.placeholder ?? ""}
+      multiline
+      rows={3}
+    />
+  );
+}
+
+function TemplatedExpressionWidget({
+  field,
+  value,
+  onParameterChange,
+  nodeId,
+}: FieldWidgetProps & { nodeId: string }) {
+  const current =
+    value === undefined || value === null ? "" : String(value);
+  const validation = validateExpression(current);
+
+  return (
+    <div>
+      <TemplatedInput
+        nodeId={nodeId}
+        value={current}
+        onChange={(v) => onParameterChange(v)}
+        placeholder={field.placeholder ?? "{{trigger.field}}"}
+        className={
+          !validation.valid
+            ? "border-destructive focus:ring-destructive/40"
+            : ""
+        }
+      />
+      {!validation.valid && (
+        <div className="text-[10px] text-destructive mt-0.5">
+          {validation.error}
+        </div>
+      )}
+      {validation.valid && validation.tokens.length > 0 && (
+        <div className="text-[10px] text-muted-foreground mt-0.5">
+          {validation.tokens.length} expression
+          {validation.tokens.length === 1 ? "" : "s"}
+        </div>
+      )}
+    </div>
+  );
 }
 
 // ---------------------------------------------------------------------------

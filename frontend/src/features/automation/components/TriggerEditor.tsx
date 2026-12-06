@@ -14,8 +14,10 @@
  * they edit an existing automation.
  */
 
-import { Plus, Trash2 } from "lucide-react";
+import { AlertTriangle, Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { useConnections } from "@/features/automation/api/hooks";
+import { useEventTypes } from "@/features/automation/editor/hooks/use-event-types";
 
 export type TriggerType = "manual" | "schedule" | "event" | "condition";
 
@@ -86,6 +88,15 @@ interface Props {
 }
 
 export function TriggerEditor({ triggers, onChange }: Props) {
+  // Event types come from presets + inbox history; connections are
+  // the project's saved connections. Both queries are cached by
+  // React Query and shared across every trigger in the list.
+  const eventTypesQuery = useEventTypes();
+  const connectionsQuery = useConnections();
+
+  const eventTypes = eventTypesQuery.data ?? [];
+  const connections = connectionsQuery.data?.items ?? [];
+
   const update = (index: number, patch: Partial<Trigger>) => {
     const next = triggers.slice();
     next[index] = { ...next[index], ...patch } as Trigger;
@@ -102,6 +113,15 @@ export function TriggerEditor({ triggers, onChange }: Props) {
 
   return (
     <div className="space-y-2">
+      {/* Shared datalist for every event trigger in this list. Each
+          <input list="peldrun-event-types"> reads from this single
+          source — no need to duplicate the options per trigger. */}
+      <datalist id="peldrun-event-types">
+        {eventTypes.map((t) => (
+          <option key={t} value={t} />
+        ))}
+      </datalist>
+
       {triggers.length === 0 && (
         <p className="text-xs text-muted-foreground italic">
           No triggers yet. Add at least one.
@@ -260,30 +280,53 @@ export function TriggerEditor({ triggers, onChange }: Props) {
                 <label className="block text-xs font-medium mb-1">
                   Event type *
                 </label>
+                {/* Combobox: choose from known types OR type a new
+                    one. Datalist keeps the input fully editable —
+                    unlike a <select>, it does not lock the user out
+                    of future event types. */}
                 <input
                   type="text"
+                  list="peldrun-event-types"
                   value={trigger.event_type}
                   onChange={(e) =>
                     update(index, { event_type: e.target.value })
                   }
-                  placeholder="telegram.message.received"
+                  placeholder="message.received"
                   className="w-full px-2 py-1 bg-background border border-border rounded-md text-sm font-mono"
                 />
+                <EventTypeHint value={trigger.event_type} />
               </div>
               <div>
                 <label className="block text-xs font-medium mb-1">
                   Connection ID (optional)
                 </label>
-                <input
-                  type="text"
+                {/* Select is the right widget here — a connection
+                    id must exist in the project's connections, so
+                    a free-text field is only a source of typos. */}
+                <select
                   value={trigger.connection_id ?? ""}
                   onChange={(e) =>
                     update(index, {
                       connection_id: e.target.value || null,
                     })
                   }
-                  className="w-full px-2 py-1 bg-background border border-border rounded-md text-sm font-mono"
-                />
+                  className="w-full px-2 py-1 bg-background border border-border rounded-md text-sm"
+                >
+                  <option value="">Any connection</option>
+                  {connections.map((c) => (
+                    <option
+                      key={c.connection_id}
+                      value={c.connection_id}
+                    >
+                      {c.name} · {c.package_id}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[10px] text-muted-foreground mt-1 leading-tight">
+                  Restrict this trigger to a single connection, or
+                  leave empty to accept events from any matching
+                  connection.
+                </p>
               </div>
             </div>
           )}
@@ -338,4 +381,48 @@ export function TriggerEditor({ triggers, onChange }: Props) {
       </div>
     </div>
   );
+}
+
+/**
+ * Inline hint below the event-type input.
+ *
+ * Two cases produce a hint:
+ *   1. A vendor prefix is present (e.g. `telegram.message.received`).
+ *      The backend strips it at intake, so a trigger with the prefix
+ *      will never match — warn explicitly.
+ *   2. The field is empty. Show a muted hint pointing to the correct
+ *      default.
+ *
+ * Otherwise the input is considered valid and the hint is silent.
+ */
+function EventTypeHint({ value }: { value: string }) {
+  if (!value) {
+    return (
+      <p className="text-[10px] text-muted-foreground mt-1 leading-tight">
+        Suggested: <code className="font-mono">message.received</code>
+      </p>
+    );
+  }
+
+  // Detect a vendor prefix by looking for a dot in the first
+  // segment (e.g. `telegram.` in `telegram.message.received`).
+  // The backend never emits prefixed types, so any dot before the
+  // first underscore-style "namespace" is a warning sign.
+  const VENDOR_PREFIXES = ["telegram.", "email.", "http.", "webhook."];
+  const matched = VENDOR_PREFIXES.find((p) => value.startsWith(p));
+  if (matched) {
+    const suggestion = value.slice(matched.length);
+    return (
+      <div className="mt-1 flex items-start gap-1 text-[10px] text-amber-600 dark:text-amber-400 leading-tight">
+        <AlertTriangle size={10} className="mt-0.5 shrink-0" />
+        <div>
+          Vendor prefix is stripped by the backend — use{" "}
+          <code className="font-mono">{suggestion || "message.received"}</code>{" "}
+          instead.
+        </div>
+      </div>
+    );
+  }
+
+  return null;
 }

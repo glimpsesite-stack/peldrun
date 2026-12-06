@@ -27,7 +27,11 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { showToast } from "@/components/ui/ToastNotification";
 
 import { reactFlowToGraph } from "../adapters/react-flow-to-graph";
-import { graphApi, GraphApiError } from "../api/client";
+import {
+  graphApi,
+  GraphApiError,
+  type PublishStatusResponse,
+} from "../api/client";
 import { editorKeys } from "../api/query-keys";
 import { useEditorStore } from "../store/editor-store";
 import type { WorkflowGraphResponse } from "../types";
@@ -77,10 +81,44 @@ export function useSaveGraph(automationId: string) {
         data,
       );
 
+      // Save creates a NEW draft version but does NOT change the
+      // active version. The publish-status query must be told that
+      // `latest_version` advanced; otherwise the toolbar's Activate
+      // button stays hidden until the user reloads the page.
+      //
+      // We do this in two steps:
+      //   1. setQueryData — instant, optimistic. Gives the toolbar
+      //      the button immediately (no network round-trip).
+      //   2. invalidateQueries — background refetch. Catches any
+      //      drift between the local guess and the server's truth
+      //      (e.g. a concurrent publish by another session).
+      queryClient.setQueryData(
+        editorKeys.publishStatus.byAutomation(automationId),
+        (previous: PublishStatusResponse | undefined) => {
+          if (!previous) return previous;
+          return {
+            ...previous,
+            latest_version: data.version,
+            // Save always creates a version at or above the active
+            // one. If somehow the save landed on the exact same
+            // version as active (idempotent save with no changes),
+            // reflect that too — otherwise the UI would show an
+            // Activate button that does nothing.
+            is_published: previous.active_version === data.version,
+          };
+        },
+      );
+      void queryClient.invalidateQueries({
+        queryKey: editorKeys.publishStatus.byAutomation(automationId),
+      });
+
       if (!options.silent) {
+        // The version saved is a DRAFT — not "active" until the user
+        // presses Activate. Say so explicitly, otherwise users think
+        // the new version is what triggers will execute.
         showToast.success(
-          "Workflow saved",
-          `Version v${data.version} is now active.`,
+          "Draft saved",
+          `Version v${data.version} saved. Press Activate to run it.`,
         );
       }
     },
