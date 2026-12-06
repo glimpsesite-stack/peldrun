@@ -734,6 +734,14 @@ async def start_run(req: RunRequest, background_tasks: BackgroundTasks):
         llm_override["reasoning_effort"] = req.reasoning_effort.strip()
     if req.is_reasoning_model is not None:
         llm_override["is_reasoning_model"] = req.is_reasoning_model
+    # Per-run delegation policy. Sanitized and fail-closed: an invalid
+    # payload disables delegation instead of widening it. Absent field
+    # (``None``) keeps the legacy behavior for automation and older
+    # clients.
+    if req.delegation is not None:
+        from omweb.agents.delegation_policy import sanitize_delegation_config
+
+        llm_override["delegation"] = sanitize_delegation_config(req.delegation)
     # [FIX-INVOKED-SKILLS] Forward explicit ``/<skill_id>`` invocations
     # from the chat composer. The frontend strips the ``/skill_id`` token
     # from the prompt after the user selects it from the typeahead menu,

@@ -135,10 +135,54 @@ export const storageSchema = {
   },
 
   // Multi-agent delegation governance toggle (Phase M3 / PR 6).
+  //
+  // LEGACY key. Kept only for backward compatibility:
+  //   * readers that still consume the boolean directly
+  //     (e.g. old `hydrate-child-runs.ts` snapshots), and
+  //   * `useDelegationConfig` which mirrors the new config's
+  //     `enabled` flag into this key on every save.
+  //
+  // New code MUST read `peldrun_delegation_config` instead. The
+  // boolean is written from `DelegationConfig.enabled` so the two
+  // stay in sync; nothing writes to it directly any longer.
   peldrun_delegation_allowed: {
     tier: "local",
     schema: z.boolean(),
     defaultValue: false,
+  },
+
+  // Per-run multi-agent delegation policy (Phase M3).
+  //
+  // Serialized `DelegationConfig` (see `lib/delegation/types.ts`),
+  // including:
+  //   * `enabled` flag,
+  //   * `allowed_agents` allowlist (null = every eligible
+  //     specialist is authorized),
+  //   * per-specialist `agents` policy (model / tiers / fallbacks /
+  //     cost cap),
+  //   * optional `default` policy shared by specialists without
+  //     an entry,
+  //   * `smart_routing` + `default_tier`.
+  //
+  // Sent to the backend as the `delegation` field of `POST /run`.
+  // The backend sanitizes the payload (fail-closed on invalid input),
+  // so a corrupted value here can never widen delegation — at worst
+  // it silently disables delegation for the next run.
+  //
+  // Stored as a JSON string (not a parsed object) because:
+  //   * `useAppStorage` casts to a single primitive type per key;
+  //   * schema evolution is easier — new fields can be added to the
+  //     policy without touching this entry, as long as
+  //     `useDelegationConfig.parseConfig` defaults them;
+  //   * the raw value stays debuggable in DevTools without an
+  //     additional serialization pass.
+  //
+  // Empty string means "no policy persisted yet" — `parseConfig`
+  // then migrates from the legacy boolean above.
+  peldrun_delegation_config: {
+    tier: "local",
+    schema: z.string().max(60000),
+    defaultValue: "",
   },
 } as const;
 

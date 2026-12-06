@@ -43,6 +43,11 @@ export type ServerEventName =
   | "child_run_completed"
   | "child_run_failed"
   | "child_run_cancelled"
+  // Emitted by the coordinator when a child run falls back to the next
+  // model in the operator's chain after a provider-side failure
+  // (429 / overload / timeout / 5xx / connection reset / quota).
+  // Carries `from_model`, `model`, `provider`, and a short `reason`.
+  | "child_run_model_switched"
   | "final"
   | "error"
   | "cancelled"
@@ -397,9 +402,42 @@ export interface ChildRunState {
   durationSeconds?: number;
   steps: StepGroup[];
   deliverables: string[];
+
+  // -----------------------------------------------------------------
+  // Model attribution (set by the coordinator's CHILD_RUN_STARTED
+  // event and updated by CHILD_RUN_MODEL_SWITCHED).
+  //
+  // `model` and `provider` reflect the CURRENT model the child is
+  // running on. When a fallback fires, they update to the new values
+  // and the switch is appended to `modelSwitches` below.
+  //
+  // `undefined` for historical runs that predate this feature and
+  // for children that inherit the parent's model without an override
+  // (the backend still sends the resolved name, but a legacy session
+  // loaded from `session.json` may not carry it).
+  // -----------------------------------------------------------------
+  model?: string;
+  provider?: string;
+
   tokensUsed?: number;
   costNanoUsd?: number;
   error?: string | null;
+
+  // -----------------------------------------------------------------
+  // Ordered list of model fallbacks that fired during this child run,
+  // oldest first. Populated from CHILD_RUN_MODEL_SWITCHED events.
+  //
+  // Each entry carries the model the child was on (`from`), the model
+  // it switched TO (`to`), and a short human-readable `reason`
+  // excerpted from the failed provider error. `from` is optional
+  // because a provider that fails so hard the child never even gets
+  // a model name assigned can still produce a switch event.
+  // -----------------------------------------------------------------
+  modelSwitches?: {
+    from?: string;
+    to: string;
+    reason: string;
+  }[];
 
   // -----------------------------------------------------------------
   // Live child timeline (populated by `applyChildEvent`).

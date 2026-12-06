@@ -113,7 +113,19 @@ export function ChatThread({
   // MarkdownRenderer, then into CardRuntimeContext. Enables ```ui card
   // prompt-action buttons to dispatch a new message.
   onSendPrompt,
-}: ChatThreadProps) {
+  // Optional callback: invoked by ChildRunLane's "Re-run with another
+  // model…" button with a ready-to-send message that asks the team
+  // lead to re-delegate using a specific `model_override`.
+  //
+  // Declared via an intersection type (rather than added to
+  // `ChatThreadProps` in `./types.ts`) so this feature can ship
+  // without forcing every external ChatThread consumer to update in
+  // the same commit. `ChatContainer` is the only in-repo caller and
+  // it passes the prop unconditionally.
+  onRerunWithModel,
+}: ChatThreadProps & {
+  onRerunWithModel?: (message: string) => void;
+}) {
   // Two distinct provider values flow into this component:
   //
   //   * `activeProvider` — the user's CURRENT EngineSelector selection
@@ -300,6 +312,11 @@ export function ChatThread({
               // v3: forward to ChatDeliverable -> MarkdownRenderer so
               // card actions on historical turns remain functional.
               onSendPrompt={onSendPrompt}
+              // Mirror the "Re-run with another model…" wiring into
+              // historical subtask trees, so a completed delegated
+              // child in history can be retried on a different model
+              // exactly like a live one.
+              onRerunWithModel={onRerunWithModel}
             />
             </ChatRunStateContext.Provider>
           </div>
@@ -399,6 +416,7 @@ export function ChatThread({
             parentAgentId={parentAgentId}
             onCancelSubtask={onCancelSubtask}
             onSelectFile={onSelectFile}
+            onRerunWithModel={onRerunWithModel}
           />
         )}
 

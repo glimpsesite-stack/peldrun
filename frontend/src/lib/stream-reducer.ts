@@ -619,6 +619,17 @@ export function reduceEvent(state: RunState, event: SSEEnvelope): RunState {
         steps: [],
         deliverables: [],
         tokensUsed: 0,
+        // Model attribution carried on the CHILD_RUN_STARTED
+        // payload. Absent on legacy sessions and on children that
+        // inherit the parent's model without an override.
+        model:
+          typeof event.data.model === "string" && event.data.model
+            ? event.data.model
+            : undefined,
+        provider:
+          typeof event.data.provider === "string" && event.data.provider
+            ? event.data.provider
+            : undefined,
       };
 
       return {
@@ -653,6 +664,69 @@ export function reduceEvent(state: RunState, event: SSEEnvelope): RunState {
           [childId]: {
             ...existingChild,
             steps: updatedSteps,
+          },
+        },
+      };
+    }
+
+    // ==========================================
+    // Child Model Switch (fallback chain)
+    // ==========================================
+    //
+    // Emitted by the coordinator's `_execute_with_fallback` when the
+    // current model fails on a provider-side error (429 / overload /
+    // timeout / 5xx / connection reset / quota) and the next model
+    // in the operator's chain is tried.
+    //
+    // Updates two fields together:
+    //   * `model` / `provider` — the CURRENT model, so the lane
+    //     badge reflects what is actually executing right now.
+    //   * `modelSwitches[]` — the ordered history, so the user can
+    //     audit which fallbacks fired and why.
+    //
+    // Not routed through `applyChildEvent`: the model switch is a
+    // child lifecycle event, not per-event activity, and folding it
+    // into the ChildEvent timeline would duplicate the badge /
+    // history shown on the lane header.
+    case "child_run_model_switched": {
+      const childId =
+        event.metadata?.child_run_id ||
+        event.data.child_run_id ||
+        Object.keys(base.childRuns || {}).slice(-1)[0];
+
+      if (!childId || !base.childRuns?.[childId]) {
+        return base;
+      }
+
+      const toModel = String(event.data.model || "");
+      if (!toModel) return base;
+
+      const existingChild = base.childRuns[childId];
+      const switched = {
+        from:
+          typeof event.data.from_model === "string" && event.data.from_model
+            ? event.data.from_model
+            : undefined,
+        to: toModel,
+        reason: String(event.data.reason || ""),
+      };
+
+      return {
+        ...base,
+        childRuns: {
+          ...base.childRuns,
+          [childId]: {
+            ...existingChild,
+            model: toModel,
+            provider:
+              typeof event.data.provider === "string" &&
+              event.data.provider
+                ? event.data.provider
+                : existingChild.provider,
+            modelSwitches: [
+              ...(existingChild.modelSwitches ?? []),
+              switched,
+            ],
           },
         },
       };

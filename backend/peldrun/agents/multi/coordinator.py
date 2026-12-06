@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import re
 from pathlib import Path
 import time
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Set, Union
@@ -75,6 +76,15 @@ def _resolve_shared_workspace(parent_root: Any, child_run_id: Any = None) -> Pat
     return root
 
 
+# Failures worth retrying on the next model of the fallback chain
+# (provider outage, throttling, timeouts). Logic errors and
+# cancellations never switch models.
+_FALLBACK_ERROR_PATTERN = re.compile(
+    r"429|rate.?limit|overload|timeout|timed out|unavailable|502|503|504|"
+    r"connection (?:reset|refused|error)|quota",
+    re.IGNORECASE,
+)
+
 _PROHIBITED_CHILD_TOOLS: Set[str] = {"delegate_task", "delegate", "terminate"}
 _WRITE_OR_EXEC_TOOLS: Set[str] = {
     "bash",
@@ -101,6 +111,7 @@ class MultiAgentCoordinator:
         run_store: Optional[RunStore] = None,
         tool_resolver: Optional[ToolResolverCallable] = None,
         agent_registry: Optional[AgentRegistryPort] = None,
+        model_router: Optional[Any] = None,
     ) -> None:
         self.parent_emitter = parent_emitter
         self.workspace_root = workspace_root
@@ -111,6 +122,8 @@ class MultiAgentCoordinator:
         self._parent_request = parent_request
         self._run_store = run_store or get_run_store()
         self._tool_resolver = tool_resolver
+        # Optional per-specialist model routing, injected by the Web layer.
+        self._model_router = model_router
         # [P1-14 FIX — Core/OMWeb boundary]
         # The historical implementation imported
         # ``omweb.agents.registry.agent_registry`` inline inside
@@ -480,6 +493,141 @@ class MultiAgentCoordinator:
 
         return core_tools
 
+    def _build_child_sidecar_for_model(
+        self, child_run_id: Any, child_llm_config: Dict[str, Any]
+    ) -> Optional[Any]:
+        """Sidecar tagged with the CHILD's model_id (not the parent's).
+
+        The token ``budget`` is copied verbatim from the parent — it is
+        the authoritative budget already resolved for the ACTIVE model
+        by the parent run. Naming the child's model here lets downstream
+        consumers (telemetry, diagnostics) attribute usage correctly.
+        Falls back to ``None`` when the parent has no sidecar with a
+        budget; callers then use the standard ``_build_child_sidecar``
+        path.
+        """
+        if self._parent_request is None:
+            return None
+        parent_meta = getattr(self._parent_request, "metadata", None)
+        if not isinstance(parent_meta, dict):
+            parent_meta = {}
+        parent_sidecar = (
+            parent_meta.get("sidecar") or parent_meta.get("context_sidecar")
+        )
+        if parent_sidecar is None:
+            parent_sidecar = getattr(self._parent_request, "context_sidecar", None)
+        if parent_sidecar is None:
+            return None
+        parent_budget = getattr(parent_sidecar, "budget", None)
+        if parent_budget is None:
+            return None
+        try:
+            from datetime import datetime, timezone
+
+            from peldrun.context.schema import ContextSidecar, SummaryState
+
+            return ContextSidecar(
+                session_id=str(child_run_id),
+                schema_version=1,
+                built_at=datetime.now(timezone.utc).isoformat(),
+                model_id=str(child_llm_config.get("model") or "") or None,
+                summary=SummaryState(),
+                conversation=[],
+                current_execution=None,
+                budget=parent_budget,
+            )
+        except Exception as sidecar_err:  # noqa: BLE001
+            logger.warning(
+                "Failed to build model-specific sidecar for child run %s: %s",
+                child_run_id,
+                sidecar_err,
+            )
+            return None
+
+    @staticmethod
+    def _is_fallback_worthy(res: Any) -> bool:
+        """True when a failed attempt looks like a provider-side problem."""
+        status_value = str(getattr(res.status, "value", res.status)).lower()
+        if status_value in ("completed", "cancelled"):
+            return False
+        text = (
+            f"{getattr(res, 'error_code', '') or ''} "
+            f"{getattr(res, 'error', '') or ''}"
+        )
+        return bool(_FALLBACK_ERROR_PATTERN.search(text))
+
+    async def _execute_with_fallback(
+        self,
+        child_req: Any,
+        exec_kwargs: Dict[str, Any],
+        *,
+        fallback_refs: List[Dict[str, Any]],
+        parent_llm: Dict[str, Any],
+        child_run_id: Any,
+        parent_id_str: str,
+        task: DelegatedTask,
+    ) -> Any:
+        """Run the child; on provider-side failure retry down the fallback chain."""
+        result = await self._execute_fn(child_req, **exec_kwargs)
+        for ref in fallback_refs:
+            if self._model_router is None or not self._is_fallback_worthy(result):
+                break
+            try:
+                switched_llm = await self._model_router.materialize(ref, parent_llm)
+            except Exception as mat_err:  # noqa: BLE001
+                logger.warning(
+                    "Fallback model %s unavailable: %s",
+                    ref.get("model_id"),
+                    mat_err,
+                )
+                continue
+            await self.parent_emitter.emit(
+                PeldrunEvent(
+                    run_id=parent_id_str,
+                    type=EventType.CHILD_RUN_MODEL_SWITCHED,
+                    payload={
+                        "task_id": str(task.task_id),
+                        "child_run_id": str(child_run_id),
+                        "parent_run_id": parent_id_str,
+                        "target_agent_id": task.target_agent_id,
+                        "from_model": str(child_req.llm_config.get("model") or ""),
+                        "model": str(switched_llm.get("model") or ""),
+                        "provider": str(switched_llm.get("provider_name") or ""),
+                        "reason": str(getattr(result, "error", "") or "")[:300],
+                    },
+                    metadata={
+                        "parent_run_id": parent_id_str,
+                        "child_run_id": str(child_run_id),
+                    },
+                )
+            )
+            switched_sidecar = self._build_child_sidecar_for_model(
+                child_run_id, switched_llm
+            )
+            retry_metadata = dict(child_req.metadata or {})
+            retry_metadata.pop("sidecar", None)
+            if switched_sidecar is not None:
+                retry_metadata["sidecar"] = switched_sidecar
+            retry_req = child_req.model_copy(
+                update={
+                    # A fresh internal run id keeps run-store bookkeeping
+                    # unique; the UI lane stays keyed by ``child_run_id``
+                    # through the event metadata.
+                    "run_id": uuid4(),
+                    "llm_config": switched_llm,
+                    "context_sidecar": switched_sidecar,
+                    "metadata": retry_metadata,
+                    "prompt": (
+                        child_req.prompt
+                        + "\n\n[RETRY NOTICE] A previous attempt on another model failed "
+                        "after possibly producing partial output. Inspect the workspace "
+                        "before redoing work."
+                    ),
+                }
+            )
+            result = await self._execute_fn(retry_req, **exec_kwargs)
+        return result
+
     def _build_child_sidecar(self, child_run_id: Any) -> Optional[Any]:
         """
         [FIX-CHILD-BUDGET] Build a minimal ContextSidecar for a delegated
@@ -771,6 +919,31 @@ class MultiAgentCoordinator:
         parent_id_str = str(task.parent_run_id)
         root_id_str = str(task.root_run_id or task.parent_run_id)
 
+        # 0. Enforce the operator-selected specialist allowlist. This is
+        # the authoritative guard: any prompt text about allowed
+        # specialists is advisory.
+        if self._model_router is not None:
+            allowed_ids = self._model_router.allowed_agents()
+            if allowed_ids is not None and specialist_key not in {
+                str(a).lower().strip() for a in allowed_ids
+            }:
+                err_msg = (
+                    f"Specialist '{task.target_agent_id}' is not authorized for delegation "
+                    f"in this run. Allowed specialists: {sorted(allowed_ids)}."
+                )
+                logger.warning(err_msg)
+                return DelegationResult(
+                    task_id=task.task_id,
+                    child_run_id=child_run_id,
+                    parent_run_id=task.parent_run_id,
+                    root_run_id=task.root_run_id or task.parent_run_id,
+                    success=False,
+                    status=DelegationStatus.FAILED,
+                    error=err_msg,
+                    error_code="DELEGATION_AGENT_NOT_ALLOWED",
+                    duration_seconds=round(time.time() - start_time, 3),
+                )
+
         # 1. Emit explicit DELEGATION_REQUESTED event
         await self.parent_emitter.emit(
             PeldrunEvent(
@@ -971,6 +1144,70 @@ class MultiAgentCoordinator:
                 child_agent=child_agent,
             )
 
+            # Resolve the model plan: first materializable candidate runs,
+            # the rest become the fallback chain. No candidates means:
+            # inherit the parent model.
+            parent_llm_snapshot: Dict[str, Any] = (
+                dict(self._parent_request.llm_config) if self._parent_request else {}
+            )
+            child_llm_config: Dict[str, Any] = dict(parent_llm_snapshot)
+            child_model_overridden = False
+            fallback_refs: List[Dict[str, Any]] = []
+            child_budget = budget
+            if self._model_router is not None:
+                routing_override = getattr(task, "model_override", None)
+                candidate_refs = self._model_router.candidates(
+                    specialist_key,
+                    tier=getattr(task, "model_tier", None),
+                    override=routing_override if isinstance(routing_override, dict) else None,
+                )
+                for ref_index, ref in enumerate(candidate_refs):
+                    try:
+                        child_llm_config = await self._model_router.materialize(
+                            ref, parent_llm_snapshot
+                        )
+                        child_model_overridden = True
+                        fallback_refs = candidate_refs[ref_index + 1:]
+                        break
+                    except Exception as llm_err:  # noqa: BLE001
+                        logger.warning(
+                            "Model candidate %s/%s unavailable for '%s': %s",
+                            ref.get("provider_id"),
+                            ref.get("model_id"),
+                            task.target_agent_id,
+                            llm_err,
+                        )
+                if candidate_refs and not child_model_overridden:
+                    # The operator chose specific models; never silently
+                    # fall back to the parent's model (cost and privacy
+                    # would be violated).
+                    err_msg = (
+                        f"No configured model is available for specialist "
+                        f"'{task.target_agent_id}'."
+                    )
+                    logger.error(err_msg)
+                    return DelegationResult(
+                        task_id=task.task_id,
+                        child_run_id=child_run_id,
+                        parent_run_id=task.parent_run_id,
+                        root_run_id=task.root_run_id or task.parent_run_id,
+                        success=False,
+                        status=DelegationStatus.FAILED,
+                        error=err_msg,
+                        error_code="CHILD_MODEL_UNAVAILABLE",
+                        duration_seconds=round(time.time() - start_time, 3),
+                    )
+                cost_cap = self._model_router.cost_cap_nano(specialist_key)
+                if cost_cap is not None and budget is not None:
+                    current_cap = getattr(budget, "max_cost_nano_usd", None)
+                    child_budget = budget.model_copy(
+                        update={
+                            "max_cost_nano_usd": min(cost_cap, current_cap)
+                            if current_cap
+                            else cost_cap
+                        }
+                    )
+
             # 5. Emit explicit CHILD_RUN_STARTED event
             await self.parent_emitter.emit(
                 PeldrunEvent(
@@ -984,6 +1221,15 @@ class MultiAgentCoordinator:
                         "instruction": effective_instruction,
                         "authorized_tools": authorized_tool_ids,
                         "status": "running",
+                        "model": str(child_llm_config.get("model") or ""),
+                        "provider": str(
+                            child_llm_config.get("provider_name")
+                            or child_llm_config.get("provider")
+                            or ""
+                        ),
+                        "model_overridden": child_model_overridden,
+                        "fallbacks_remaining": len(fallback_refs),
+                        "cost_cap_nano_usd": getattr(child_budget, "max_cost_nano_usd", None),
                     },
                     metadata={
                         "parent_run_id": parent_id_str,
@@ -1109,7 +1355,11 @@ class MultiAgentCoordinator:
                 #   2. ``metadata["sidecar"]`` (legacy channel read
                 #      by older executor versions and any wrapper
                 #      that bypasses the typed field).
-                _child_sidecar = self._build_child_sidecar(child_run_id)
+                _child_sidecar = (
+                    self._build_child_sidecar_for_model(child_run_id, child_llm_config)
+                    if child_model_overridden
+                    else self._build_child_sidecar(child_run_id)
+                )
                 if _child_sidecar is not None:
                     child_metadata["sidecar"] = _child_sidecar
 
@@ -1119,7 +1369,7 @@ class MultiAgentCoordinator:
                     prompt=formatted_prompt,
                     agent_spec=child_spec,
                     workspace=child_ws_ctx,
-                    llm_config=self._parent_request.llm_config if self._parent_request else {},
+                    llm_config=child_llm_config,
                     step_timeout_seconds=self.step_timeout_seconds,
                     total_timeout_seconds=timeout_seconds,
                     parent_run_id=parent_id_str,
@@ -1127,7 +1377,7 @@ class MultiAgentCoordinator:
                     delegator_agent_id=getattr(self._parent_request.agent_spec, "id", "peldrun") if self._parent_request else "peldrun",
                     delegation_depth=task.delegation_depth,
                     delegation_allowed=False,
-                    budget=budget,
+                    budget=child_budget,
                     context_sidecar=_child_sidecar,
                     metadata=child_metadata,
                 )
@@ -1155,9 +1405,14 @@ class MultiAgentCoordinator:
                         except (TypeError, ValueError):
                             exec_kwargs["custom_tools"] = child_custom_tools
 
-                    child_run_res: RunResult = await self._execute_fn(
+                    child_run_res: RunResult = await self._execute_with_fallback(
                         child_req,
-                        **exec_kwargs,
+                        exec_kwargs,
+                        fallback_refs=fallback_refs,
+                        parent_llm=parent_llm_snapshot,
+                        child_run_id=child_run_id,
+                        parent_id_str=parent_id_str,
+                        task=task,
                     )
 
                     duration = round(time.time() - start_time, 3)

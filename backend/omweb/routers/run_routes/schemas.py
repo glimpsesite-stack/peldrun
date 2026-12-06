@@ -166,6 +166,12 @@ class RunRequest(BaseModel):
     # the run.
     invoked_skills: Optional[List[str]] = None
 
+    # Per-run multi-agent delegation policy sent by the composer. Sanitized
+    # in start_run before it reaches the engine; absent means legacy
+    # behavior (delegation governed solely by the agent manifest and the
+    # delegate_task tool settings).
+    delegation: Optional[Dict[str, Any]] = None
+
     # Extensibility for Pause / Resume and Checkpoint Interruption Resumption
     checkpoint_id: Optional[str] = None
     resume_from_checkpoint: Optional[bool] = False

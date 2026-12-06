@@ -147,6 +147,12 @@ class EventType(str, Enum):
     CHILD_RUN_COMPLETED = "child_run_completed"
     CHILD_RUN_FAILED = "child_run_failed"
     CHILD_RUN_CANCELLED = "child_run_cancelled"
+    # Emitted by MultiAgentCoordinator._execute_with_fallback when a
+    # child run switches to the next model of the operator's fallback
+    # chain after a provider-side failure (429 / overload / timeout /
+    # 5xx / connection reset / quota). Carries `from_model`, `model`,
+    # `provider`, and a short `reason` for the frontend badge.
+    CHILD_RUN_MODEL_SWITCHED = "child_run_model_switched"
 
 
 # Typed helper payloads for domain modeling and strict event validation
@@ -548,6 +554,9 @@ EVENT_PAYLOAD_MAP: Dict[EventType, type[BaseModel]] = {
     EventType.CHILD_RUN_COMPLETED: DelegationLifecyclePayload,
     EventType.CHILD_RUN_FAILED: DelegationLifecyclePayload,
     EventType.CHILD_RUN_CANCELLED: DelegationLifecyclePayload,
+    # Reuses DelegationLifecyclePayload (extra="allow") so `from_model`,
+    # `model`, `provider`, and `reason` survive round-trip serialization.
+    EventType.CHILD_RUN_MODEL_SWITCHED: DelegationLifecyclePayload,
 }
 
 

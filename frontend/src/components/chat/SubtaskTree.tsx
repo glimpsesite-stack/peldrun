@@ -23,6 +23,14 @@ interface SubtaskTreeProps {
   onCancelSubtask?: (childRunId: string) => Promise<void>;
   /** Invoked when the user clicks a deliverable path. */
   onSelectFile?: (filePath: string) => void;
+  /**
+   * Optional callback: invoked with a ready-to-send message that asks
+   * the team lead to re-run a completed child on a different model.
+   * Wired by the container to the same `onSend` function the composer
+   * uses, so the message flows through the standard pipeline. When
+   * omitted, the "Re-run with…" button is hidden in every lane.
+   */
+  onRerunWithModel?: (message: string) => void;
 }
 
 /**
@@ -54,6 +62,7 @@ export function SubtaskTree({
   parentAgentId,
   onCancelSubtask,
   onSelectFile,
+  onRerunWithModel,
 }: SubtaskTreeProps) {
   const runsList = Object.values(childRuns || {});
   if (runsList.length === 0) {
@@ -91,6 +100,7 @@ export function SubtaskTree({
               parentAgentId={parentAgentId}
               onCancel={onCancelSubtask}
               onSelectFile={onSelectFile}
+              onRerunWithModel={onRerunWithModel}
             />
           ))}
         </div>

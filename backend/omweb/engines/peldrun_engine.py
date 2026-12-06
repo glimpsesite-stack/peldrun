@@ -1091,8 +1091,24 @@ class PeldrunEngine(ExecutionEngine):
         # When active, the tool id is advertised in AgentSpec.tools; when
         # not, it is stripped so the LLM is never told about a tool it
         # cannot call.
+        # Per-run policy from the composer. ``None`` (field absent) keeps
+        # the legacy behavior so automation and older clients are
+        # unaffected. A present dict with ``enabled=False`` explicitly
+        # disables delegation for this run even when the agent manifest
+        # and the tool registry would otherwise permit it.
+        _delegation_cfg = (
+            active_llm.get("delegation")
+            if isinstance(active_llm.get("delegation"), dict)
+            else None
+        )
+        _delegation_run_enabled = (
+            True
+            if _delegation_cfg is None
+            else bool(_delegation_cfg.get("enabled"))
+        )
         _delegation_active = (
             _is_delegation_lead_agent(agent_id)
+            and _delegation_run_enabled
             and "delegate_task" not in disabled_tools
             and "delegate_task" in available_web_tools
         )
@@ -1654,6 +1670,58 @@ class PeldrunEngine(ExecutionEngine):
 
         specialist_tools_map = _collect_specialist_tool_allowlists(set(available_web_tools.keys()))
 
+        # ── Delegation policy prompt block (M9) ─────────────────────
+        # Advisory text: tells the lead which specialists it may target
+        # and, when smart routing is on, how to pick a tier. Purely a
+        # hint — the coordinator enforces the actual allowlist and
+        # model selection downstream (see PolicyModelRouter and
+        # MultiAgentCoordinator._delegate_inner).
+        #
+        # Skipped entirely when:
+        #   * delegation is inactive for this run (no lead agent, or
+        #     `delegation.enabled = false` from the composer), or
+        #   * no run policy was supplied in `active_llm["delegation"]`
+        #     (legacy behaviour — the manifest-governed path), or
+        #   * the policy yields no authorized specialists (empty
+        #     intersection with `specialist_tools_map`, e.g. the
+        #     operator authorized zero agents).
+        if _delegation_active and _delegation_cfg is not None:
+            try:
+                from omweb.agents.delegation_policy import (
+                    build_delegation_prompt_block,
+                )
+
+                _delegation_prompt_block = build_delegation_prompt_block(
+                    _delegation_cfg,
+                    list(specialist_tools_map.keys()),
+                )
+                if _delegation_prompt_block:
+                    system_prompt = (
+                        system_prompt.rstrip()
+                        + "\n\n"
+                        + _delegation_prompt_block
+                    )
+                    logger.info(
+                        "[ENGINE PELDRUN] Delegation policy block "
+                        "injected for job %s (%d authorized "
+                        "specialist(s), smart_routing=%s).",
+                        job_id,
+                        len(specialist_tools_map),
+                        bool(_delegation_cfg.get("smart_routing")),
+                    )
+            except Exception as _del_prompt_err:  # noqa: BLE001
+                # Prompt injection is best-effort. A failure here must
+                # never abort the run — the coordinator still enforces
+                # the real allowlist and routing rules, so a run
+                # without the advisory block behaves exactly like the
+                # pre-M9 path.
+                logger.warning(
+                    "Failed to inject delegation prompt block for "
+                    "job %s: %s",
+                    job_id,
+                    _del_prompt_err,
+                )
+
         # 4. Build Canonical RunRequest
         workspace_ctx = WorkspaceContext(
             workspace_id=chat_id,
@@ -1752,6 +1820,59 @@ class PeldrunEngine(ExecutionEngine):
             run_metadata["require_approval"] = bool(
                 _delegate_settings.get("require_approval", False)
             )
+
+            # ── Inject the per-run specialist model router ────────
+            # The composer sends a `delegation` payload (allowlist,
+            # per-agent models, smart-routing tiers, optional default).
+            # We materialize it into a `PolicyModelRouter` and hand it
+            # to the Core executor via `request.metadata`.
+            #
+            # Without this injection, `executor.py` receives no router
+            # (`_model_router = None`), so the coordinator silently
+            # falls back to the parent's model for every child. The
+            # delegation itself still runs — which makes this failure
+            # mode particularly confusing: the tool "works" but every
+            # child inherits the lead's provider/model, ignoring the
+            # per-agent assignments the operator picked in the
+            # composer drawer.
+            if _delegation_cfg and _delegation_cfg.get("enabled"):
+                try:
+                    from omweb.agents.delegation_policy import PolicyModelRouter
+
+                    _delegation_router = PolicyModelRouter(
+                        _delegation_cfg,
+                        admin_cost_cap_nano=getattr(
+                            _delegation_budget, "max_cost_nano_usd", None
+                        ),
+                    )
+                    run_metadata["child_model_router"] = _delegation_router
+                    logger.info(
+                        "[ENGINE PELDRUN] Delegation model router wired "
+                        "for job %s: agents=%s, smart_routing=%s, "
+                        "default_tier=%s, allowed_agents=%s.",
+                        job_id,
+                        list(
+                            (_delegation_cfg.get("agents") or {}).keys()
+                        ),
+                        bool(_delegation_cfg.get("smart_routing")),
+                        _delegation_cfg.get("default_tier"),
+                        _delegation_cfg.get("allowed_agents"),
+                    )
+                except Exception as _router_err:  # noqa: BLE001
+                    logger.warning(
+                        "Failed to build the delegation model router for "
+                        "job %s: %s",
+                        job_id,
+                        _router_err,
+                    )
+            else:
+                logger.info(
+                    "[ENGINE PELDRUN] Per-run delegation config absent "
+                    "or disabled for job %s; children will inherit the "
+                    "lead's model (legacy behavior).",
+                    job_id,
+                )
+
             try:
                 from omweb.agents.registry_port import (
                     build_agent_registry_port,
@@ -1909,6 +2030,15 @@ class PeldrunEngine(ExecutionEngine):
             EventType.CHILD_RUN_COMPLETED: SSEEventType.CHILD_RUN_COMPLETED,
             EventType.CHILD_RUN_FAILED: SSEEventType.CHILD_RUN_FAILED,
             EventType.CHILD_RUN_CANCELLED: SSEEventType.CHILD_RUN_CANCELLED,
+            # Per-child model switch after a provider-side failure.
+            # Lives in _CHILD_LIFECYCLE_TYPES (not _CHILD_FORWARDED_TYPES)
+            # because the coordinator emits it directly on the parent
+            # emitter — there is no inner child emitter producing it, so
+            # the `child_run_id` guard on _CHILD_FORWARDED_TYPES is not
+            # the right gate. The event carries `child_run_id` in both
+            # metadata and payload, so downstream consumers can still
+            # route it to the correct lane.
+            EventType.CHILD_RUN_MODEL_SWITCHED: SSEEventType.CHILD_RUN_MODEL_SWITCHED,
             # The delegation approval gate must reach the client, otherwise the
             # coordinator blocks on an approval card the user can never see.
             EventType.APPROVAL_REQUIRED: SSEEventType.APPROVAL_REQUIRED,

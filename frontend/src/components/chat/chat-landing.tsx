@@ -32,6 +32,8 @@ import { showToast } from "@/components/ui/ToastNotification";
 import { AgentSelector } from "./agent-selector";
 import { ActiveToolsModal } from "./active-tools-modal";
 import { ReasoningEffortSelector } from "./reasoning-effort-selector";
+import { DelegationMenu } from "./delegation/DelegationMenu";
+import { useDelegationConfig } from "@/lib/delegation/use-delegation-config";
 import { resolveProviderId } from "@/lib/api/reasoning-capabilities";
 import { useAppStorage } from "@/hooks/use-app-storage";
 import { inferModelCapabilities, fetchServerMetadata } from "@/lib/modelMetadata";
@@ -286,10 +288,12 @@ export function ChatLanding({
     () => new Set()
   );
 
-  // Multi-Agent Delegation Toggle State
-  const [delegationAllowed, setDelegationAllowed] = useAppStorage(
-    "peldrun_delegation_allowed" as Parameters<typeof useAppStorage>[0]
-  );
+  // Multi-agent delegation: per-run policy (enable flag, allowlist,
+  // per-specialist model routing). Persisted under
+  // `peldrun_delegation_config`; migrated from the legacy boolean
+  // `peldrun_delegation_allowed` on first read.
+  const { enabled: delegationAllowed, wire: delegationWire } =
+    useDelegationConfig();
 
   // Selective subscription: only re-render when `selectedAgentId` changes.
   // Without the selector, any update to any other field of the chat store
@@ -297,7 +301,10 @@ export function ChatLanding({
   // re-render of this entire landing screen, which is the most expensive
   // component in the chat pipeline. See docs/state-contracts.md §6.4.
   const selectedAgentId = useChatStore((s) => s.selectedAgentId);
-  const isTeamLead = (selectedAgentId || "peldrun").toLowerCase() === "peldrun";
+  // Mirrors backend `_DELEGATION_LEAD_AGENT_IDS` in peldrun_engine.py.
+  const isTeamLead = ["peldrun", "lead", "team_lead"].includes(
+    (selectedAgentId || "peldrun").toLowerCase()
+  );
 
   // Refs mirror the latest state into the long-lived
   // `peldrun:skill-invoked` listener registered once on mount.
@@ -844,8 +851,14 @@ export function ChatLanding({
         : "none",
       // Attach web search flag (chat mode only)
       ...(execMode === "chat" && { web_search_enabled: webSearchEnabled }),
-      // Attach delegation flag (agent mode only)
-      ...(execMode === "agent" && { delegation_allowed: delegationAllowed }),
+      // Attach delegation flag + policy (agent mode only).
+      // An OFF toggle must send `{enabled:false}` — an absent field
+      // means "legacy behavior" on the server, which would leave
+      // delegation active whenever the agent manifest permits it.
+      ...(execMode === "agent" && {
+        delegation_allowed: delegationAllowed,
+        delegation: delegationAllowed ? delegationWire : { enabled: false },
+      }),
       // Multimodal image references. Consumed by start_run.py and
       // forwarded to the engine as llm_override["attachments"].
       ...(readyImageRefs.length > 0 ? { attachments: readyImageRefs } : {}),
@@ -1242,34 +1255,8 @@ export function ChatLanding({
                 <AgentSelector />
                 <ActiveToolsModal />
 
-                {/* Delegation Toggle with Strict Role Governance */}
-                {isTeamLead ? (
-                  <button
-                    type="button"
-                    onClick={() => setDelegationAllowed(!delegationAllowed)}
-                    className={`flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium border transition-all cursor-pointer ${
-                      delegationAllowed
-                        ? "bg-primary/15 border-primary/40 text-primary shadow-xs"
-                        : "bg-card hover:bg-muted border-border text-muted-foreground"
-                    }`}
-                    title={
-                      delegationAllowed
-                        ? "Multi-Agent Delegation: ENABLED (Leader can delegate subtasks)"
-                        : "Multi-Agent Delegation: DISABLED (Single agent execution only)"
-                    }
-                  >
-                    <GitFork size={12} className={delegationAllowed ? "text-primary" : "text-muted-foreground"} />
-                    <span className="text-[11px]">Delegation</span>
-                  </button>
-                ) : (
-                  <div
-                    className="flex items-center gap-1 px-2 py-1 rounded-md text-xs border border-border/40 bg-muted/30 text-muted-foreground/50 cursor-not-allowed select-none"
-                    title="Delegation is strictly restricted to Team Lead ('peldrun'). Manual specialists cannot delegate."
-                  >
-                    <GitFork size={12} />
-                    <span className="text-[11px]">Solo</span>
-                  </div>
-                )}
+                {/* Multi-agent delegation: enable, authorize specialists, route models */}
+                <DelegationMenu isTeamLead={isTeamLead} />
               </div>
             )}
           </div>

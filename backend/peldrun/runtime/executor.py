@@ -670,6 +670,19 @@ class CoreRuntimeExecutor:
             if not callable(_child_tool_resolver):
                 _child_tool_resolver = None
 
+            # Per-run specialist model routing (composer policy). The
+            # object is produced by the Web layer (``PolicyModelRouter``)
+            # and passed through ``request.metadata`` so Core never
+            # imports omweb. A missing router falls back to "child
+            # inherits parent's model" — the exact pre-M2 behavior.
+            _model_router = (
+                request.metadata.get("child_model_router")
+                if isinstance(request.metadata, dict)
+                else None
+            )
+            if _model_router is not None and not hasattr(_model_router, "candidates"):
+                _model_router = None
+
             coordinator = MultiAgentCoordinator(
                 parent_emitter=emitter,
                 workspace_root=ws_root,
@@ -679,6 +692,7 @@ class CoreRuntimeExecutor:
                 parent_request=request,
                 agent_registry=_agent_registry,
                 tool_resolver=_child_tool_resolver,
+                model_router=_model_router,
             )
             delegate_tool = DelegateTool(
                 coordinator=coordinator,

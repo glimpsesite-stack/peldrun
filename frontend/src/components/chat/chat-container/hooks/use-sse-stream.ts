@@ -1524,6 +1524,17 @@ export function useSseStream(params: UseSseStreamParams) {
               startedAt: Date.now(),
               steps: [],
               deliverables: [],
+              // Model attribution carried by the coordinator's
+              // CHILD_RUN_STARTED event. Absent on legacy sessions.
+              model:
+                typeof payload.data?.model === "string" && payload.data.model
+                  ? payload.data.model
+                  : undefined,
+              provider:
+                typeof payload.data?.provider === "string" &&
+                payload.data.provider
+                  ? payload.data.provider
+                  : undefined,
             },
           }));
         }
@@ -1550,11 +1561,64 @@ export function useSseStream(params: UseSseStreamParams) {
                 status: cStatus,
                 deliverables: payload.data?.deliverables || cur.deliverables,
                 tokensUsed: payload.data?.tokens_used,
+                costNanoUsd: payload.data?.cost_nano_usd,
                 durationSeconds: payload.data?.duration_seconds,
                 error: payload.data?.error,
               },
             };
           });
+        }
+      } else if (eventType === "child_run_model_switched") {
+        // ── Child model fallback ─────────────────────────────────
+        //
+        // Emitted by the coordinator when a provider-side failure
+        // (429 / overload / timeout / 5xx / connection reset /
+        // quota) triggers the next model in the operator's chain.
+        //
+        // Updates two fields together:
+        //   * `model` / `provider` — the CURRENT model, so the lane
+        //     badge reflects what is executing now.
+        //   * `modelSwitches[]` — the ordered history, so the user
+        //     can audit which fallbacks fired and why.
+        //
+        // Mirrors `stream-reducer.ts`'s equivalent case so the
+        // stream-store projection and this local projection stay
+        // byte-identical.
+        const childId = payload.data?.child_run_id;
+        if (typeof childId === "string" && childId) {
+          const toModel = String(payload.data?.model || "");
+          if (toModel) {
+            ctx.setActiveChildRuns((prev) => {
+              const cur = prev[childId];
+              if (!cur) return prev;
+              const switched = {
+                from:
+                  typeof payload.data?.from_model === "string" &&
+                  payload.data.from_model
+                    ? payload.data.from_model
+                    : undefined,
+                to: toModel,
+                reason: String(payload.data?.reason || ""),
+              };
+              return {
+                ...prev,
+                [childId]: {
+                  ...cur,
+                  model: toModel,
+                  provider:
+                    typeof payload.data?.provider === "string" &&
+                    payload.data.provider
+                      ? payload.data.provider
+                      : cur.provider,
+                  modelSwitches: [
+                    ...(cur.modelSwitches ?? []),
+                    switched,
+                  ],
+                  lastEventAt: Date.now(),
+                },
+              };
+            });
+          }
         }
       }
     };

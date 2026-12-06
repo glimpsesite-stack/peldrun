@@ -31,6 +31,8 @@ import { AgentSelector } from "./agent-selector";
 import { EngineSelector } from "./engine-selector";
 import { ActiveToolsModal } from "./active-tools-modal";
 import { ReasoningEffortSelector } from "./reasoning-effort-selector";
+import { DelegationMenu } from "./delegation/DelegationMenu";
+import { useDelegationConfig } from "@/lib/delegation/use-delegation-config";
 import { resolveProviderId } from "@/lib/api/reasoning-capabilities";
 import { useChatStore } from "@/stores/chat-store";
 import { useAppStorage } from "@/hooks/use-app-storage";
@@ -461,10 +463,12 @@ export function Composer({
   // here an operator decision removed it.
   const agenticHidden = agentic.status?.enabled === false;
 
-  // Multi-Agent Delegation Toggle State
-  const [delegationAllowed, setDelegationAllowed] = useAppStorage(
-    "peldrun_delegation_allowed" as Parameters<typeof useAppStorage>[0]
-  );
+  // Multi-agent delegation: per-run policy (enable flag, allowlist,
+  // per-specialist model routing). Persisted under
+  // `peldrun_delegation_config`; migrated from the legacy boolean
+  // `peldrun_delegation_allowed` on first read.
+  const { enabled: delegationAllowed, wire: delegationWire } =
+    useDelegationConfig();
 
   // ── Skills ────────────────────────────────────────────────────
   // `activeSkills` holds the skill IDs the user explicitly selected
@@ -886,8 +890,11 @@ export function Composer({
 
   const isReasoningSupported = Boolean(modelCaps?.isReasoning);
 
-  // Role Governance: Delegation is ONLY allowed for the primary Team Lead ('peldrun')
-  const isTeamLead = (selectedAgentId || "peldrun").toLowerCase() === "peldrun";
+  // Role Governance: Delegation is allowed for Team Lead agents.
+  // Mirrors backend `_DELEGATION_LEAD_AGENT_IDS` in peldrun_engine.py.
+  const isTeamLead = ["peldrun", "lead", "team_lead"].includes(
+    (selectedAgentId || "peldrun").toLowerCase()
+  );
 
   const handleModeChange = (mode: "agent" | "chat") => {
     setExecMode(mode);
@@ -930,6 +937,11 @@ export function Composer({
       agent_id:
         execMode === "agent" || directives.agentId ? effectiveAgentId : "peldrun",
       delegation_allowed: canDelegate,
+      // Always send an explicit policy: an OFF toggle must send
+      // {enabled:false}, because an absent field means "legacy
+      // behavior" on the server (delegation governed by the agent
+      // manifest and the tool settings alone).
+      delegation: canDelegate ? delegationWire : { enabled: false },
       ...(projectId ? { project_id: projectId } : {}),
     };
 
@@ -953,6 +965,7 @@ export function Composer({
           is_reasoning_model: isReasoning,
           agent_id: base.agent_id,
           delegation_allowed: canDelegate,
+          delegation: canDelegate ? delegationWire : { enabled: false },
           tools: base.tools || parsed.tools,
         };
         // Preserve the chat-only web search flag across the override merge.
@@ -1793,35 +1806,11 @@ export function Composer({
                 <AgentSelector disabled={disabled || isRunning || isSubmitting} />
                 <ActiveToolsModal />
 
-                {/* Delegation Toggle with Strict Role Governance */}
-                {isTeamLead ? (
-                  <button
-                    type="button"
-                    onClick={() => setDelegationAllowed(!delegationAllowed)}
-                    disabled={disabled || isRunning || isSubmitting}
-                    className={`flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium border transition-all cursor-pointer ${
-                      delegationAllowed
-                        ? "bg-primary/15 border-primary/40 text-primary shadow-xs"
-                        : "bg-card hover:bg-muted border-border text-muted-foreground"
-                    }`}
-                    title={
-                      delegationAllowed
-                        ? "Multi-Agent Delegation: ENABLED (Leader can delegate subtasks)"
-                        : "Multi-Agent Delegation: DISABLED (Single agent execution only)"
-                    }
-                  >
-                    <GitFork size={12} className={delegationAllowed ? "text-primary" : "text-muted-foreground"} />
-                    <span className="text-[11px]">Delegation</span>
-                  </button>
-                ) : (
-                  <div
-                    className="flex items-center gap-1 px-2 py-1 rounded-md text-xs border border-border/40 bg-muted/30 text-muted-foreground/50 cursor-not-allowed select-none"
-                    title="Delegation is strictly restricted to Team Lead ('peldrun'). Manual specialists cannot delegate."
-                  >
-                    <GitFork size={12} />
-                    <span className="text-[11px]">Solo</span>
-                  </div>
-                )}
+                {/* Multi-agent delegation: enable, authorize specialists, route models */}
+                <DelegationMenu
+                  isTeamLead={isTeamLead}
+                  disabled={disabled || isRunning || isSubmitting}
+                />
               </div>
             )}
           </div>

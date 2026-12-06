@@ -186,6 +186,11 @@ class SSEEventType(str, Enum):
     CHILD_RUN_COMPLETED = "child_run_completed"
     CHILD_RUN_FAILED = "child_run_failed"
     CHILD_RUN_CANCELLED = "child_run_cancelled"
+    # Emitted when a delegated child run falls back to the next model
+    # in the operator's chain. Carries `from_model`, `model`,
+    # `provider`, and a short `reason` — the frontend renders a
+    # "switched to X" note on the child's lane card.
+    CHILD_RUN_MODEL_SWITCHED = "child_run_model_switched"
 
     # Context Resolution Events
     # [FIX-5.1] Emitted by the dispatcher after the user's file references

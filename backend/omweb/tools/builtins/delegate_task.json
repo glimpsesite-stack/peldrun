@@ -120,6 +120,21 @@
         "type": "object",
         "description": "Optional structured data to inject into the specialist's context (facts, file paths relative to the workspace, parameters, prior findings).",
         "additionalProperties": true
+      },
+      "model_tier": {
+        "type": "string",
+        "enum": ["economy", "balanced", "premium"],
+        "description": "Optional difficulty tier. Economy: lookups, summaries, formatting. Balanced: default. Premium: complex reasoning, architecture, difficult debugging. Ignored when smart routing is disabled in the run policy."
+      },
+      "model_override": {
+        "type": "object",
+        "description": "Optional explicit model reference for this delegation. Restricted to models already configured in the operator's run policy (backend rejects others). Used mainly for retrying a failed child on a specific model, per an operator request.",
+        "properties": {
+          "provider_id": { "type": "string" },
+          "model_id": { "type": "string" }
+        },
+        "required": ["provider_id", "model_id"],
+        "additionalProperties": false
       }
     },
     "required": ["target_agent", "instruction"]

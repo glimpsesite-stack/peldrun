@@ -2478,6 +2478,17 @@ export function ChatContainer({
             // MarkdownRenderer, then into CardRuntimeContext. Card
             // prompt actions click-through to the composer.
             onSendPrompt={handleSendPrompt}
+            // Re-run wiring (M8): ChildRunLane's "Re-run with another
+            // model…" button builds a ready-to-send message asking
+            // the lead to re-delegate with a specific
+            // `model_override` — the backend's `DelegateParameters`
+            // accepts it and PolicyModelRouter gates it against the
+            // operator's run policy.
+            //
+            // Routed through the SAME handleSendPrompt that card
+            // actions use, so the busy-state guard, send-lock
+            // protection, and error toasts all behave uniformly.
+            onRerunWithModel={handleSendPrompt}
           />
         )}
 

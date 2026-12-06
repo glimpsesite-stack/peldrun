@@ -67,6 +67,23 @@ class DelegateParameters(BaseModel):
         default=None,
         description="Optional contextual parameters or shared data to inject into child agent execution.",
     )
+    # Optional difficulty tier for smart routing. The coordinator uses
+    # this ONLY when the run policy enables smart routing AND the
+    # specialist has a matching `tiers` entry; otherwise it is ignored.
+    model_tier: Optional[str] = Field(
+        default=None,
+        description="Optional difficulty tier: 'economy', 'balanced' or 'premium'.",
+    )
+    # Optional explicit model for this delegation. The coordinator
+    # accepts it ONLY when the (provider_id, model_id) pair already
+    # appears in the operator's run policy (see PolicyModelRouter's
+    # `candidates()` override gate) — the lead cannot invent a provider
+    # that happens to be in the vault but was never authorized for
+    # delegation.
+    model_override: Optional[Dict[str, str]] = Field(
+        default=None,
+        description="Optional model reference {provider_id, model_id}.",
+    )
 
 
 class DelegateTool(BaseTool):
@@ -130,6 +147,8 @@ class DelegateTool(BaseTool):
         target_agent: str = "",
         instruction: str = "",
         context_data: Optional[Dict[str, Any]] = None,
+        model_tier: Optional[str] = None,
+        model_override: Optional[Dict[str, str]] = None,
         **kwargs: Any,
     ) -> ToolResult:
         """Execute task delegation to the target specialist agent with lineage and budget bounds."""
@@ -149,6 +168,28 @@ class DelegateTool(BaseTool):
             )
 
         shared_context = context_data if isinstance(context_data, dict) else {}
+
+        # Sanitize the optional routing hints at the trust boundary. The
+        # coordinator performs the authoritative validation (allowlist,
+        # membership in the run policy) in ``PolicyModelRouter``; these
+        # checks here only reject clearly malformed shapes so the model
+        # gets a structured error instead of an obscure KeyError.
+        clean_tier: Optional[str] = None
+        if isinstance(model_tier, str):
+            candidate = model_tier.strip().lower()
+            if candidate in ("economy", "balanced", "premium"):
+                clean_tier = candidate
+
+        clean_override: Optional[Dict[str, str]] = None
+        if isinstance(model_override, dict):
+            pid = model_override.get("provider_id")
+            mid = model_override.get("model_id")
+            if isinstance(pid, str) and pid.strip() and isinstance(mid, str) and mid.strip():
+                clean_override = {
+                    "provider_id": pid.strip(),
+                    "model_id": mid.strip(),
+                }
+
         task = DelegatedTask(
             parent_run_id=self.parent_run_id,
             root_run_id=self.root_run_id,
@@ -158,6 +199,11 @@ class DelegateTool(BaseTool):
             workspace_root=self.workspace_root,
             delegation_depth=self.delegation_depth + 1,
             budget=self.budget,
+            # Optional routing hints. DelegatedTask uses ``extra="allow"``
+            # so both land on the model as extra fields; the coordinator
+            # reads them with getattr(task, ..., None).
+            model_tier=clean_tier,
+            model_override=clean_override,
         )
 
         result = await self.coordinator.delegate(task)
@@ -210,6 +256,8 @@ class DelegateTool(BaseTool):
         target_agent: str = "",
         instruction: str = "",
         context_data: Optional[Dict[str, Any]] = None,
+        model_tier: Optional[str] = None,
+        model_override: Optional[Dict[str, str]] = None,
         **kwargs: Any,
     ) -> ToolResult:
         """
@@ -223,6 +271,8 @@ class DelegateTool(BaseTool):
             target_agent=target_agent,
             instruction=instruction,
             context_data=context_data,
+            model_tier=model_tier,
+            model_override=model_override,
             **kwargs,
         )
 

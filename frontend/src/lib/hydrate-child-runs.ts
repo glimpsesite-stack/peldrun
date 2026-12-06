@@ -106,6 +106,16 @@ export function hydrateChildRunsFromEvents(
       startedAt: Date.now(),
       steps: [],
       deliverables: [],
+      // Model attribution: the coordinator's CHILD_RUN_STARTED
+      // payload carries these after M2. Legacy sessions that predate
+      // the field leave them undefined and the lane simply hides the
+      // model badge.
+      model:
+        typeof d.model === "string" && d.model ? d.model : undefined,
+      provider:
+        typeof d.provider === "string" && d.provider
+          ? d.provider
+          : undefined,
     };
   }
 
@@ -129,6 +139,46 @@ export function hydrateChildRunsFromEvents(
       continue;
     }
     childRuns = applyChildEvent(childRuns, ev.type, ev);
+  }
+
+  // ---- Pass 2b: apply model-switch events ----
+  //
+  // CHILD_RUN_MODEL_SWITCHED is a lifecycle event but NOT a
+  // "child-routed" one, so it never reaches applyChildEvent (see
+  // isChildRoutedEvent's definition — the routed set is thought /
+  // chunk / tool_output / tool_progress / observation /
+  // child_run_step). Fold each switch into the child's record here
+  // so a reloaded child lane still shows the fallback chain that
+  // fired during the run.
+  for (const ev of events) {
+    if (!ev || ev.type !== "child_run_model_switched") continue;
+    const d = ev.data || {};
+    const childId =
+      typeof d.child_run_id === "string" ? d.child_run_id : "";
+    const existing = childRuns[childId];
+    if (!childId || !existing) continue;
+
+    const toModel = String(d.model || "");
+    if (!toModel) continue;
+
+    const switched = {
+      from:
+        typeof d.from_model === "string" && d.from_model
+          ? d.from_model
+          : undefined,
+      to: toModel,
+      reason: String(d.reason || ""),
+    };
+
+    childRuns[childId] = {
+      ...existing,
+      model: toModel,
+      provider:
+        typeof d.provider === "string" && d.provider
+          ? d.provider
+          : existing.provider,
+      modelSwitches: [...(existing.modelSwitches ?? []), switched],
+    };
   }
 
   // ---- Pass 3: finalize with terminal lifecycle events ----
@@ -169,6 +219,10 @@ export function hydrateChildRunsFromEvents(
         typeof d.tokens_used === "number"
           ? d.tokens_used
           : existing.tokensUsed,
+      costNanoUsd:
+        typeof d.cost_nano_usd === "number"
+          ? d.cost_nano_usd
+          : existing.costNanoUsd,
       error: typeof d.error === "string" ? d.error : existing.error,
     };
   }

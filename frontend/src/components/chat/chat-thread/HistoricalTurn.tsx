@@ -63,6 +63,13 @@ export interface HistoricalTurnProps {
    * still open normally).
    */
   onSendPrompt?: (prompt: string) => void;
+  /**
+   * Optional callback: invoked by ChildRunLane's "Re-run with another
+   * model…" button with a ready-to-send message for the team lead.
+   * Forwarded from ChatThread so historical subtask trees offer the
+   * same retry affordance as the live one.
+   */
+  onRerunWithModel?: (message: string) => void;
 }
 
 /**
@@ -97,6 +104,7 @@ export function HistoricalTurn({
   activeProvider,
   onRegenerate,
   onSendPrompt,
+  onRerunWithModel,
 }: HistoricalTurnProps) {
   // Determine mode from ACTUAL evidence, not from the (possibly stale)
   // `mode` field. Presence of tool_call/observation events is the
@@ -208,6 +216,7 @@ export function HistoricalTurn({
           childRuns={turn.childRuns}
           parentAgentId={turn.agentId}
           onSelectFile={onSelectFile}
+          onRerunWithModel={onRerunWithModel}
         />
       )}
 
