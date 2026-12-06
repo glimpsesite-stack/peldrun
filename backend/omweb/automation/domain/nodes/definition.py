@@ -1,0 +1,209 @@
+# backend/omweb/automation/domain/nodes/definition.py
+
+"""Node Definition — the central contract for any executable node.
+
+Every node type in Peldrun (built-in, connector-backed, or
+third-party plugin) is described by exactly one NodeDefinition.
+The definition is what the Node Registry stores, what the Graph
+Compiler validates against, and what the frontend Node Catalog
+displays to users.
+
+Design rules (Blueprint ADR-003, ADR-006, ADR-007):
+  * The definition is a frozen value object.
+  * It contains NO executable code — execution lives in a NodeExecutor
+    resolved via ``executor_key``.
+  * It contains NO UI component reference — the frontend maps
+    ``type_id`` to a React component via its own registry.
+  * It carries JSON Schemas for both the input parameters and the
+    output payload, so validation is data-driven end-to-end.
+
+No external imports from omweb/peldrun are allowed here.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from omweb.automation.domain.nodes.ports import (
+    PortDefinition,
+    validate_ports,
+)
+from omweb.automation.shared.errors import ValidationError
+
+
+# ---------------------------------------------------------------------------
+# Capabilities
+# ---------------------------------------------------------------------------
+
+
+class NodeCapability:
+    """Well-known capability tokens used across the platform.
+
+    These are advisory strings, not an enum — plugins may declare
+    custom capabilities without a code change. The Graph Compiler and
+    the Policy Broker consult these tokens when deciding whether a
+    graph is permitted under an automation's policy set.
+    """
+
+    SIDE_EFFECT = "side_effect"           # Writes to an external system.
+    NETWORK = "network"                   # Makes outbound HTTP calls.
+    AI_CALL = "ai_call"                   # Consumes AI provider tokens.
+    FILE_IO = "file_io"                   # Reads/writes object storage.
+    PII_TOUCH = "pii_touch"               # Reads or writes PII.
+    APPROVAL_GATE = "approval_gate"       # Can pause for human approval.
+    LONG_RUNNING = "long_running"         # May exceed default timeout.
+    STREAMING = "streaming"               # Streams incremental output.
+
+
+# ---------------------------------------------------------------------------
+# Node Definition
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class NodeDefinition:
+    """Complete contract for a single node type at a single version.
+
+    Attributes:
+        type_id: Namespaced identifier (e.g. ``"telegram.sendMessage"``,
+            ``"core.condition"``). MUST be globally unique across all
+            registered nodes at a given version.
+        version: Monotonic integer version of the definition. Two
+            definitions with the same ``type_id`` but different
+            ``version`` are distinct contracts; workflows pin the
+            version they were built against.
+        name: Human-readable display name.
+        category: Grouping for the UI (e.g. ``"communication"``,
+            ``"core"``, ``"ai"``).
+        description: One-paragraph explanation shown in the UI.
+        input_ports: Tuple of typed input ports.
+        output_ports: Tuple of typed output ports.
+        input_schema: JSON Schema (draft 2020-12) for the node's
+            ``parameters`` object. Used by the frontend to build the
+            configuration form and by the compiler to validate values.
+        output_schema: JSON Schema for the node's output payload.
+            Empty dict means "any JSON is permitted".
+        ui_schema: Optional frontend hints (field ordering, widgets,
+            placeholders). Schema-versioned separately from
+            ``input_schema``.
+        executor_key: Stable string key resolved by the Node Registry
+            to a concrete NodeExecutor instance. Example:
+            ``"connector.telegram.message.send"``. Plugins register
+            executors under this key; the Graph Runtime never imports
+            Python modules by user-supplied names.
+        capabilities: Tuple of advisory capability tokens (see
+            ``NodeCapability``). Consulted by the Policy Broker and
+            the Graph Compiler.
+        supports_retry: Whether the node type can meaningfully be
+            retried by the runtime.
+        supports_timeout: Whether the node type respects
+            ``timeout_seconds``. Some nodes (e.g. Approval) are
+            inherently long-running and ignore timeouts.
+        requires_credentials: Whether the node type MUST declare at
+            least one entry in ``credential_refs`` for the graph to
+            be valid.
+
+    Validation:
+        * ``type_id`` and ``name`` are non-empty.
+        * ``version`` is >= 1.
+        * ``executor_key`` is non-empty.
+        * The combined port collection passes ``validate_ports``.
+    """
+
+    type_id: str
+    version: int
+    name: str
+    category: str
+    description: str
+    input_ports: tuple[PortDefinition, ...]
+    output_ports: tuple[PortDefinition, ...]
+    input_schema: dict[str, Any] = field(default_factory=dict)
+    output_schema: dict[str, Any] = field(default_factory=dict)
+    ui_schema: dict[str, Any] = field(default_factory=dict)
+    executor_key: str = ""
+    capabilities: tuple[str, ...] = ()
+    supports_retry: bool = True
+    supports_timeout: bool = True
+    requires_credentials: bool = False
+
+    # ------------------------------------------------------------------
+    # Validation
+    # ------------------------------------------------------------------
+
+    def __post_init__(self) -> None:
+        if not self.type_id or not self.type_id.strip():
+            raise ValidationError(
+                "NodeDefinition.type_id must be non-empty."
+            )
+        if "." not in self.type_id:
+            raise ValidationError(
+                f"NodeDefinition.type_id must be namespaced with at "
+                f"least one dot (e.g. 'telegram.sendMessage'): "
+                f"{self.type_id!r}."
+            )
+        if self.version < 1:
+            raise ValidationError("NodeDefinition.version must be >= 1.")
+        if not self.name or not self.name.strip():
+            raise ValidationError(
+                "NodeDefinition.name must be non-empty."
+            )
+        if not self.executor_key or not self.executor_key.strip():
+            raise ValidationError(
+                f"NodeDefinition.executor_key must be non-empty for "
+                f"{self.type_id!r}@{self.version}."
+            )
+
+        # Combined port collection is validated as one unit so that
+        # duplicate ids across input and output ports are caught.
+        #
+        # Triggers legitimately have zero input ports — they are the
+        # graph's entry point and receive their data from outside the
+        # graph (a webhook payload, a schedule tick, a manual run, ...).
+        # Every other category must declare at least one input.
+        validate_ports(
+            self.input_ports + self.output_ports,
+            allow_no_input=(self.category == "trigger"),
+        )
+
+        for port in self.input_ports:
+            if not port.is_input:
+                raise ValidationError(
+                    f"NodeDefinition {self.type_id!r}@{self.version} "
+                    f"declares port {port.id!r} as input but its "
+                    f"direction is OUTPUT."
+                )
+        for port in self.output_ports:
+            if not port.is_output:
+                raise ValidationError(
+                    f"NodeDefinition {self.type_id!r}@{self.version} "
+                    f"declares port {port.id!r} as output but its "
+                    f"direction is INPUT."
+                )
+
+    # ------------------------------------------------------------------
+    # Derived
+    # ------------------------------------------------------------------
+
+    @property
+    def key(self) -> tuple[str, int]:
+        """Stable identity tuple ``(type_id, version)``."""
+        return (self.type_id, self.version)
+
+    def input_port_by_id(self, port_id: str) -> PortDefinition | None:
+        for port in self.input_ports:
+            if port.id == port_id:
+                return port
+        return None
+
+    def output_port_by_id(self, port_id: str) -> PortDefinition | None:
+        for port in self.output_ports:
+            if port.id == port_id:
+                return port
+        return None
+
+    def has_capability(self, capability: str) -> bool:
+        return capability in self.capabilities
+
+
+__all__ = ["NodeCapability", "NodeDefinition"]

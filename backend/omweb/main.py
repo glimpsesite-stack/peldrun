@@ -733,11 +733,20 @@ async def lifespan(app: FastAPI):
         )
 
         from omweb.automation.workers.run_worker import RunWorker
-        from omweb.automation.adapters.persistence.repositories.workflow_repo import (
-            RepoWorkflowLoader,
-        )
-        _workflow_loader = RepoWorkflowLoader(
-            _automation_db.session_factory
+        from omweb.automation.application.nodes.catalog import NodeCatalog
+        from omweb.automation.builtins.core import register_builtin_nodes
+
+        # Build the process-wide Node Catalog. This is the single
+        # source of truth for "what node types exist". The Graph
+        # Compiler resolves definitions against it; the Graph
+        # Executor resolves executors against it. Registration
+        # happens ONCE, here, before the worker starts.
+        _node_catalog = NodeCatalog()
+        register_builtin_nodes(_node_catalog)
+        logger.info(
+            "Node catalog initialized: %d node definition(s) "
+            "registered.",
+            len(_node_catalog),
         )
 
         # --- RunWorker with per-run dispatcher factory ---
@@ -848,8 +857,7 @@ async def lifespan(app: FastAPI):
         _run_worker = RunWorker(
             db_config=_automation_db,
             worker_id="run-worker-main",
-            workflow_loader=_workflow_loader,
-            dispatcher_factory=_build_dispatcher_for_run,
+            catalog=_node_catalog,
         )
 
         from omweb.automation.workers.recovery_worker import (
@@ -877,21 +885,11 @@ async def lifespan(app: FastAPI):
             max_messages_per_poll=100,
         )
 
-        # NOTE: RunWorker is intentionally NOT started here yet.
-        #
-        # RunWorker requires a ``WorkflowLoader`` implementation
-        # that resolves ``(automation_id, version) -> Workflow``
-        # via a workflow repository. That repository
-        # (``adapters/persistence/repositories/workflow_repo.py``)
-        # does not exist yet -- the next batch adds it along with
-        # the workflows API. Starting RunWorker before the loader
-        # is available would immediately fail every lease (no
-        # workflow to execute), which is worse than not starting
-        # it. Scheduler, inbox, and recovery all operate
-        # correctly without RunWorker: they still populate the
-        # queue and expose run history; only the actual
-        # execution is deferred.
-
+        # RunWorker is wired into the graph runtime: it loads the
+        # pinned WorkflowGraph for each run, compiles it against
+        # the Node Catalog, and executes it via GraphExecutor
+        # with a durable checkpoint. Lease heartbeat is provided
+        # by the runtime itself.
         from omweb.automation.workers.supervisor import (
             WorkerSupervisor,
         )
