@@ -62,3 +62,8 @@ backup_20261027_133629/
 # Installer runtime artifacts
 installer/install.log
 installer/install.err
+.\backend\data
+./backend/data
+backend/data*
+backend\data\*
+backend\data*

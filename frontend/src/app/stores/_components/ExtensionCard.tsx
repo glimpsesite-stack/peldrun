@@ -18,6 +18,8 @@ import {
 import type { ExtensionDefinition } from "@/lib/types";
 import type { McpTestResult } from "../_types/store";
 
+import { Icon } from '@/components/Icon/Icon';
+
 export interface ExtensionCardProps {
   extension: ExtensionDefinition;
   isToggling: boolean;
@@ -56,8 +58,24 @@ export function ExtensionCard({
   const shortDesc = (extension as any).short_description || extension.description;
   const trust = (extension as any).trust;
 
-  // Render SVG icon if provided, else fallback to Cpu
+  // Render icon based on type (name or svg), else fallback to Cpu
+  // Render icon based on available data, else fallback to Cpu
   const renderIcon = () => {
+    const iconName = (extension as any).icon;
+    const iconType = (extension as any).icon_type;
+
+    // If an icon name is provided, use it (regardless of icon_type being missing or 'name')
+    if (iconName && (iconType === "name" || !iconType)) {
+      // Capitalize the first letter (e.g., "chrome" -> "Chrome") to match Icon component expectations
+      const formattedName = iconName.charAt(0).toUpperCase() + iconName.slice(1);
+
+      return (
+        <div className="w-full h-full flex items-center justify-center text-black">
+          <Icon name={formattedName} size={55} />
+        </div>
+      );
+    }
+
     if (iconSvg) {
       return (
         <div
@@ -66,7 +84,8 @@ export function ExtensionCard({
         />
       );
     }
-    return <Cpu size={20} className="text-primary" />;
+
+    return <Cpu size={55} className="text-primary" />;
   };
 
   return (

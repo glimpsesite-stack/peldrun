@@ -19,6 +19,8 @@ import type {
   ExtensionCatalogItem,
 } from "../_types/extensionCatalog";
 
+import { Icon } from '@/components/Icon/Icon';
+
 // ---------------------------------------------------------------------------
 // Inline SVG sanitizer (defense-in-depth, mirrors CatalogSkillCard).
 // Strips the specific vectors that make SVG dangerous in an HTML context.
@@ -59,6 +61,15 @@ function CatalogExtensionIcon({ item, size = 45 }: { item: ExtensionCatalogItem;
       );
     }
   }
+
+  if (iconValue && iconType === "name") {
+    return (
+      <span style={{ color: brand, display: "inline-flex", alignItems: "center", justifyContent: "center" }} aria-hidden="true">
+        <Icon name={iconValue} size={size} />
+      </span>
+    );
+  }
+
   return (
     <span style={{ color: brand }} aria-hidden="true">
       <Puzzle size={size} />
