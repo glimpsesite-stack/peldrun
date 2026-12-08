@@ -8,6 +8,10 @@ import { ToastContainer } from "@/components/ui/ToastNotification";
 import { BundleUploadModal } from "@/components/store/BundleUploadModal";
 import { BundleDetailsDrawer } from "@/components/store/BundleDetailsDrawer";
 
+import { useExtensionCatalog } from "./_hooks/useExtensionCatalog";
+import { CatalogExtensionDetailsModal } from "./_modals/CatalogExtensionDetailsModal";
+import { CatalogExtensionInstallModal } from "./_modals/CatalogExtensionInstallModal";
+
 import {
   DEFAULT_SECTION,
   SectionId,
@@ -149,6 +153,8 @@ export default function StoresPage() {
   const toolActions = useToolActions({ tools, setTools, reload });
   const skillActions = useSkillActions({ skills, setSkills, reload });
   const extensionActions = useExtensionActions({ extensions, setExtensions });
+  const extensionCatalog = useExtensionCatalog(reload);
+
   const bundleActions = useBundleActions({
     reload,
     detailsBundle,
@@ -373,6 +379,16 @@ export default function StoresPage() {
                   onOpenDetailsExtension={extensionActions.handleOpenDetails}
                   onDeleteExtension={extensionActions.handleDeleteExtension}
                   isMcpGloballyDisabled={isMcpGloballyDisabled}
+                  catalogItems={extensionCatalog.catalogItems}
+                  isCatalogLoading={extensionCatalog.isCatalogLoading}
+                  isCatalogRefreshing={extensionCatalog.isCatalogRefreshing}
+                  catalogError={extensionCatalog.catalogError}
+                  catalogEnabled={extensionCatalog.catalogEnabled}
+                  installingCatalogId={extensionCatalog.installingCatalogId}
+                  onLoadCatalog={extensionCatalog.fetchCatalog}
+                  onRefreshCatalog={extensionCatalog.refreshCatalog}
+                  onInstallFromCatalog={extensionCatalog.openInstallModal}
+                  onOpenCatalogDetails={extensionCatalog.openDetails}
                 />
               )}
             </div>
@@ -478,6 +494,41 @@ export default function StoresPage() {
         extension={extensionActions.detailsExtension}
         onClose={extensionActions.handleCloseDetails}
       />
+
+      <CatalogExtensionDetailsModal
+        open={extensionCatalog.detailsItem !== null}
+        item={extensionCatalog.detailsItem}
+        installState={
+          extensionCatalog.detailsItem
+            ? extensionCatalog.computeInstallState(extensionCatalog.detailsItem, extensions)
+            : { isInstalled: false, isActive: false, installedVersion: null, installedExtension: null }
+        }
+        installing={extensionCatalog.installingCatalogId === extensionCatalog.detailsItem?.id}
+        onInstall={() => {
+          const item = extensionCatalog.detailsItem;
+          if (!item) return;
+          extensionCatalog.closeDetails();
+          extensionCatalog.openInstallModal(item);
+        }}
+        onClose={extensionCatalog.closeDetails}
+      />
+
+      <CatalogExtensionInstallModal
+        open={extensionCatalog.installModalItem !== null}
+        item={extensionCatalog.installModalItem}
+        job={extensionCatalog.installJob}
+        onClose={extensionCatalog.closeInstallModal}
+        onConfirm={() => {
+          const item = extensionCatalog.installModalItem;
+          if (item) void extensionCatalog.startInstall(item);
+        }}
+        onConfigure={(id) => {
+          const ext = extensions.find((e) => e.id === id);
+          extensionCatalog.closeInstallModal();
+          if (ext) extensionActions.handleOpenConfigure(ext);
+        }}
+      />
+
 
       {/* Skill install (.zip) */}
       <SkillUploadModal

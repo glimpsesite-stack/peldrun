@@ -109,7 +109,8 @@ from omweb.memory.jobs.batch_scheduler import BatchScheduler
 
 # Tool Bundles Subsystem router
 from omweb.routers.store import bundles as store_bundles
-
+# Extension Catalog Subsystem router (Store -> Extensions -> Catalog).
+from omweb.routers.store import extensions as store_extensions
 # Provider Packages Subsystem router (M9 administrative layer).
 #
 # Exposes /api/store/providers/* — list, upload, catalog, enable,
@@ -1621,6 +1622,21 @@ app.include_router(files.router, prefix="/api/files", tags=["files"])
 app.include_router(mcp.router, prefix="/api/mcp", tags=["mcp"])
 app.include_router(setup.router, prefix="/api/setup", tags=["setup"])
 app.include_router(storage.router, prefix="/api/storage", tags=["storage"])
+
+# Extension Catalog Subsystem.
+#
+# MUST be mounted BEFORE store_rtr.router: the store router declares
+# DELETE /extensions/{ext_id}, which would otherwise match the path
+# /extensions/catalog (ext_id="catalog") and return HTTP 405 for the
+# GET catalog request. Registering the literal /catalog paths first
+# gives them a full match before the catch-all is tried.
+app.include_router(
+    store_extensions.router,
+    prefix="/api/store/extensions",
+    tags=["store", "extensions"],
+)
+app.include_router(store_rtr.router, prefix="/api/store", tags=["store"])
+
 app.include_router(store_rtr.router, prefix="/api/store", tags=["store"])
 app.include_router(
     store_bundles.router,
