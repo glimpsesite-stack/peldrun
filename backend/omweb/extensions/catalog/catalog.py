@@ -101,7 +101,7 @@ ENABLED_ENV_VAR = "PELDRUN_EXTENSION_CATALOG_ENABLED"
 # out of the box once the catalog repository is published. Operators
 # override via env var, disable via empty string.
 DEFAULT_REMOTE_CATALOG_URL = (
-    "https://peldrunai.github.io/peldrun-extension-catalog/catalog.json"
+    "https://peldrunai.github.io/peldrun-extensions-catalog/catalog.json"
 )
 
 REMOTE_CATALOG_CACHE_FILENAME = "extension_catalog_remote_cache.json"

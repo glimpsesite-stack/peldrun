@@ -61,7 +61,7 @@ ENABLED_ENV_VAR = "PELDRUN_AGENT_CATALOG_ENABLED"
 # works out of the box. Operators override via env var, disable via
 # empty string.
 DEFAULT_REMOTE_CATALOG_URL = (
-    "https://peldrunai.github.io/peldrun-extensions-catalog/catalog.json"
+    "https://peldrunai.github.io/peldrun-agents-catalog/catalog.json"
 )
 
 REMOTE_CATALOG_CACHE_FILENAME = "agent_catalog_remote_cache.json"
