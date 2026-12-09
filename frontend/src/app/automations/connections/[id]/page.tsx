@@ -49,6 +49,7 @@ import {
 } from "@/features/automation/api/hooks";
 import { ConnectionSecretsPanel } from "@/features/automation/components/ConnectionSecretsPanel";
 import { ConnectionEventsSummary } from "@/features/automation/components/ConnectionEventsSummary";
+import { MaxCertificateBanner } from "@/features/automation/components/MaxCertificateBanner";
 import {
   formatDateTime,
   formatRelativeTime,
@@ -249,6 +250,12 @@ export default function ConnectionDetailPage() {
           </Button>
         </div>
       </div>
+
+      {pkg?.package_key === "max" && (
+        <div className="mb-6">
+          <MaxCertificateBanner />
+        </div>
+      )}
 
       {/* Status cards */}
       <div className="grid grid-cols-3 gap-3 mb-6 text-sm">

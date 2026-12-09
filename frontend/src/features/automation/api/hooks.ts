@@ -686,6 +686,21 @@ export function useStopConnection() {
   });
 }
 
+export function useDeleteConnection() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      id,
+      expectedRevision,
+    }: {
+      id: string;
+      expectedRevision: number;
+    }) => automationApi.connections.delete(id, expectedRevision),
+    onSuccess: () =>
+      qc.invalidateQueries({ queryKey: automationKeys.connections.root }),
+  });
+}
+
 export function useGrantPermissions() {
   const qc = useQueryClient();
   return useMutation({

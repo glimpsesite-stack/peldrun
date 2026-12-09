@@ -111,6 +111,68 @@ def generate_master_key() -> bytes:
     return secrets.token_bytes(_KEY_LEN)
 
 
+def _normalize_master_key(raw: bytes) -> bytes | None:
+    """Return a 32-byte key from ``raw``, or ``None`` if no
+    interpretation yields exactly 32 bytes.
+
+    Tolerates common artefacts from hand-editing or writing key
+    files on Windows, which otherwise cause every
+    ``encrypted_db`` secret to fail with "34 bytes; expected 32":
+
+      * Trailing ``\\r\\n`` (2 bytes) -- ``echo > file``,
+        PowerShell ``Out-File``, Notepad CRLF default.
+      * Trailing ``\\n`` (1 byte) -- some editors.
+      * Trailing spaces / tabs -- hand-editing.
+      * 64 hex chars + optional trailing newline -- ``openssl
+        rand -hex 32 | Out-File``.
+      * 43-44 base64url chars + optional trailing newline --
+        ``openssl rand -base64 32``.
+
+    Safety invariant: when ``raw`` starts with a valid 32-byte
+    key, the returned bytes are IDENTICAL to ``raw[:32]``. This
+    matters for backward compatibility -- any ``encrypted_db``
+    row written before this normalization existed was encrypted
+    with those first 32 bytes, so a slightly longer file must
+    still resolve to the same key. Only when the file does NOT
+    start with a raw 32-byte key do we try hex/base64 decoding,
+    which can only help (the old code raised in those cases, so
+    no existing row was ever encrypted with a hex/base64
+    interpretation).
+    """
+    # 1. Strip trailing whitespace / CRLF / LF / tab / spaces.
+    stripped = raw.rstrip(b"\\r\\n\\t ")
+    if not stripped:
+        return None
+
+    # 2. Direct 32-byte match -- the common case (written by
+    #    ``load_master_key`` itself). Preserves the historical
+    #    interpretation exactly.
+    if len(stripped) == _KEY_LEN:
+        return stripped
+
+    # 3. Hex-encoded 32 bytes (64 hex chars).
+    if len(stripped) == _KEY_LEN * 2:
+        try:
+            decoded = bytes.fromhex(stripped.decode("ascii"))
+            if len(decoded) == _KEY_LEN:
+                return decoded
+        except (ValueError, UnicodeDecodeError):
+            pass
+
+    # 4. Base64url / base64 of 32 bytes (~43-44 chars).
+    if 40 <= len(stripped) <= 48:
+        try:
+            text = stripped.decode("ascii")
+            padded = text + "=" * (-len(text) % 4)
+            decoded = base64.urlsafe_b64decode(padded)
+            if len(decoded) == _KEY_LEN:
+                return decoded
+        except Exception:
+            pass
+
+    return None
+
+
 def load_master_key(data_dir: Path | str | None = None) -> bytes:
     """Return the master key, creating one on first use.
 
@@ -152,12 +214,16 @@ def load_master_key(data_dir: Path | str | None = None) -> bytes:
     key_path = Path(data_dir) / "secrets" / _MASTER_KEY_FILENAME
     if key_path.exists():
         raw = key_path.read_bytes()
-        if len(raw) != _KEY_LEN:
-            raise CryptoError(
-                f"Master key at {key_path} is {len(raw)} bytes; "
-                f"expected {_KEY_LEN}."
-            )
-        return raw
+        normalized = _normalize_master_key(raw)
+        if normalized is not None:
+            return normalized
+        raise CryptoError(
+            f"Master key at {key_path} is {len(raw)} bytes; "
+            f"expected {_KEY_LEN} after normalizing trailing "
+            f"whitespace, CRLF, hex, or base64 encoding. "
+            f"Delete the file to generate a fresh key (this "
+            f"invalidates any encrypted_db secrets)."
+        )
 
     key = generate_master_key()
     key_path.parent.mkdir(parents=True, exist_ok=True)

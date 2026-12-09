@@ -437,6 +437,14 @@ export const automationApi = {
         `connections/${id}/secrets/${encodeURIComponent(secretKey)}`,
         { method: "DELETE" },
       ),
+    delete: (id: string, expectedRevision: number, signal?: AbortSignal) =>
+      request(
+        `/connections/${id}?expected_revision=${expectedRevision}`,
+        {
+          method: "DELETE",
+          signal,
+        },
+      ),
   },
 
   connectors: {

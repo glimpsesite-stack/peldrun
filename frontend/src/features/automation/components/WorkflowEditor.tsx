@@ -19,7 +19,7 @@
  * the server — we surface any errors that slip through.
  */
 
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { AlertCircle, CheckCircle2, Plus, Save, RotateCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { showToast } from "@/components/ui/ToastNotification";
@@ -105,10 +105,18 @@ export function WorkflowEditor({ automationId }: Props) {
     null,
   );
 
-  // Initialise once the fetched workflow arrives.
-  if (steps === null && !isLoading) {
-    setSteps(coerceSteps(workflow?.version?.steps));
-  }
+  // Reset local state if automationId changes (e.g., navigating between automations)
+  useEffect(() => {
+    setSteps(null);
+    setValidation(null);
+  }, [automationId]);
+
+  // Properly initialize the state only after data is successfully fetched
+  useEffect(() => {
+    if (automationId && !isLoading && !error && steps === null) {
+      setSteps(coerceSteps(workflow?.version?.steps));
+    }
+  }, [automationId, isLoading, error, workflow, steps]);
 
   const currentSteps = steps ?? [];
 
@@ -190,7 +198,8 @@ export function WorkflowEditor({ automationId }: Props) {
     }
   };
 
-  if (isLoading) {
+  // Show skeleton if loading, OR if steps haven't been initialized yet
+  if (isLoading || (steps === null && !error)) {
     return (
       <div className="space-y-2">
         {[0, 1, 2].map((i) => (

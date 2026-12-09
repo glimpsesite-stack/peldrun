@@ -32,8 +32,46 @@ export interface UseFullscreenResult {
 export function useFullscreen(): UseFullscreenResult {
   const [isFullscreen, setIsFullscreen] = useState(false);
 
+  // [HYDRATION FIX]
+  //
+  // ``isSupported`` MUST start as ``false`` during both server
+  // rendering and the client's first hydration render. On the
+  // server ``document`` does not exist; on the client's first
+  // render ``document`` does exist but any DOM-dependent state
+  // has not yet been derived.
+  //
+  // If we computed ``isSupported`` eagerly as a plain const (as
+  // the pre-fix code did), the server would render ``false`` and
+  // the client's hydration render would render ``true`` — a
+  // structural mismatch that React reports as a hydration error:
+  //
+  //     Hydration failed because the server rendered HTML
+  //     didn't match the client.
+  //
+  // The visible symptom was the fullscreen toggle ``<Button>``
+  // popping into the editor header after the first paint. It
+  // forced React to abandon server HTML and rebuild the whole
+  // ``EditorContent`` subtree on the client — a costly and
+  // visible flash on every navigation to the workflow editor.
+  //
+  // Fix: start the flag at ``false`` and promote it to ``true``
+  // inside ``useEffect`` — which only runs on the client, after
+  // hydration has completed. The server render, the client's
+  // hydration render, and any earlier frame all agree on
+  // ``false``. The button then appears one tick later, matching
+  // the browser capability exactly.
+  const [isSupported, setIsSupported] = useState(false);
+
   useEffect(() => {
     if (typeof document === "undefined") return;
+
+    // Capability probe: not every browser implements the
+    // Fullscreen API (older iOS Safari, some embedded webviews).
+    // We surface the result as state so the caller's conditional
+    // render is hydration-safe.
+    const supported =
+      typeof document.documentElement?.requestFullscreen === "function";
+    setIsSupported(supported);
 
     const handler = () => {
       setIsFullscreen(Boolean(document.fullscreenElement));
@@ -64,10 +102,6 @@ export function useFullscreen(): UseFullscreenResult {
       // listener above, so nothing else is required.
     }
   }, []);
-
-  const isSupported =
-    typeof document !== "undefined" &&
-    typeof document.documentElement?.requestFullscreen === "function";
 
   return { isFullscreen, toggle, isSupported };
 }

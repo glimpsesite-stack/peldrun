@@ -1,0 +1,96 @@
+{
+  "id": "max",
+  "name": "MAX (max.ru)",
+  "version": "1.0.0",
+  "api_contract": "peldrun.connector.v1",
+  "runtime": {
+    "type": "python",
+    "entry_point": "omweb.automation.connectors.bundled.max.connector:MaxConnector"
+  },
+  "auth": {
+    "type": "custom",
+    "fields": [
+      {
+        "key": "access_token",
+        "label": "Access Token",
+        "required": true,
+        "secret": true,
+        "type": "password",
+        "placeholder": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
+        "description": "MAX bot access token. Obtain from @MasterBot on MAX or business.max.ru/self. Stored encrypted at rest."
+      },
+            {
+        "key": "ca_bundle_path",
+        "label": "Custom CA Bundle Path (Optional)",
+        "required": false,
+        "secret": false,
+        "type": "text",
+        "placeholder": "/path/to/russian_trusted_root_ca.crt",
+        "description": "Path to the Russian Trusted Root CA certificate. Required if your Python environment does not trust the MAX API's certificate. Download it from https://www.gosuslugi.ru/crt"
+      },
+      {
+        "key": "mode",
+        "label": "Delivery Mode",
+        "required": true,
+        "secret": false,
+        "type": "select",
+        "default": "polling",
+        "options": [
+          {
+            "label": "Polling (development only)",
+            "value": "polling"
+          },
+          {
+            "label": "Webhook (production)",
+            "value": "webhook"
+          }
+        ],
+        "description": "Polling works on a laptop without a public endpoint but MAX caps it at 2 RPS and 24h event TTL. Webhook requires a public HTTPS URL with a trusted TLS certificate."
+      },
+      {
+        "key": "webhook_url",
+        "label": "Webhook URL",
+        "required": false,
+        "secret": false,
+        "type": "text",
+        "placeholder": "https://bot.example.com/api/webhook/max",
+        "description": "Public HTTPS URL where MAX POSTs updates. Required only in webhook mode. The domain must match the TLS certificate's CN/SAN."
+      },
+      {
+        "key": "webhook_secret",
+        "label": "Webhook Secret",
+        "required": false,
+        "secret": true,
+        "type": "password",
+        "placeholder": "a random 32-character string",
+        "description": "MAX echoes this in the X-Max-Bot-Api-Secret header. Required only in webhook mode (minimum 16 characters)."
+      },
+      {
+        "key": "polling_interval_seconds",
+        "label": "Polling Interval (seconds)",
+        "required": false,
+        "secret": false,
+        "type": "number",
+        "default": 30,
+        "description": "Long-poll window in polling mode. MAX caps this at 30 seconds per request. Ignored in webhook mode."
+      }
+    ]
+  },
+  "capabilities": {
+    "inbound_events": [
+      "message.received",
+      "bot.started"
+    ],
+    "outbound_actions": [
+      "message.send"
+    ],
+    "modes": [
+      "polling",
+      "webhook"
+    ]
+  },
+  "permissions": {
+    "network": true,
+    "filesystem": false
+  }
+}

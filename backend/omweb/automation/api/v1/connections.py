@@ -158,6 +158,19 @@ class ConnectionResponse(BaseModel):
     last_tested_at: str | None
     last_tested_result: dict[str, Any] | None
     revision: int
+    # NEW: real-time state from the ConnectorSupervisor. Unlike
+    # ``status`` (a persisted enable/disable flag) and ``health``
+    # (last probe result), these describe the CURRENT runtime:
+    #
+    #   * ``is_running`` — a live connector process exists for
+    #     this connection's package. ``False`` when the server
+    #     was just restarted and nothing has started it yet.
+    #
+    #   * ``auto_start`` — should the poller restart this
+    #     connection automatically on the next server boot?
+    #     Set to True on manual Start, False on manual Stop.
+    is_running: bool = False
+    auto_start: bool = True
 
 
 class ConnectionListResponse(BaseModel):
@@ -377,7 +390,11 @@ def _http_from_error(exc: Exception) -> HTTPException:
 # ---------------------------------------------------------------------------
 
 
-def _to_conn_response(c: Connection) -> ConnectionResponse:
+def _to_conn_response(
+    c: Connection,
+    *,
+    is_running: bool = False,
+) -> ConnectionResponse:
     return ConnectionResponse(
         connection_id=c.connection_id,
         package_id=c.package_id,
@@ -395,7 +412,40 @@ def _to_conn_response(c: Connection) -> ConnectionResponse:
             else None
         ),
         revision=c.revision,
+        is_running=is_running,
+        auto_start=getattr(c, "auto_start", True),
     )
+
+
+async def _compute_is_running(
+    conn: Connection,
+    session: Any,
+    supervisor: ConnectorSupervisor | None,
+) -> bool:
+    """Return True iff the connector process for this connection
+    is currently alive.
+
+    Since the runtime hosts at most one process per
+    ``(package_key, version)``, multiple connections backed by the
+    same package share the process — a fact worth surfacing via
+    the UI later, but harmless for now.
+    """
+    if supervisor is None:
+        return False
+    runtime = getattr(supervisor, "_runtime", None)
+    if runtime is None:
+        return False
+    repo = SqlConnectorRepository(session)
+    package = await repo.get_package(conn.package_id)
+    if package is None or package.status != "active":
+        return False
+    try:
+        return await runtime.is_running(
+            package_key=package.package_key,
+            version=package.version,
+        )
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -410,6 +460,9 @@ def _to_conn_response(c: Connection) -> ConnectionResponse:
 )
 async def list_connections_endpoint(
     db: DatabaseConfig = Depends(get_db_config),
+    supervisor: ConnectorSupervisor = Depends(
+        get_connector_supervisor
+    ),
     scope_type: Annotated[
         Literal["global", "project"] | None, Query()
     ] = None,
@@ -421,10 +474,10 @@ async def list_connections_endpoint(
 ) -> ConnectionListResponse:
     """Return connections matching the supplied filters.
 
-    ``status=all`` returns both active and disabled rows;
-    ``status=active`` (default) and ``status=disabled`` narrow
-    to one. Soft-deleted rows are never returned (enforced by
-    ``SqlConnectorRepository.list_connections``).
+    Every row carries ``is_running`` (live process state) and
+    ``auto_start`` (persisted restart preference) in addition to
+    the persisted ``status`` — the UI needs all three to render
+    the card state unambiguously.
     """
     usecase_status = (
         None if status_filter == "all" else status_filter
@@ -440,9 +493,18 @@ async def list_connections_endpoint(
         except Exception as exc:
             raise _http_from_error(exc) from exc
 
+        responses: list[ConnectionResponse] = []
+        for c in items:
+            is_running = await _compute_is_running(
+                c, sess, supervisor
+            )
+            responses.append(
+                _to_conn_response(c, is_running=is_running)
+            )
+
     return ConnectionListResponse(
-        items=[_to_conn_response(c) for c in items],
-        count=len(items),
+        items=responses,
+        count=len(responses),
     )
 
 
@@ -490,16 +552,20 @@ async def create_connection_endpoint(
 async def get_connection_endpoint(
     connection_id: str,
     db: DatabaseConfig = Depends(get_db_config),
+    supervisor: ConnectorSupervisor = Depends(
+        get_connector_supervisor
+    ),
 ) -> ConnectionResponse:
-    """Fetch one connection by ID.
-
-    Returns 404 when the row does not exist OR is soft-deleted
-    (both look the same to a read endpoint).
-    """
+    """Fetch one connection by ID."""
     async with db.session_factory() as sess:
         try:
             repo = SqlConnectorRepository(sess)
             conn = await repo.get_connection(connection_id)
+            is_running = (
+                await _compute_is_running(conn, sess, supervisor)
+                if conn is not None
+                else False
+            )
         except Exception as exc:
             raise _http_from_error(exc) from exc
 
@@ -511,7 +577,7 @@ async def get_connection_endpoint(
                 "message": f"connection {connection_id} not found",
             },
         )
-    return _to_conn_response(conn)
+    return _to_conn_response(conn, is_running=is_running)
 
 
 @router.post(
@@ -594,7 +660,22 @@ async def start_connection_endpoint(
                 connection_id=connection_id,
                 secret_store=store,
             )
+
+            # Manual start implicitly sets auto_start=True: the
+            # user's intent is "keep this running from now on,
+            # including across server restarts". Stop does the
+            # opposite (see stop_connection_endpoint).
+            repo = SqlConnectorRepository(sess)
+            conn = await repo.get_connection(connection_id)
+            if conn is not None and not getattr(
+                conn, "auto_start", True
+            ):
+                await repo.set_auto_start(
+                    connection_id, auto_start=True
+                )
+            await sess.commit()
         except Exception as exc:
+            await sess.rollback()
             raise _http_from_error(exc) from exc
 
     return StartConnectionResponse(**result)
@@ -624,7 +705,23 @@ async def stop_connection_endpoint(
                 supervisor=supervisor,
                 connection_id=connection_id,
             )
+
+            # Manual stop implicitly clears auto_start: the user
+            # explicitly wants this connection OFF, so it must
+            # not silently restart on the next server boot. To
+            # re-enable auto-restart later, the user clicks Start
+            # again (which sets auto_start=True).
+            repo = SqlConnectorRepository(sess)
+            conn = await repo.get_connection(connection_id)
+            if conn is not None and getattr(
+                conn, "auto_start", True
+            ):
+                await repo.set_auto_start(
+                    connection_id, auto_start=False
+                )
+            await sess.commit()
         except Exception as exc:
+            await sess.rollback()
             raise _http_from_error(exc) from exc
 
     return StopConnectionResponse(**result)
@@ -678,6 +775,62 @@ async def grant_permissions_endpoint(
 
     return GrantPermissionsResponse(**result)
 
+
+
+@router.delete(
+    "/{connection_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete a connection",
+)
+async def delete_connection_endpoint(
+    connection_id: str,
+    expected_revision: Annotated[int, Query(...)],
+    db: DatabaseConfig = Depends(get_db_config),
+    supervisor: ConnectorSupervisor = Depends(
+        get_connector_supervisor
+    ),
+) -> None:
+    """Soft-delete a connection.
+
+    If the connection is running, it is stopped first to prevent
+    orphaned subprocesses. The row is then soft-deleted
+    (``deleted_at`` set, ``status`` forced to 'disabled').
+
+    Requires the exact current revision to prevent accidental
+    deletion if the connection was modified concurrently.
+    """
+    now_iso = to_iso(SystemClock().now())
+    async with db.session_factory() as sess:
+        try:
+            repo = SqlConnectorRepository(sess)
+            conn = await repo.get_connection(connection_id)
+            if conn is None:
+                raise NotFoundError(
+                    f"connection {connection_id} not found."
+                )
+
+            # Stop the connector process if it is currently alive.
+            # A deleted connection must not leave a zombie process.
+            is_running = await _compute_is_running(
+                conn, sess, supervisor
+            )
+            if is_running:
+                await stop_connection_usecase(
+                    session=sess,
+                    supervisor=supervisor,
+                    connection_id=connection_id,
+                )
+
+            # Soft-delete the row (sets deleted_at, status=disabled).
+            await repo.soft_delete_connection(
+                connection_id=connection_id,
+                expected_revision=expected_revision,
+                now_iso=now_iso,
+            )
+            await sess.commit()
+        except Exception as exc:
+            await sess.rollback()
+            raise _http_from_error(exc) from exc
 
 # ---------------------------------------------------------------------------
 # Secrets (encrypted-at-rest storage)

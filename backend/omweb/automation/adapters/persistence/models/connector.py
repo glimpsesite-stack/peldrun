@@ -49,6 +49,7 @@ Design notes
 from __future__ import annotations
 
 from sqlalchemy import (
+    Boolean,
     ForeignKey,
     Index,
     String,
@@ -168,6 +169,14 @@ class ConnectionModel(
     )
     last_tested_result_json: Mapped[str | None] = mapped_column(
         Text, nullable=True
+    )
+    # When True, the connector poller auto-restarts the process at
+    # server boot. Set to True on manual start, False on manual
+    # stop — so a user who explicitly stops a connection does not
+    # get it back on the next restart. Disabling the connection
+    # (status='disabled') is the "permanent off" action.
+    auto_start: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True
     )
     deleted_at: Mapped[str | None] = mapped_column(
         ISO_TS, nullable=True

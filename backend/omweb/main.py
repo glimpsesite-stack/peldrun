@@ -580,6 +580,9 @@ async def lifespan(app: FastAPI):
         from omweb.automation.adapters.channels.email import (
             EmailChannel,
         )
+        from omweb.automation.adapters.channels.max import (
+            MaxChannel,
+        )
         from omweb.automation.connectors.supervisor import (
             ConnectorSupervisor,
         )
@@ -703,12 +706,19 @@ async def lifespan(app: FastAPI):
             package_resolver=_resolve_package,
         )
 
+        _max_channel = MaxChannel(
+            runtime=_connector_runtime,
+            package_resolver=_resolve_package,
+        )
+
         def _resolve_channel(kind: str):
             """Map a channel_kind to its ChannelPort instance."""
             if kind == "telegram":
                 return _telegram_channel
             if kind == "email":
                 return _email_channel
+            if kind == "max":
+                return _max_channel
             raise ValueError(f"unknown channel_kind: {kind}")
 
         _outbox_worker = OutboxWorker(
@@ -900,11 +910,49 @@ async def lifespan(app: FastAPI):
         from omweb.automation.builtins.integrations.agent import (
             register_agent_nodes,
         )
+        from omweb.automation.builtins.integrations.web_search import (
+            register_web_search_nodes,
+        )
+        from omweb.automation.builtins.integrations.tools_provider import (
+            register_tools_provider_nodes,
+        )
+        from omweb.automation.builtins.integrations.skills_provider import (
+            register_skills_provider_nodes,
+        )
+        from omweb.automation.builtins.integrations.mcp_provider import (
+            register_mcp_provider_nodes,
+        )
+        from omweb.automation.builtins.integrations.knowledge_search import (
+            register_knowledge_search_nodes,
+        )
+        from omweb.automation.builtins.integrations.tasks_list import (
+            register_tasks_list_nodes,
+        )
+        from omweb.automation.builtins.integrations.notebook import (
+            register_notebook_list_nodes,
+            register_notebook_read_nodes,
+        )
+        from omweb.automation.builtins.integrations.memory_read import (
+            register_memory_read_nodes,
+        )
+        from omweb.automation.builtins.integrations.max import (
+            register_max_nodes,
+        )
         register_http_nodes(_node_catalog)
         register_telegram_nodes(_node_catalog)
         register_email_nodes(_node_catalog)
         register_ai_nodes(_node_catalog)
         register_agent_nodes(_node_catalog)
+        register_web_search_nodes(_node_catalog)
+        register_tools_provider_nodes(_node_catalog)
+        register_skills_provider_nodes(_node_catalog)
+        register_mcp_provider_nodes(_node_catalog)
+        register_knowledge_search_nodes(_node_catalog)
+        register_tasks_list_nodes(_node_catalog)
+        register_notebook_list_nodes(_node_catalog)
+        register_notebook_read_nodes(_node_catalog)
+        register_memory_read_nodes(_node_catalog)
+        register_max_nodes(_node_catalog)
 
         # Expose the catalog as a process-wide singleton so the V2
         # API endpoints (/api/automation/v2/nodes, .../workflows)
@@ -1155,12 +1203,63 @@ async def lifespan(app: FastAPI):
                         exc,
                     )
 
-                # knowledge_source (KnowledgeSearchPort) is Phase 5:
-                # the FTS-backed adapter lands together with the
-                # ``knowledge.search`` node. No node consumes it
-                # today, so leaving it None is safe; when the
-                # node is registered, compile-time validation
-                # will require it to be non-None for project runs.
+            # Phase 4a: knowledge_source (KnowledgeSearchPort)
+            # is now wired for project-scoped automations.
+            #
+            # The adapter wraps ``SqliteKnowledgeSearch`` (the
+            # FTS5 implementation) using the SAME session the
+            # graph executor holds. This gives
+            # ``knowledge.search`` immediate visibility into
+            # files indexed moments ago — no second connection,
+            # no isolation surprise.
+            #
+            # Global automations receive ``None`` by design:
+            # ``KnowledgeWorker`` indexes per-project, and the
+            # plan (§C4) explicitly refuses knowledge reads on
+            # global scope. The node's
+            # ``require_project_scope()`` surfaces a clear error
+            # if someone forgets to set ``project_id``.
+            knowledge_source = None
+            if automation.project_id:
+                try:
+                    from omweb.automation.adapters.knowledge.fts_knowledge_search_adapter import (
+                        FtsKnowledgeSearchAdapter,
+                    )
+                    knowledge_source = FtsKnowledgeSearchAdapter(
+                        session
+                    )
+                except Exception as _ks_err:
+                    logger.warning(
+                        "Could not build KnowledgeSearchAdapter "
+                        "for run=%s project=%s: %s",
+                        run.id,
+                        automation.project_id,
+                        _ks_err,
+                    )
+
+            # Phase 5: notebook source (list + read).
+            #
+            # Reads Markdown files from <workspace>/notebook/.
+            # Uses the same workspace resolver as knowledge, so
+            # notebooks and knowledge live under the same
+            # project-relative tree.
+            notebook_source = None
+            if automation.project_id:
+                try:
+                    from omweb.automation.adapters.project.notebook_adapter import (
+                        NotebookAdapter,
+                    )
+                    notebook_source = NotebookAdapter(
+                        _resolve_project_workspace_for_knowledge
+                    )
+                except Exception as _nb_err:
+                    logger.warning(
+                        "Could not build NotebookAdapter for "
+                        "run=%s project=%s: %s",
+                        run.id,
+                        automation.project_id,
+                        _nb_err,
+                    )
 
             return ExecutionServices(
                 policy_broker=broker,
@@ -1171,12 +1270,21 @@ async def lifespan(app: FastAPI):
                 default_model=automation.model,
                 project_context=project_context,
                 memory_source=memory_source,
+                knowledge_source=knowledge_source,
+                notebook_source=notebook_source,
                 # Phase 3: agent runtime is scope-independent —
                 # available for both global and project automations.
                 # ``None`` when the adapter failed to initialize;
                 # agent.run nodes then raise a clear error at
                 # require_agent_runner().
                 agent_runner=_agent_adapter,
+                # Phase 4: web.search (and future tool.* nodes)
+                # need the platform tool registry to resolve
+                # ``web_search`` via resolve_tool_runtime. Uses the
+                # SAME singleton (_tool_registry == web_tool_registry
+                # at module top) as chat, so web_search calls see
+                # identical settings and provider routing.
+                tool_registry=_tool_registry,
             )
 
         # --- P0-4: credential resolver ---
@@ -1251,6 +1359,23 @@ async def lifespan(app: FastAPI):
         # of its own. The poller drives it on an interval, inserts
         # every new message into ``inbox_events``, and lets the
         # ``inbox_worker`` (below) dispatch matching automations.
+        #
+        # ``supervisor`` + ``automation_data_dir`` enable the
+        # autostart pass at the top of ``run()``: every connection
+        # whose ``auto_start`` flag is True and whose ``status`` is
+        # ``active`` is started BEFORE the polling loop begins.
+        # This is what makes a user's previous manual Start survive
+        # a server restart -- without it, every deploy silently
+        # kills every live connector.
+        #
+        # ``automation_data_dir`` resolves to the same root used by
+        # ``_build_secret_store_for_session`` below, so the poller
+        # can construct a default secret store for each connection
+        # it autostarts without needing a request context. The
+        # ``getattr`` fallback guards against an older
+        # ``AutomationPaths`` layout that may not expose ``root``;
+        # ``db_path.parent`` is the canonical automation root in
+        # both layouts.
         from omweb.automation.workers.connector_poller import (
             ConnectorPoller,
         )
@@ -1260,6 +1385,11 @@ async def lifespan(app: FastAPI):
             worker_id="connector-poller-main",
             poll_interval_seconds=5.0,
             max_messages_per_poll=100,
+            supervisor=_connector_supervisor,
+            automation_data_dir=(
+                getattr(_automation_paths, "root", None)
+                or _automation_paths.db_path.parent
+            ),
         )
 
         # RunWorker is wired into the graph runtime: it loads the
@@ -2191,6 +2321,18 @@ app.include_router(
     prefix="/api/automation/v2",
     tags=["automation-v2"],
 )
+
+# MAX webhook router (Phase 5).
+from omweb.automation.routers.webhook_max import (
+    router as max_webhook_router,
+)
+# MAX Trusted Root CA management router.
+from omweb.automation.routers.max_cert import (
+    router as max_cert_router,
+)
+
+app.include_router(max_cert_router)
+app.include_router(max_webhook_router)
 
 
 @app.get("/api/health")

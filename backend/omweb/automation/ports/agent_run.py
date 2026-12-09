@@ -115,8 +115,89 @@ class AgentRunRequest:
     workspace_root: str
     project_id: str | None = None
     system_prompt: str | None = None
-    agent_spec_id: str = "peldrun"
+    agent_spec_id: str = "automation"
+    """Identity of the agent for logging/telemetry.
+
+    The default — ``"automation"`` — reflects that this is a
+    DEDICATED automation agent, not a chat agent. The adapter
+    never looks this up in ``agent_registry``; the adapter builds
+    its own ``AgentSpec`` from ``AgentRunRequest`` fields. Setting
+    this to a chat agent's id (``"peldrun"``) has no effect on
+    chat — it only changes the label in logs.
+    """
     allowed_tools: tuple[str, ...] = ()
+    skills: tuple[str, ...] = ()
+    """Skill IDs to inject into the agent's system prompt.
+
+    Resolved via ``omweb.skills.assignments.resolve_skill_injection_catalog``
+    (the same code path chat uses). Empty tuple means "no skills"
+    — the adapter does NOT auto-discover skills from a manifest
+    (this agent has none).
+
+    Skills appear in the system prompt as a ``[SKILL INSTRUCTIONS]``
+    block, so the model can reference them while planning.
+    """
+    mcp_servers: tuple[str, ...] = ()
+    """MCP server IDs whose tools should be exposed to the agent.
+
+    Resolved via ``omweb.extensions.mcp_pool.get_tools`` (live
+    discovery + persistent cache) followed by
+    ``resolve_tool_runtime`` per remote tool. Empty tuple means
+    "no MCP servers" — the agent runs with only the platform
+    tools from ``allowed_tools``.
+
+    Disabled servers, servers in non-``active`` state, and
+    tools with ``user_enabled=False`` are silently skipped —
+    the run proceeds with the remaining tools. A server-level
+    discovery failure is logged but does NOT fail the run.
+    """
+    knowledge_source: Any | None = None
+    """Optional ``KnowledgeSearchPort`` bound to the run's project.
+
+    When set AND ``project_id`` is non-empty, the adapter wraps
+    it as a ``knowledge_search`` tool and adds it to the
+    agent's tool list. When ``None`` (global automations), the
+    tool is NOT added — the agent has no knowledge base, and
+    must say so if asked.
+
+    The port is a protocol, not a value object: it is transient
+    (in-process only) and must NEVER be serialized. Populated by
+    ``agent/executor.py`` from
+    ``ExecutionServices.knowledge_source``. Anything else
+    (including ``None``) is a no-op.
+    """
+    notebook_source: Any | None = None
+    """Optional ``NotebookAdapter`` bound to the run's project.
+
+    When set AND ``notebook_list`` / ``notebook_read`` appear in
+    ``allowed_tools``, the adapter builds two ``WebToolAdapter``
+    instances that wrap ``list_notebooks`` and ``read_notebook``
+    respectively. When ``None`` (global automations), those
+    tools are silently omitted.
+
+    Unlike ``knowledge_source``, this is NOT auto-attached — the
+    workflow author must explicitly wire ``notebook.list.tools``
+    and/or ``notebook.read.tools`` into ``agent.run.tools``.
+    That way a project with dozens of notebooks doesn't bloat
+    the agent's prompt unless the workflow actually needs them.
+    """
+    memory_source: Any | None = None
+    """Optional ``MemorySourcePort`` bound to the run's project.
+
+    When set AND ``memory_read`` appears in ``allowed_tools``,
+    the adapter builds a ``WebToolAdapter`` that wraps
+    ``retrieve``. Requires ``project_id`` to be non-empty.
+    Global automations have no memory scope, so the tool is
+    never attached for them.
+    """
+    project_context: Any | None = None
+    """Optional ``ProjectContextPort`` bound to the run's project.
+
+    When set AND ``tasks_list`` appears in ``allowed_tools``,
+    the adapter builds a ``WebToolAdapter`` that wraps
+    ``list_tasks``. Exposes the same ``status`` filter the
+    standalone ``tasks.list`` node supports.
+    """
     max_steps: int = 30
     temperature: float = 0.2
     timeout_seconds: float = 600.0

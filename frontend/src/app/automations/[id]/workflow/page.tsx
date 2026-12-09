@@ -31,10 +31,12 @@
  * `EditorContent`, which is where the hook is actually called.
  */
 
-import { Suspense, useCallback } from "react";
+import { Suspense, useCallback, useEffect } from "react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
+
+
 import {
   Activity,
   ArrowLeft,
@@ -47,6 +49,7 @@ import { Button } from "@/components/ui/button";
 import { graphApi, GraphApiError } from "@/features/automation/editor/api/client";
 import { editorKeys } from "@/features/automation/editor/api/query-keys";
 import { GraphWorkflowEditor } from "@/features/automation/editor/components/GraphWorkflowEditor";
+import { useEditorStore } from "@/features/automation/editor/store/editor-store";
 import { useFullscreen } from "@/features/automation/editor/hooks/use-fullscreen";
 import { useWatchRun } from "@/features/automation/editor/hooks/use-watch-run";
 
@@ -97,6 +100,24 @@ function EditorContent() {
     query.error && !isNotFound ? (query.error as Error) : null;
 
   const graph = query.data ?? null;
+
+  // The editor store is a Zustand singleton shared across automations.
+  // Without an explicit reset, navigating from one automation's
+  // workflow to another's leaves the previous nodes/edges in memory.
+  // Two failure modes result:
+  //
+  //   1. New automation has no workflow yet (404). `graph` stays
+  //      null forever, so `GraphWorkflowEditor` never calls
+  //      `setGraph` — the canvas displays the PREVIOUS automation's
+  //      workflow under the NEW automation's URL.
+  //
+  //   2. Slow load of the new graph. During the fetch window the
+  //      store still holds the previous automation's nodes, which
+  //      the canvas renders as if they belonged to the current one.
+  //
+
+
+  // We reset the store on every automationId change, before the new
 
   // Triggers (Telegram, schedule, webhook) live on the automation
   // entity, not inside the graph. Users coming from n8n/Zapier
@@ -187,6 +208,12 @@ function EditorContent() {
       {/* Editor fills the remaining height */}
       <div className="flex-1 min-h-0 overflow-hidden">
         <GraphWorkflowEditor
+          // Force a full remount when the automation changes. This
+          // resets any internal state in the editor component
+          // (`initialized` flags, autosave timers, viewport caches)
+          // that would otherwise survive a route change and cause
+          // cross-automation leakage.
+          key={automationId}
           automationId={automationId}
           graph={graph}
           loading={query.isLoading}

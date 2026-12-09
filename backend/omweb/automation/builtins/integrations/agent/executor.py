@@ -57,6 +57,40 @@ def _coerce_model_selection(
     )
 
 
+def _extract_string_list(
+    raw: Any, *, wrap_key: str
+) -> tuple[str, ...]:
+    """Extract a tuple of strings from a port or parameter value.
+
+    Handles three shapes produced in this codebase:
+      * Bare list ``["a", "b"]`` (a provider node's direct output).
+      * Dict ``{wrap_key: ["a", "b"]}`` (a provider node's
+        ``{"tools": [...]}`` output).
+      * Anything else — returns ``()``.
+
+    Non-string entries are filtered; empty strings are dropped;
+    duplicates are collapsed while preserving order.
+    """
+    items: list[Any] = []
+    if isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, dict):
+        candidate = raw.get(wrap_key)
+        if isinstance(candidate, list):
+            items = candidate
+    out: list[str] = []
+    seen: set[str] = set()
+    for it in items:
+        if not isinstance(it, str):
+            continue
+        v = it.strip()
+        if not v or v in seen:
+            continue
+        seen.add(v)
+        out.append(v)
+    return tuple(out)
+
+
 class AgentRunExecutor:
     """Invoke the PELDRUN agent runtime via ``AgentRunPort``."""
 
@@ -144,37 +178,75 @@ class AgentRunExecutor:
             )
         Path(workspace_root).mkdir(parents=True, exist_ok=True)
 
-        # 5. Tool allowlist.
-        raw_tools = params.get("allowed_tools") or []
+        # 5. Tool / Skill / MCP resolution.
+        #
+        # Priority for each input:
+        #   1. Upstream port value (``upstream_inputs[<port>]``).
+        #   2. Node parameter fallback.
+        #
+        # This makes the node composable: a ``tools.provider`` node
+        # (or a trigger payload) can supply the tool list, and the
+        # executor uses it directly. Only when no port is connected
+        # does the executor fall back to ``parameters.allowed_tools``.
+        upstream = getattr(context, "upstream_inputs", {}) or {}
+
+        # 5a. Tools.
+        tools_from_port = _extract_string_list(
+            upstream.get("tools"), wrap_key="tools"
+        )
+        if tools_from_port:
+            raw_tools_input: list[Any] = list(tools_from_port)
+        else:
+            raw_tools_input = list(params.get("allowed_tools") or [])
+
         allowed_tools: tuple[str, ...] = ()
-        if isinstance(raw_tools, (list, tuple)):
-            # "__all__" sentinel expands to every enabled tool
-            # (callers use it when they want full access).
-            normalized: list[str] = []
-            for t in raw_tools:
-                if not isinstance(t, str):
-                    continue
-                if t == "__all__":
-                    try:
-                        from omweb.tools.registry import (
-                            tool_registry as _reg,
-                        )
-                        for entry in _reg.list_tools():
-                            tid = entry.get("id")
-                            if (
-                                tid
-                                and entry.get("is_enabled", True)
-                                and entry.get("enabled", True)
-                                is not False
-                                and tid not in normalized
-                            ):
-                                normalized.append(tid)
-                    except Exception:
-                        pass
-                    continue
-                if t not in normalized:
-                    normalized.append(t)
-            allowed_tools = tuple(normalized)
+        normalized: list[str] = []
+        for t in raw_tools_input:
+            if not isinstance(t, str):
+                continue
+            if t == "__all__":
+                try:
+                    from omweb.tools.registry import (
+                        tool_registry as _reg,
+                    )
+                    for entry in _reg.list_tools():
+                        tid = entry.get("id")
+                        if (
+                            tid
+                            and entry.get("is_enabled", True)
+                            and entry.get("enabled", True)
+                            is not False
+                            and tid not in normalized
+                        ):
+                            normalized.append(tid)
+                except Exception:
+                    pass
+                continue
+            if t not in normalized:
+                normalized.append(t)
+        allowed_tools = tuple(normalized)
+
+        # 5b. Skills.
+        skills_from_port = _extract_string_list(
+            upstream.get("skills"), wrap_key="skills"
+        )
+        if skills_from_port:
+            skills: tuple[str, ...] = skills_from_port
+        else:
+            skills = _extract_string_list(
+                params.get("skills"), wrap_key="skills"
+            )
+
+        # 5c. MCP servers.
+        mcp_from_port = _extract_string_list(
+            upstream.get("mcp"), wrap_key="mcp_servers"
+        )
+        if mcp_from_port:
+            mcp_servers: tuple[str, ...] = mcp_from_port
+        else:
+            mcp_servers = _extract_string_list(
+                params.get("mcp_servers"), wrap_key="mcp_servers"
+            )
 
         # 6. Numeric params.
         try:
@@ -198,6 +270,34 @@ class AgentRunExecutor:
             project_rules = substitute(raw_project_rules, ctx)
 
         # 7. Build request.
+        # Phase 4b: pass the run's KnowledgeSearchPort (if any)
+        # so the adapter can expose a ``knowledge_search`` tool.
+        # ``None`` for global automations — the agent then has
+        # no knowledge tool and will say so if the user asks
+        # about project-specific facts.
+        _knowledge_source = getattr(
+            context.services, "knowledge_source", None
+        )
+        # Phase 4c: hand the adapter every project-scoped source
+        # it may need to build a tool. The adapter attaches each
+        # tool ONLY when the corresponding id appears in
+        # ``allowed_tools`` — so passing ``None`` or a real port
+        # here is harmless either way.
+        #
+        # The fields themselves are optional, so a composition
+        # root that never wires ``notebook_source`` (older
+        # deployments) produces a working run that simply cannot
+        # expose the notebook tools.
+        _notebook_source = getattr(
+            context.services, "notebook_source", None
+        )
+        _memory_source = getattr(
+            context.services, "memory_source", None
+        )
+        _project_context = getattr(
+            context.services, "project_context", None
+        )
+
         request = AgentRunRequest(
             run_id=context.run_id,
             prompt=prompt,
@@ -206,6 +306,12 @@ class AgentRunExecutor:
             project_id=getattr(context.services, "project_id", None),
             system_prompt=system_prompt,
             allowed_tools=allowed_tools,
+            skills=skills,
+            mcp_servers=mcp_servers,
+            knowledge_source=_knowledge_source,
+            notebook_source=_notebook_source,
+            memory_source=_memory_source,
+            project_context=_project_context,
             max_steps=max_steps,
             temperature=temperature,
             timeout_seconds=timeout_seconds,

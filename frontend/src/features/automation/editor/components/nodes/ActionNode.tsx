@@ -3,57 +3,54 @@
 "use client";
 
 /**
- * Generic action-style node — used by every integration that
- * produces a side-effect with dual success/error outputs:
+ * Generic node component for every non-specialised type in the
+ * catalog. It derives its entire appearance from the backend
+ * `NodeDefinition`:
  *
- *   http.request
- *   telegram.sendMessage
- *   email.send
- *   ai.task
+ *   * **Label**    — `definition.name` (e.g. "Run Agent").
+ *   * **Subtitle** — a type-specific summary (HTTP method + URL,
+ *                    Telegram chat id, AI prompt preview, tool
+ *                    count, …) with `definition.description` as a
+ *                    fallback for types without a dedicated case.
+ *   * **Inputs**   — one row per `definition.input_ports`. Each row
+ *                    renders a `<Handle type="target">` flush with
+ *                    the left border, followed by the port id.
+ *   * **Outputs**  — one row per `definition.output_ports` with the
+ *                    port id on the right and a
+ *                    `<Handle type="source">` flush with the right
+ *                    border.
  *
- * Handles
- * -------
- *   input   — data from upstream
- *   success — action completed (transport-level success)
- *   error   — action failed (connect to a recovery branch or End)
+ * Why the row-based layout
+ * ------------------------
+ * The previous version distributed handles with `top: 20%`,
+ * `top: 40%`, … on the outer node box. On a node whose body is only
+ * ~90px tall, four handles crowded the top edge while the
+ * "success"/"error" legend sat at the bottom — no handle aligned
+ * with its label. Worse, a user connecting an edge had no way to
+ * tell `tools` from `mcp`, so connections silently attached to the
+ * wrong port and the executor rejected the graph.
  *
- * Behaviour
- * ---------
- *   * Icon and label are chosen per `typeId` so the same component
- *     renders "HTTP Request", "Send Telegram Message", etc., without
- *     a dedicated component per integration.
- *   * A configuration summary is derived from `parameters` (method +
- *     URL for HTTP, chat_id for Telegram, recipient for Email, first
- *     words of the prompt for AI).
- *   * A small amber warning appears when the node needs a credential
- *     (`telegram.sendMessage`, `email.send`) but `credentialRefs` is
- *     empty. This is the single most common reason a workflow fails
- *     on execution — surfacing it at the node level prevents the
- *     user having to open the config panel to notice.
+ * Rendering each handle *inside* a dedicated flex row (with the
+ * port label as a sibling) makes the handle's vertical position
+ * exactly track its label. `left: -13px` / `right: -13px` cancels
+ * the row's horizontal padding so the handle still sits on the
+ * node's outer border — which is what React Flow uses to draw the
+ * connection line.
  */
 
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 
-import {
-  AlertTriangle,
-  Cog,
-  Globe,
-  Mail,
-  Send,
-  Sparkles,
-  type LucideIcon,
-} from "lucide-react";
+import { AlertTriangle } from "lucide-react";
 
+import { useNodeCatalog } from "../../hooks/use-node-catalog";
+import { getNodeIcon } from "../../registry/node-icons";
 import { NodeShell } from "./NodeShell";
 
-const TYPE_ICONS: Record<string, LucideIcon> = {
-  "http.request": Globe,
-  "telegram.sendMessage": Send,
-  "email.send": Mail,
-  "ai.task": Sparkles,
-};
-
-const TYPE_LABELS: Record<string, string> = {
+/**
+ * Legacy labels used only while the catalog has not yet loaded.
+ * Once `definition` is available its `name` takes precedence.
+ */
+const LEGACY_LABELS: Record<string, string> = {
   "http.request": "HTTP Request",
   "telegram.sendMessage": "Send Telegram Message",
   "email.send": "Send Email",
@@ -62,22 +59,38 @@ const TYPE_LABELS: Record<string, string> = {
 
 /**
  * Nodes whose execution requires a connection reference. If the
- * user saves without selecting one, the backend will reject the
- * graph at validation time (`missing_credentials`).
+ * user saves without selecting one, the backend rejects the graph
+ * at validation time with `missing_credentials`.
  */
 const REQUIRES_CREDENTIAL = new Set([
   "telegram.sendMessage",
   "email.send",
 ]);
 
+interface FallbackPort {
+  id: string;
+  description?: string;
+}
+
+const DEFAULT_INPUT_PORTS: FallbackPort[] = [{ id: "input" }];
+const DEFAULT_OUTPUT_PORTS: FallbackPort[] = [
+  { id: "success" },
+  { id: "error" },
+];
+
 function truncate(value: unknown, maxLen: number): string | null {
   if (typeof value !== "string" || value.length === 0) return null;
   return value.length > maxLen ? `${value.slice(0, maxLen)}…` : value;
 }
 
+function countList(value: unknown): number {
+  return Array.isArray(value) ? value.length : 0;
+}
+
 function buildSubtitle(
   typeId: string,
   parameters: Record<string, unknown>,
+  fallbackDescription: string | undefined,
 ): string {
   switch (typeId) {
     case "http.request": {
@@ -86,8 +99,7 @@ function buildSubtitle(
       return url ? `${method} ${url}` : `${method} · URL not set`;
     }
     case "telegram.sendMessage": {
-      const chat = parameters.chat_id;
-      const chatStr = truncate(chat, 24);
+      const chatStr = truncate(parameters.chat_id, 24);
       return chatStr ? `to ${chatStr}` : "No chat configured";
     }
     case "email.send": {
@@ -95,10 +107,6 @@ function buildSubtitle(
       return to ? `to ${to}` : "No recipient";
     }
     case "ai.task": {
-      // `ai.task` stores its instructions under `user_prompt` and
-      // `system_prompt` — not the generic `prompt` key used by other
-      // nodes. Prefer `user_prompt` (the one that changes per run),
-      // fall back to `system_prompt` if only that was set.
       const prompt =
         parameters.user_prompt ??
         parameters.prompt ??
@@ -108,12 +116,46 @@ function buildSubtitle(
       const promptStr = truncate(prompt, 40);
       return promptStr ? `"${promptStr}"` : "No prompt configured";
     }
+    case "agent.run": {
+      const promptStr = truncate(parameters.prompt, 40);
+      if (promptStr) return `"${promptStr}"`;
+      if (fallbackDescription) {
+        return truncate(fallbackDescription, 55) ?? "No prompt configured";
+      }
+      return "No prompt configured";
+    }
+    case "web.search": {
+      const queryStr = truncate(parameters.query, 40);
+      return queryStr ? `"${queryStr}"` : "No query configured";
+    }
+    case "tools.provider": {
+      const count = countList(parameters.tool_ids);
+      return count > 0
+        ? `${count} tool${count === 1 ? "" : "s"} selected`
+        : "No tools selected";
+    }
+    case "skills.provider": {
+      const count = countList(parameters.skill_ids);
+      return count > 0
+        ? `${count} skill${count === 1 ? "" : "s"} selected`
+        : "No skills selected";
+    }
+    case "mcp.provider": {
+      const count = countList(parameters.server_ids);
+      return count > 0
+        ? `${count} server${count === 1 ? "" : "s"} selected`
+        : "No servers selected";
+    }
     default:
-      return "Runs an external action";
+      if (fallbackDescription) {
+        return truncate(fallbackDescription, 60) ?? "Action";
+      }
+      return "Action";
   }
 }
 
 export function ActionNode({ data, selected }: NodeProps) {
+  const { getNode } = useNodeCatalog();
   const dataObj = data as {
     typeId?: unknown;
     parameters?: Record<string, unknown>;
@@ -126,9 +168,34 @@ export function ActionNode({ data, selected }: NodeProps) {
   const parameters = dataObj.parameters ?? {};
   const credentialRefs = dataObj.credentialRefs ?? {};
 
-  const Icon = TYPE_ICONS[typeId] ?? Cog;
-  const label = TYPE_LABELS[typeId] ?? (typeId || "Action");
-  const subtitle = buildSubtitle(typeId, parameters);
+  const definition = typeId ? getNode(typeId) : null;
+
+  const Icon = getNodeIcon(typeId);
+  const label =
+    definition?.name ?? LEGACY_LABELS[typeId] ?? (typeId || "Action");
+  const subtitle = buildSubtitle(
+    typeId,
+    parameters,
+    definition?.description,
+  );
+
+  // Capability providers (web.search, knowledge.search,
+  // notebook.*, tasks.list, memory.read) expose a single `tools`
+  // output and no meaningful input. The backend still declares
+  // a placeholder `input` port to satisfy a construction-time
+  // invariant; we drop it here so the node renders as a pure
+  // source.
+  const isCapabilityProvider =
+    definition?.ui_schema?.capability_provider === true;
+
+  const inputPorts: FallbackPort[] = isCapabilityProvider
+    ? []
+    : definition
+      ? (definition.input_ports ?? [])
+      : DEFAULT_INPUT_PORTS;
+  const outputPorts: FallbackPort[] = definition
+    ? (definition.output_ports ?? [])
+    : DEFAULT_OUTPUT_PORTS;
 
   const needsCredential = REQUIRES_CREDENTIAL.has(typeId);
   const hasCredential = Object.keys(credentialRefs).length > 0;
@@ -136,7 +203,6 @@ export function ActionNode({ data, selected }: NodeProps) {
 
   return (
     <>
-      <Handle type="target" position={Position.Left} id="input" />
       <NodeShell
         icon={Icon}
         label={label}
@@ -150,23 +216,74 @@ export function ActionNode({ data, selected }: NodeProps) {
             <span>No connection selected</span>
           </div>
         )}
-        <div className="flex items-center justify-between px-3 pb-2 text-[10px] uppercase tracking-wide text-muted-foreground">
-          <span>Success</span>
-          <span>Error</span>
+
+        {/* Port section — every handle sits inside its own row so
+            that it is vertically locked to its label. The negative
+            offsets cancel the row padding (px-3 = 12px) and push the
+            handle one pixel further to reach the border ring. */}
+        {(inputPorts.length > 0 || outputPorts.length > 0) && (
+        <div className="flex justify-between gap-3 px-3 pb-2 pt-1 border-t border-border/60">
+          {/* Inputs — skip the whole column when the node has no
+              input ports (e.g. capability declarations). */}
+          {inputPorts.length > 0 && (
+          <div className="flex flex-col gap-1.5 flex-1 min-w-0">
+            {inputPorts.map((port) => (
+              <div
+                key={`in-${port.id}`}
+                className="relative flex items-center h-5"
+              >
+                <Handle
+                  type="target"
+                  position={Position.Left}
+                  id={port.id}
+                  style={{
+                    left: "-13px",
+                    top: "50%",
+                    transform: "translateY(-50%)",
+                  }}
+                  title={port.description || port.id}
+                />
+                <span
+                  className="text-[10px] uppercase tracking-wide text-muted-foreground truncate"
+                  title={port.description || port.id}
+                >
+                  {port.id}
+                </span>
+              </div>
+            ))}
+          </div>
+          )}
+
+          {/* Outputs */}
+          <div className="flex flex-col gap-1.5 flex-1 min-w-0 items-end">
+            {outputPorts.map((port) => (
+              <div
+                key={`out-${port.id}`}
+                className="relative flex items-center justify-end h-5 w-full"
+              >
+                <span
+                  className="text-[10px] uppercase tracking-wide text-muted-foreground truncate"
+                  title={port.description || port.id}
+                >
+                  {port.id}
+                </span>
+                <Handle
+                  type="source"
+                  position={Position.Right}
+                  id={port.id}
+                  style={{
+                    right: "-13px",
+                    top: "50%",
+                    transform: "translateY(-50%)",
+                  }}
+                  title={port.description || port.id}
+                />
+              </div>
+            ))}
+          </div>
         </div>
+        )}
       </NodeShell>
-      <Handle
-        type="source"
-        position={Position.Right}
-        id="success"
-        style={{ top: "55%" }}
-      />
-      <Handle
-        type="source"
-        position={Position.Right}
-        id="error"
-        style={{ top: "80%" }}
-      />
     </>
   );
 }

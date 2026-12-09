@@ -31,6 +31,10 @@ import {
   FolderKanban,
   ArrowLeft,
   Loader2,
+  Play,
+  Square,
+  Beaker,
+  Trash2,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -43,6 +47,10 @@ import {
   useConnectorPackages,
   useCreateConnection,
   useSetConnectionSecret,
+  useStartConnection,
+  useStopConnection,
+  useTestConnection,
+  useDeleteConnection,
 } from "@/features/automation/api/hooks";
 import { useProjectOptions } from "@/features/automation/lib/use-project-options";
 import { ConnectionForm } from "@/features/automation/components/ConnectionForm";
@@ -71,6 +79,10 @@ export default function ConnectionsPage() {
     useConnectorPackage(packageId || undefined);
   const createMutation = useCreateConnection();
   const setSecretMutation = useSetConnectionSecret();
+  const startMutation = useStartConnection();
+  const stopMutation = useStopConnection();
+  const testMutation = useTestConnection();
+  const deleteMutation = useDeleteConnection();
   const projects = useProjectOptions();
 
   const connections = data?.items ?? [];
@@ -138,6 +150,93 @@ export default function ConnectionsPage() {
     } finally {
       setCreating(false);
     }
+  };
+
+  const handleCardStart = (
+    id: string,
+    e: React.MouseEvent,
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    startMutation.mutate(id, {
+      onSuccess: () =>
+        showToast.success("Connection started"),
+      onError: (err) =>
+        showToast.error(
+          "Failed to start",
+          err instanceof Error ? err.message : "Unknown error",
+        ),
+    });
+  };
+
+  const handleCardStop = (
+    id: string,
+    e: React.MouseEvent,
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    stopMutation.mutate(id, {
+      onSuccess: () =>
+        showToast.success("Connection stopped"),
+      onError: (err) =>
+        showToast.error(
+          "Failed to stop",
+          err instanceof Error ? err.message : "Unknown error",
+        ),
+    });
+  };
+
+  const handleCardTest = (
+    id: string,
+    e: React.MouseEvent,
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    testMutation.mutate(
+      { id },
+      {
+        onSuccess: (r) =>
+          r.ok
+            ? showToast.success("Connection OK")
+            : showToast.error(
+                "Connection failed",
+                r.error_message ?? "Unknown error",
+              ),
+        onError: (err) =>
+          showToast.error(
+            "Test failed",
+            err instanceof Error ? err.message : "Unknown error",
+          ),
+      },
+    );
+  };
+
+  const handleCardDelete = (
+    id: string,
+    revision: number,
+    e: React.MouseEvent,
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (
+      !window.confirm(
+        "Delete this connection? This will stop the connector and remove it from the list. This cannot be undone."
+      )
+    ) {
+      return;
+    }
+    deleteMutation.mutate(
+      { id, expectedRevision: revision },
+      {
+        onSuccess: () =>
+          showToast.success("Connection deleted"),
+        onError: (err) =>
+          showToast.error(
+            "Failed to delete",
+            err instanceof Error ? err.message : "Unknown error",
+          ),
+      },
+    );
   };
 
   const packageSummary = useMemo(() => {
@@ -312,6 +411,7 @@ export default function ConnectionsPage() {
             <ConnectionForm
               key={`${packageId}-form`}
               manifest={selectedPackage?.manifest}
+              packageKey={selectedPackage?.package_key}
               submitting={creating}
               submitLabel="Create connection"
               onSubmit={handleCreate}
@@ -388,52 +488,127 @@ export default function ConnectionsPage() {
 
       {!isLoading && !error && connections.length > 0 && (
         <div className="space-y-2">
-          {connections.map((c) => (
-            <Link
-              key={c.connection_id}
-              href={`/automations/connections/${c.connection_id}`}
-              className="block border border-border rounded-lg p-3 bg-card hover:border-rb/40 transition-colors"
-            >
-              <div className="flex items-center gap-3">
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-2 mb-1 flex-wrap">
-                    <span className="font-semibold text-sm">{c.name}</span>
-                    <Badge
-                      variant={c.status === "active" ? "success" : "neutral"}
-                    >
-                      {c.status}
-                    </Badge>
-                    <Badge
-                      variant={
-                        c.health === "healthy"
-                          ? "success"
-                          : c.health === "degraded"
-                            ? "warning"
-                            : "neutral"
+          {connections.map((c) => {
+            const isRunning =
+              (c as unknown as { is_running?: boolean })
+                .is_running === true;
+            const isActive = c.status === "active";
+            return (
+              <div
+                key={c.connection_id}
+                className="border border-border rounded-lg bg-card hover:border-rb/40 transition-colors"
+              >
+                <Link
+                  href={`/automations/connections/${c.connection_id}`}
+                  className="block p-3"
+                >
+                  <div className="flex items-center gap-3">
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center gap-2 mb-1 flex-wrap">
+                        <span className="font-semibold text-sm">
+                          {c.name}
+                        </span>
+                        {isRunning ? (
+                          <Badge variant="success">Running</Badge>
+                        ) : isActive ? (
+                          <Badge variant="warning">Stopped</Badge>
+                        ) : (
+                          <Badge variant="neutral">Disabled</Badge>
+                        )}
+                        <Badge
+                          variant={
+                            c.health === "healthy"
+                              ? "success"
+                              : c.health === "degraded"
+                                ? "warning"
+                                : "neutral"
+                          }
+                        >
+                          {c.health}
+                        </Badge>
+                        <span className="text-xs text-muted-foreground flex items-center gap-1">
+                          {c.scope_type === "project" ? (
+                            <FolderKanban size={10} />
+                          ) : (
+                            <Globe size={10} />
+                          )}
+                          {c.scope_type}
+                        </span>
+                      </div>
+                      <div className="text-xs text-muted-foreground font-mono">
+                        id: {c.connection_id.slice(0, 12)}…
+                      </div>
+                    </div>
+                  </div>
+                </Link>
+
+                {/* Card-level controls — live OUTSIDE the Link so
+                    clicks don't navigate. Buttons use
+                    stopPropagation as a belt-and-braces guard. */}
+                <div className="flex items-center gap-1 px-3 pb-2">
+                  {isRunning ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={(e) =>
+                        handleCardStop(c.connection_id, e)
                       }
+                      disabled={stopMutation.isPending}
+                      className="gap-1.5"
                     >
-                      {c.health}
-                    </Badge>
-                    <span className="text-xs text-muted-foreground flex items-center gap-1">
-                      {c.scope_type === "project" ? (
-                        <FolderKanban size={10} />
-                      ) : (
-                        <Globe size={10} />
-                      )}
-                      {c.scope_type}
-                    </span>
-                  </div>
-                  <div className="text-xs text-muted-foreground font-mono">
-                    id: {c.connection_id.slice(0, 12)}…
-                  </div>
+                      <Square size={11} /> Stop
+                    </Button>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={(e) =>
+                        handleCardStart(c.connection_id, e)
+                      }
+                      disabled={
+                        !isActive || startMutation.isPending
+                      }
+                      title={
+                        !isActive
+                          ? "Enable this connection first"
+                          : "Start the connector process"
+                      }
+                      className="gap-1.5"
+                    >
+                      <Play size={11} /> Start
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={(e) =>
+                      handleCardTest(c.connection_id, e)
+                    }
+                    disabled={testMutation.isPending}
+                    className="gap-1.5"
+                  >
+                    <Beaker size={11} /> Test
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={(e) =>
+                      handleCardDelete(
+                        c.connection_id,
+                        c.revision,
+                        e,
+                      )
+                    }
+                    disabled={deleteMutation.isPending}
+                    className="gap-1.5 ml-auto text-muted-foreground hover:text-destructive hover:bg-destructive/10"
+                    title="Delete this connection"
+                  >
+                    <Trash2 size={11} /> Delete
+                  </Button>
                 </div>
-                <ChevronRight
-                  size={14}
-                  className="text-muted-foreground shrink-0"
-                />
               </div>
-            </Link>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>

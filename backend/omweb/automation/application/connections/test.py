@@ -54,12 +54,21 @@ def _infer_channel_kind(package_key: str) -> str | None:
     detail of this use case, not part of the API surface. When
     Phase 12 adds a ``channel_kind`` column to ``connections``,
     this function stays as the fallback for legacy rows.
+
+    The list of recognized keys must stay in sync with
+    ``_resolve_channel`` in ``omweb/main.py``. Adding a new
+    channel that has its own ``ChannelPort`` requires updating
+    both places -- otherwise ``test_connection`` fails with
+    "cannot infer channel_kind" for every connection backed by
+    the new package.
     """
     pk = package_key.lower()
     if "telegram" in pk:
         return "telegram"
     if "email" in pk or "imap" in pk or "smtp" in pk:
         return "email"
+    if "max" in pk:
+        return "max"
     return None
 
 

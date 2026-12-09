@@ -79,6 +79,26 @@ class ExecutionContext:
     credentials: dict[str, Any] = field(default_factory=dict)
     now_iso: str = ""
     services: Any | None = None
+    upstream_inputs: dict[str, Any] = field(default_factory=dict)
+    """Values that flowed into this node's input ports.
+
+    Keyed by ``target_handle`` (the port id on THIS node). For
+    every incoming edge that was ACTIVATED in this run, the
+    source node's ``output`` is placed under the edge's target
+    handle.
+
+    Example: if ``tools_provider`` (output ``{"tools": [...]}``)
+    is wired to ``agent.run``'s ``tools`` input port, then
+    ``upstream_inputs["tools"] == {"tools": [...]}``.
+
+    Populated by ``GraphExecutor._execute_node`` from
+    ``graph.incoming``. Absent for edges that were NOT activated
+    (branch not taken) or whose source node failed.
+
+    Executors that consume port-based inputs (``agent.run``,
+    ``tool.run``, etc.) read this dict FIRST; they fall back to
+    ``node.parameters`` when the port has no incoming edge.
+    """
     """Optional ``ExecutionServices`` instance. Typed as ``Any`` to
     avoid a circular import (ports.execution_services imports the
     PolicyBrokerPort, DeliveryPort, and ModelGateway protocols,

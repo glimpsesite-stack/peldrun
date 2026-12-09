@@ -183,6 +183,7 @@ export function ModelSelectorField({
             providerId={current.provider_id ?? ""}
             modelId={current.model_id ?? ""}
             onChange={handlePickerChange}
+            compact
           />
 
           {hasSelection && (

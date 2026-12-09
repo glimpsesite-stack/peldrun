@@ -38,6 +38,41 @@ AGENT_RUN_DEFINITION = NodeDefinition(
                 "substitution in prompt and system_prompt."
             ),
         ),
+        input_port(
+            "tools",
+            data_type=DataType.JSON,
+            required=False,
+            multiple=True,  # Allow connecting multiple tool nodes
+            description=(
+                "Tool IDs to expose to the agent. Expects a list "
+                "of strings OR a dict with key ``tools``. "
+                "Overrides ``parameters.allowed_tools`` when "
+                "present."
+            ),
+        ),
+        input_port(
+            "skills",
+            data_type=DataType.JSON,
+            required=False,
+            multiple=True,  # Allow connecting multiple skill nodes
+            description=(
+                "Skill IDs to inject into the system prompt. "
+                "Expects a list of strings OR a dict with key "
+                "``skills``. Overrides ``parameters.skills`` when "
+                "present."
+            ),
+        ),
+        input_port(
+            "mcp",
+            data_type=DataType.JSON,
+            required=False,
+            multiple=True,  # Allow connecting multiple MCP nodes
+            description=(
+                "MCP server IDs to expose. Expects a list of "
+                "strings OR a dict with key ``mcp_servers``. "
+                "Overrides ``parameters.mcp_servers`` when present."
+            ),
+        ),
     ),
     output_ports=(
         output_port(
@@ -92,7 +127,30 @@ AGENT_RUN_DEFINITION = NodeDefinition(
                 "description": (
                     "Tool ids the agent may use. Empty means "
                     "terminate + file_saver only. Use "
-                    "['__all__'] to expose every enabled tool."
+                    "['__all__'] to expose every enabled tool. "
+                    "Overridden by the ``tools`` input port when "
+                    "connected."
+                ),
+            },
+            "skills": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "Skill ids to inject into the system prompt "
+                    "(loaded as ``[SKILL INSTRUCTIONS]`` block). "
+                    "Overridden by the ``skills`` input port when "
+                    "connected."
+                ),
+            },
+            "mcp_servers": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "MCP server ids whose tools should be exposed "
+                    "to the agent. Discovered tools are added to "
+                    "the tool list under ``mcp__<server>__<tool>``. "
+                    "Overridden by the ``mcp`` input port when "
+                    "connected."
                 ),
             },
             "max_steps": {
@@ -185,6 +243,44 @@ AGENT_RUN_DEFINITION = NodeDefinition(
                 "type": "array",
                 "label": "Allowed tools",
                 "required": False,
+                "placeholder": "web_search",
+                "overridden_by_port": "tools",
+                "description": (
+                    "Runtime tool ids the agent may call (e.g. "
+                    "``web_search``). Prefer wiring a Tools Provider "
+                    "node to the ``tools`` port for guided "
+                    "selection. Overridden by that port when "
+                    "connected."
+                ),
+            },
+            {
+                "name": "skills",
+                "type": "array",
+                "label": "Skills",
+                "required": False,
+                "placeholder": "skill_id",
+                "overridden_by_port": "skills",
+                "description": (
+                    "Skill ids injected into the system prompt. "
+                    "Prefer wiring a Skills Provider node to the "
+                    "``skills`` port for guided selection. "
+                    "Overridden by that port when connected."
+                ),
+            },
+            {
+                "name": "mcp_servers",
+                "type": "array",
+                "label": "MCP servers",
+                "required": False,
+                "placeholder": "server_id",
+                "overridden_by_port": "mcp",
+                "description": (
+                    "MCP server ids whose tools are proxied to "
+                    "the agent under ``mcp__<server>__<tool>``. "
+                    "Prefer wiring an MCP Provider node to the "
+                    "``mcp`` port for guided selection. Overridden "
+                    "by that port when connected."
+                ),
             },
             {
                 "name": "max_steps",
@@ -192,6 +288,46 @@ AGENT_RUN_DEFINITION = NodeDefinition(
                 "label": "Max steps",
                 "required": False,
                 "placeholder": "30",
+            },
+            {
+                "name": "temperature",
+                "type": "number",
+                "label": "Temperature",
+                "required": False,
+                "placeholder": "0.2",
+                "group": "advanced",
+            },
+            {
+                "name": "timeout_seconds",
+                "type": "number",
+                "label": "Timeout (seconds)",
+                "required": False,
+                "placeholder": "600",
+                "group": "advanced",
+            },
+            {
+                "name": "workspace_root",
+                "type": "file_selector",
+                "label": "Workspace root (optional)",
+                "required": False,
+                "group": "advanced",
+                "description": (
+                    "Absolute path where the agent reads/writes. "
+                    "Defaults to a per-run directory under "
+                    "storage/automation_workspaces/{run_id}."
+                ),
+            },
+            {
+                "name": "project_rules",
+                "type": "textarea",
+                "label": "Project rules (optional)",
+                "required": False,
+                "group": "advanced",
+                "description": (
+                    "Free-form rules injected as a separate prompt "
+                    "block (e.g. from "
+                    "project_context.get_instructions)."
+                ),
             },
         ],
     },
@@ -204,7 +340,11 @@ AGENT_RUN_DEFINITION = NodeDefinition(
     ),
     supports_retry=True,
     supports_timeout=True,
-    requires_credentials=True,
+    # No connection slot is declared in ``credential_refs`` and no
+    # entry exists in the frontend ``CREDENTIAL_SLOTS`` map. Setting
+    # this flag to True would make the node permanently
+    # unsatisfiable at validation time.
+    requires_credentials=False,
     credential_refs=(),
     allowed_providers=None,
 )

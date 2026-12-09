@@ -65,12 +65,21 @@ class ConnectorPoller:
         worker_id: str = "connector-poller",
         poll_interval_seconds: float = 5.0,
         max_messages_per_poll: int = 100,
+        supervisor: Any | None = None,
+        automation_data_dir: Any | None = None,
     ) -> None:
         self._db = db_config
         self._runtime = runtime
         self._worker_id = worker_id
         self._interval = poll_interval_seconds
         self._max_messages = max_messages_per_poll
+        # Autostart dependencies. When both are provided, the
+        # poller restarts every active + auto_start connection
+        # BEFORE entering the polling loop. When either is None
+        # (older wiring), autostart is skipped and the poller
+        # behaves exactly as before — no breakage.
+        self._supervisor = supervisor
+        self._automation_data_dir = automation_data_dir
 
     # ------------------------------------------------------------------
     # Main loop
@@ -91,6 +100,25 @@ class ConnectorPoller:
                 "interval_seconds": self._interval,
             },
         )
+
+        # Restart every active + auto_start connection BEFORE the
+        # polling loop begins. Without this, a server restart
+        # silently kills every running connector — the user has to
+        # click Start on each one after every deploy. This step
+        # restores the state the user last expressed by clicking
+        # Start (auto_start=True) and skips anything they
+        # explicitly stopped (auto_start=False).
+        if (
+            self._supervisor is not None
+            and self._automation_data_dir is not None
+        ):
+            try:
+                await self._autostart_connections()
+            except Exception:
+                logger.exception(
+                    "connector_poller.autostart_unexpected_error"
+                )
+
         while not stop_event.is_set():
             try:
                 await self._poll_once()
@@ -118,6 +146,112 @@ class ConnectorPoller:
                 raise
 
         logger.info("connector_poller.stopped")
+
+    # ------------------------------------------------------------------
+    # Autostart (server-boot recovery)
+    # ------------------------------------------------------------------
+
+    async def _autostart_connections(self) -> None:
+        """Restart every active + auto_start connection.
+
+        Called exactly once, at the start of ``run()``. Idempotent
+        per package: multiple connections backed by the same
+        package share ONE process, so we skip any package that is
+        already running.
+
+        Failures are logged per-connection. One bad connection
+        (e.g. missing secret) must not prevent the others from
+        starting.
+        """
+        from omweb.automation.adapters.secrets.os_keyring import (
+            build_default_secret_store,
+        )
+        from omweb.automation.application.connections.start import (
+            start_connection as start_connection_usecase,
+        )
+
+        started = 0
+        failed = 0
+        skipped = 0
+
+        async with self._db.session_factory() as sess:
+            repo = SqlConnectorRepository(sess)
+            connections = await repo.list_connections(
+                status="active"
+            )
+
+        for conn in connections:
+            if not getattr(conn, "auto_start", True):
+                skipped += 1
+                continue
+
+            try:
+                async with self._db.session_factory() as sess:
+                    repo = SqlConnectorRepository(sess)
+                    fresh = await repo.get_connection(
+                        conn.connection_id
+                    )
+                    if fresh is None:
+                        skipped += 1
+                        continue
+
+                    package = await repo.get_package(
+                        fresh.package_id
+                    )
+                    if package is None or package.status != "active":
+                        skipped += 1
+                        continue
+
+                    # Skip if the shared process is already
+                    # running (e.g. two connections with the
+                    # same package — only the first start
+                    # actually spawns the process).
+                    already_running = await self._runtime.is_running(
+                        package_key=package.package_key,
+                        version=package.version,
+                    )
+                    if already_running:
+                        skipped += 1
+                        continue
+
+                    store = build_default_secret_store(
+                        session=sess,
+                        data_dir=self._automation_data_dir,
+                    )
+                    await start_connection_usecase(
+                        session=sess,
+                        supervisor=self._supervisor,
+                        connection_id=fresh.connection_id,
+                        secret_store=store,
+                    )
+                    await sess.commit()
+                    started += 1
+                    logger.info(
+                        "connector_poller.autostart_started",
+                        extra={
+                            "connection_id": fresh.connection_id,
+                            "package_key": package.package_key,
+                        },
+                    )
+            except Exception as exc:
+                failed += 1
+                logger.warning(
+                    "connector_poller.autostart_failed",
+                    extra={
+                        "connection_id": conn.connection_id,
+                        "error": str(exc),
+                    },
+                )
+
+        logger.info(
+            "connector_poller.autostart_complete",
+            extra={
+                "started": started,
+                "failed": failed,
+                "skipped": skipped,
+                "total": len(connections),
+            },
+        )
 
     # ------------------------------------------------------------------
     # One polling pass

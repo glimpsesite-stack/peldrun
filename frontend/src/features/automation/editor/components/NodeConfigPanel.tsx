@@ -24,6 +24,7 @@ import {
 
 import { useMemo, useState } from "react";
 
+import { useEffect, useRef } from "react";
 import { useNodeCatalog } from "../hooks/use-node-catalog";
 import { validateExpression } from "../lib/expression-parser";
 import { resolveFormFields } from "../lib/node-form-schema";
@@ -33,8 +34,15 @@ import type {
   UISchemaField,
   UISchemaSelectOption,
 } from "../types";
+import { useConnectedTargetPorts } from "../hooks/use-connected-ports";
+import { CollapsibleSection } from "./forms/CollapsibleSection";
 import { CredentialSection } from "./forms/CredentialSection";
+import { ModelSelectorField } from "./forms/ModelSelectorField";
 import { TemplatedInput } from "./forms/TemplatedInput";
+import {
+  ToolsSelectorWidget,
+  type ArraySource,
+} from "./forms/ToolsSelectorWidget";
 
 export function NodeConfigPanel() {
   const selectedNodeId = useEditorStore((s) => s.selectedNodeId);
@@ -108,6 +116,17 @@ function NodeForm({ nodeId, definition }: NodeFormProps) {
   const updateNodeData = useEditorStore((s) => s.updateNodeData);
 
   const fields = useMemo(() => resolveFormFields(definition), [definition]);
+  const connectedPorts = useConnectedTargetPorts(nodeId);
+
+  const { primaryFields, advancedFields } = useMemo(() => {
+    const primary: typeof fields = [];
+    const advanced: typeof fields = [];
+    for (const f of fields) {
+      if (f.group === "advanced") advanced.push(f);
+      else primary.push(f);
+    }
+    return { primaryFields: primary, advancedFields: advanced };
+  }, [fields]);
 
   const parameters =
     (node?.data as { parameters?: Record<string, unknown> })?.parameters ?? {};
@@ -117,6 +136,16 @@ function NodeForm({ nodeId, definition }: NodeFormProps) {
 
   return (
     <div className="h-full flex flex-col min-h-0">
+      {/* Auto-populates `allowed_tools` / `skills` / `mcp_servers`
+          from nodes wired into the corresponding ports. This makes
+          the visual connection meaningful: what the user connects
+          is what the agent can call at run time. */}
+      <ConnectedNodesSync
+        nodeId={nodeId}
+        updateNodeParameter={(key, value) =>
+          updateNodeParameter(nodeId, key, value)
+        }
+      />
       <div className="shrink-0 mb-3">
         <div className="font-semibold text-foreground text-sm flex items-center gap-1.5">
           <Sliders size={13} />
@@ -170,28 +199,244 @@ function NodeForm({ nodeId, definition }: NodeFormProps) {
             This node has no configurable parameters.
           </div>
         ) : (
-          fields.map((field) => (
-            <FieldRow
-              key={field.name}
-              field={field}
-              nodeId={nodeId}
-              value={parameters[field.name]}
-              credentialValue={credentialRefs[field.name]}
-              onParameterChange={(v) =>
-                updateNodeParameter(nodeId, field.name, v)
-              }
-              onCredentialChange={(v) =>
-                updateNodeData(nodeId, {
-                  credentialRefs: { ...credentialRefs, [field.name]: v },
-                })
-              }
-            />
-          ))
+          <>
+            {primaryFields.map((field) => (
+              <FieldRow
+                key={field.name}
+                field={field}
+                nodeId={nodeId}
+                value={parameters[field.name]}
+                credentialValue={credentialRefs[field.name]}
+                isOverriddenByPort={Boolean(
+                  field.overridden_by_port &&
+                    connectedPorts.has(field.overridden_by_port),
+                )}
+                onParameterChange={(v) =>
+                  updateNodeParameter(nodeId, field.name, v)
+                }
+                onCredentialChange={(v) =>
+                  updateNodeData(nodeId, {
+                    credentialRefs: {
+                      ...credentialRefs,
+                      [field.name]: v,
+                    },
+                  })
+                }
+              />
+            ))}
+            {advancedFields.length > 0 && (
+              <CollapsibleSection
+                title="Advanced"
+                count={advancedFields.length}
+              >
+                {advancedFields.map((field) => (
+                  <FieldRow
+                    key={field.name}
+                    field={field}
+                    nodeId={nodeId}
+                    value={parameters[field.name]}
+                    credentialValue={credentialRefs[field.name]}
+                    isOverriddenByPort={Boolean(
+                      field.overridden_by_port &&
+                        connectedPorts.has(field.overridden_by_port),
+                    )}
+                    onParameterChange={(v) =>
+                      updateNodeParameter(nodeId, field.name, v)
+                    }
+                    onCredentialChange={(v) =>
+                      updateNodeData(nodeId, {
+                        credentialRefs: {
+                          ...credentialRefs,
+                          [field.name]: v,
+                        },
+                      })
+                    }
+                  />
+                ))}
+              </CollapsibleSection>
+            )}
+          </>
         )}
       </div>
     </div>
   );
 }
+
+// ---------------------------------------------------------------------------
+// Connected-nodes auto-sync
+// ---------------------------------------------------------------------------
+
+/**
+ * Bridges the visual graph connections to the underlying parameters.
+ *
+ * When the user connects a tool node (e.g. `web.search`) to the
+ * `tools` port of an `agent.run` node, this component reads the
+ * source node's runtime tool id and appends it to
+ * `parameters.allowed_tools`. The same applies for `skills` and
+ * `mcp_servers`.
+ *
+ * Design constraints:
+ *   * **Add-only.** Removing a connection does NOT remove the tool
+ *     id from the parameter — the user can remove it explicitly via
+ *     the picker. This prevents a race where a manually-added tool
+ *     that happens to match a disconnected node's id would be
+ *     silently removed.
+ *   * **Effect deps are `[edges, nodes]`.** Parameter edits do not
+ *     re-trigger the effect, so the user can freely empty the list
+ *     without the sync re-adding everything on the next keystroke.
+ *     If the user disconnects and reconnects the edge, the effect
+ *     fires again and re-adds — which matches the intent (granting
+ *     access is explicit).
+ *   * **Provider-aware.** `tools.provider` / `skills.provider` /
+ *     `mcp.provider` expose a list under `tool_ids` / `skill_ids` /
+ *     `server_ids`; regular tool nodes (like `web.search`) use their
+ *     `ui_schema.tool_id` (or a `type_id → snake_case` fallback).
+ *   * **Restricted to `agent.run`.** No other node in the catalog
+ *     declares `allowed_tools` / `skills` / `mcp_servers`, so
+ *     running the sync elsewhere would pollute unused parameters.
+ */
+function ConnectedNodesSync({
+  nodeId,
+  updateNodeParameter,
+}: {
+  nodeId: string;
+  updateNodeParameter: (key: string, value: unknown) => void;
+}) {
+  const edges = useEditorStore((s) => s.edges);
+  const nodes = useEditorStore((s) => s.nodes);
+  const currentNode = useEditorStore(
+    (s) => s.nodes.find((n) => n.id === nodeId) ?? null,
+  );
+  const { getNode } = useNodeCatalog();
+
+  // Read parameters from the live node reference inside the effect
+  // body — not from a captured closure — so the effect sees the
+  // latest value without needing `parameters` in its dependency
+  // array (which would fire on every keystroke and re-run the sync
+  // needlessly).
+  const parametersRef = useRef<Record<string, unknown>>({});
+  parametersRef.current =
+    (currentNode?.data as { parameters?: Record<string, unknown> })
+      ?.parameters ?? {};
+
+  useEffect(() => {
+    if (!currentNode) return;
+
+    const typeId =
+      ((currentNode.data as { typeId?: string }).typeId ??
+        currentNode.type) ||
+      "";
+    if (typeId !== "agent.run") return;
+
+    const incomingEdges = edges.filter((e) => e.target === nodeId);
+    if (incomingEdges.length === 0) return;
+
+    // Port → parameter name mapping. Kept in one place so adding a
+    // fourth "grant" port later is a single-line edit.
+    const portToParam: Record<string, string> = {
+      tools: "allowed_tools",
+      skills: "skills",
+      mcp: "mcp_servers",
+    };
+
+    for (const [port, paramName] of Object.entries(portToParam)) {
+      const portEdges = incomingEdges.filter(
+        (e) => e.targetHandle === port,
+      );
+      if (portEdges.length === 0) continue;
+
+      const connectedIds = new Set<string>();
+
+      for (const edge of portEdges) {
+        const source = nodes.find((n) => n.id === edge.source);
+        if (!source) continue;
+
+        const srcTypeId =
+          ((source.data as { typeId?: string }).typeId ??
+            source.type) ||
+          "";
+        if (!srcTypeId) continue;
+
+        // Provider nodes: read their configured ID lists.
+        if (srcTypeId === "tools.provider" && port === "tools") {
+          const ids = (source.data as {
+            parameters?: { tool_ids?: unknown };
+          }).parameters?.tool_ids;
+          if (Array.isArray(ids)) {
+            for (const id of ids) {
+              if (typeof id === "string" && id.length > 0) {
+                connectedIds.add(id);
+              }
+            }
+          }
+          continue;
+        }
+        if (srcTypeId === "skills.provider" && port === "skills") {
+          const ids = (source.data as {
+            parameters?: { skill_ids?: unknown };
+          }).parameters?.skill_ids;
+          if (Array.isArray(ids)) {
+            for (const id of ids) {
+              if (typeof id === "string" && id.length > 0) {
+                connectedIds.add(id);
+              }
+            }
+          }
+          continue;
+        }
+        if (srcTypeId === "mcp.provider" && port === "mcp") {
+          const ids = (source.data as {
+            parameters?: { server_ids?: unknown };
+          }).parameters?.server_ids;
+          if (Array.isArray(ids)) {
+            for (const id of ids) {
+              if (typeof id === "string" && id.length > 0) {
+                connectedIds.add(id);
+              }
+            }
+          }
+          continue;
+        }
+
+        // Regular tool / skill / mcp nodes: use the explicit
+        // `tool_id` from `ui_schema` when present, else derive it
+        // from `type_id` by converting dots to underscores
+        // (`web.search` → `web_search`). The derivation matches the
+        // `tool_registry` id convention used by the backend.
+        const def = getNode(srcTypeId);
+        const uiSchema = def?.ui_schema as
+          | { tool_id?: unknown }
+          | undefined;
+        const explicit = uiSchema?.tool_id;
+        const derived =
+          typeof explicit === "string" && explicit.length > 0
+            ? explicit
+            : srcTypeId.replace(/\./g, "_");
+
+        connectedIds.add(derived);
+      }
+
+      if (connectedIds.size === 0) continue;
+
+      const current =
+        (parametersRef.current[paramName] as string[] | undefined) ??
+        [];
+      const toAdd = Array.from(connectedIds).filter(
+        (id) => !current.includes(id),
+      );
+      if (toAdd.length > 0) {
+        updateNodeParameter(paramName, [...current, ...toAdd]);
+      }
+    }
+    // `parametersRef` deliberately excluded — it is a ref, not a
+    // dependency. `currentNode` covers every node mutation that
+    // could affect this sync.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [edges, nodes, nodeId, currentNode, getNode, updateNodeParameter]);
+
+  return null;
+}
+
 
 // ---------------------------------------------------------------------------
 // Field row wrapper
@@ -202,6 +447,12 @@ interface FieldRowProps {
   nodeId: string;
   value: unknown;
   credentialValue: string | undefined;
+  /**
+   * True when the field's `overridden_by_port` port currently has
+   * an incoming edge. Renders a badge warning the user that the
+   * value below will be ignored by the executor.
+   */
+  isOverriddenByPort?: boolean;
   onParameterChange: (value: unknown) => void;
   onCredentialChange: (value: string) => void;
 }
@@ -211,16 +462,27 @@ function FieldRow({
   nodeId,
   value,
   credentialValue,
+  isOverriddenByPort = false,
   onParameterChange,
   onCredentialChange,
 }: FieldRowProps) {
   return (
     <div className="space-y-1">
-      <label className="block text-[11px] font-medium text-foreground">
-        {field.label}
-        {field.required && (
-          <span className="text-destructive ml-0.5" aria-hidden>
-            *
+      <label className="flex items-center gap-1.5 text-[11px] font-medium text-foreground flex-wrap">
+        <span>
+          {field.label}
+          {field.required && (
+            <span className="text-destructive ml-0.5" aria-hidden>
+              *
+            </span>
+          )}
+        </span>
+        {isOverriddenByPort && field.overridden_by_port && (
+          <span
+            title={`This value will be ignored at run time: the "${field.overridden_by_port}" input port is connected and takes precedence.`}
+            className="inline-flex items-center px-1 py-0 rounded bg-blue-500/15 text-blue-600 dark:text-blue-400 border border-blue-500/30 text-[9px] font-normal"
+          >
+            from port: {field.overridden_by_port}
           </span>
         )}
       </label>
@@ -254,6 +516,32 @@ interface FieldWidgetProps {
   onCredentialChange: (value: string) => void;
 }
 
+/**
+ * Map an `array`-typed field name to the catalog source it should
+ * pull options from. Covers both `agent.run` parameter names
+ * (`allowed_tools` / `skills` / `mcp_servers`) and the provider
+ * nodes' parameter names (`tool_ids` / `skill_ids` / `server_ids`).
+ *
+ * Falls back to `"tools"` so that an unknown array field still
+ * renders a usable picker instead of throwing.
+ */
+function resolveArraySource(fieldName: string): ArraySource {
+  switch (fieldName) {
+    case "skills":
+    case "skill_ids":
+      return "skills";
+    case "mcp_servers":
+    case "mcp":
+    case "server_ids":
+      return "mcp_servers";
+    case "allowed_tools":
+    case "tool_ids":
+    case "tools":
+    default:
+      return "tools";
+  }
+}
+
 function FieldWidget(props: FieldWidgetProps) {
   const { field } = props;
 
@@ -274,8 +562,37 @@ function FieldWidget(props: FieldWidgetProps) {
       return <JsonWidget {...props} />;
     case "credential_selector":
       return <CredentialWidget {...props} />;
-    case "file_selector":
     case "model_selector":
+      // Provider + model picker backed by the same data source
+      // as the chat engine selector. The widget preserves the
+      // executor's ability to fall back to the automation
+      // default model when the value is empty.
+      return (
+        <ModelSelectorField
+          nodeId={props.nodeId}
+          value={props.value}
+          onChange={props.onParameterChange}
+        />
+      );
+    case "array": {
+      // List-of-strings field. The widget's behaviour depends on
+      // which parameter the field is bound to:
+      //   * `allowed_tools` — supports the `__all__` sentinel
+      //   * `skills`        — literal skill ids
+      //   * `mcp_servers`   — literal MCP server ids
+      // The mapping lives in `resolveArraySource` below so that
+      // adding a new list-shaped parameter is a single-file edit.
+      const source = resolveArraySource(props.field.name);
+      return (
+        <ToolsSelectorWidget
+          source={source}
+          value={props.value}
+          onChange={props.onParameterChange}
+          placeholder={props.field.placeholder}
+        />
+      );
+    }
+    case "file_selector":
       return <TextWidget {...props} hint="Selection UI coming soon" />;
     case "text":
     default:

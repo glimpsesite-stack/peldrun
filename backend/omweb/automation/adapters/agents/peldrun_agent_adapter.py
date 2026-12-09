@@ -45,6 +45,14 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from peldrun.context.schema import (
+    BudgetMetadata,
+    ContextSidecar,
+)
+from peldrun.context.sidecar import (
+    calculate_budget_slices,
+    resolve_model_budget_profile,
+)
 from peldrun.runtime.contract import (
     AgentSpec,
     DelegationBudget,
@@ -69,10 +77,14 @@ logger = logging.getLogger(
 
 
 _DEFAULT_SYSTEM_PROMPT = (
-    "You are peldrun, an autonomous specialist agent. Follow the "
-    "user's task faithfully. Use the tools provided. Call the "
-    "'terminate' tool ONLY when the entire task is done, with a "
-    "concise summary of what was accomplished."
+    "You are the PELDRUN Automation Agent — an autonomous task "
+    "executor invoked by a workflow node. Complete the task "
+    "described in the user prompt using ONLY the tools explicitly "
+    "provided to you in this run. If a tool you need is not "
+    "available, state the missing capability in your final "
+    "message rather than guessing or inventing one. Call "
+    "'terminate' with a concise summary when the task is complete "
+    "or when you cannot proceed."
 )
 
 
@@ -143,15 +155,196 @@ class PeldrunAgentAdapter:
         # 3. Snapshot workspace before execution (deliverable diff).
         _before = _scan_workspace(workspace_root)
 
-        # 4. Build AgentSpec.
-        system_prompt = (
+        # 4. Build the system prompt (base + skill injection).
+        base_system_prompt = (
             request.system_prompt
             if isinstance(request.system_prompt, str)
             and request.system_prompt.strip()
             else _DEFAULT_SYSTEM_PROMPT
         )
+        system_prompt = base_system_prompt
+
+        # 4a. Skill injection (Phase 4).
+        #
+        # Skills are resolved via the SAME code path chat uses
+        # (``resolve_skill_injection_catalog``). The adapter does NOT
+        # consult ``agent_registry`` — the automation agent is
+        # virtual and its skill set is entirely determined by
+        # ``request.skills``. Empty tuple means "no skills", which
+        # is the common case (most workflow tasks use tools, not
+        # skills).
+        if request.skills:
+            try:
+                from omweb.skills.assignments import (
+                    resolve_skill_injection_catalog,
+                )
+                skill_inj = resolve_skill_injection_catalog(
+                    agent_id=request.agent_spec_id,
+                    invoked_skill_ids=list(request.skills),
+                    user_message=request.prompt,
+                )
+                if skill_inj.text:
+                    system_prompt = (
+                        system_prompt.rstrip()
+                        + "\n\n[SKILL INSTRUCTIONS]\n"
+                        + skill_inj.text
+                    )
+                    logger.info(
+                        "peldrun_agent_adapter.skills_injected",
+                        extra={
+                            "run_id": request.run_id,
+                            "skill_count": len(skill_inj.skills),
+                            "skill_ids": [
+                                s.get("id") for s in skill_inj.skills
+                            ],
+                        },
+                    )
+                for w in skill_inj.warnings:
+                    logger.warning(
+                        "peldrun_agent_adapter.skill_warning "
+                        "(run=%s): %s",
+                        request.run_id,
+                        w,
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "peldrun_agent_adapter.skill_injection_failed "
+                    "(run=%s): %s",
+                    request.run_id,
+                    exc,
+                )
+
+        # 4b. Resolve MCP servers (Phase 4).
+        #
+        # Each server is probed via ``mcp_session_pool.get_tools``
+        # (persistent cache → live discovery). Every discovered tool
+        # is converted to a WebToolAdapter via ``resolve_tool_runtime``
+        # (identical path to chat). Failures are logged per-server —
+        # one broken server must not fail the run.
+        #
+        # The list returned by ``get_tools`` includes disabled tools
+        # (``user_enabled=False``); those are SKIPPED here so the LLM
+        # only sees the user's selection.
+        mcp_tool_ids: list[str] = []
+        mcp_custom_tools: list[Any] = []
+        if request.mcp_servers:
+            try:
+                from omweb.extensions.mcp_pool import (
+                    mcp_session_pool,
+                )
+                from omweb.extensions.registry import (
+                    extension_registry,
+                )
+                from omweb.adapters.core_adapter import (
+                    resolve_tool_runtime,
+                )
+
+                for server_id in request.mcp_servers:
+                    try:
+                        manifest = (
+                            extension_registry.get_effective_server(
+                                server_id
+                            )
+                        )
+                        if (
+                            not manifest
+                            or manifest.get("status") != "active"
+                        ):
+                            logger.warning(
+                                "peldrun_agent_adapter.mcp_server_not_active",
+                                extra={
+                                    "run_id": request.run_id,
+                                    "server_id": server_id,
+                                },
+                            )
+                            continue
+
+                        server_tools = (
+                            await mcp_session_pool.get_tools(
+                                server_id=server_id,
+                                manifest=manifest,
+                                workspace_root=str(workspace_root),
+                            )
+                        )
+                        if not server_tools:
+                            logger.info(
+                                "peldrun_agent_adapter.mcp_no_tools",
+                                extra={
+                                    "run_id": request.run_id,
+                                    "server_id": server_id,
+                                },
+                            )
+                            continue
+
+                        for tool_info in server_tools:
+                            if not tool_info.get(
+                                "user_enabled", True
+                            ):
+                                continue
+                            remote_name = tool_info.get("name")
+                            if not remote_name:
+                                continue
+                            mcp_tool_id = (
+                                f"mcp__{server_id}__{remote_name}"
+                            )
+                            if mcp_tool_id in mcp_tool_ids:
+                                continue
+                            try:
+                                tool_meta = {
+                                    "id": mcp_tool_id,
+                                    "name": mcp_tool_id,
+                                    "description": (
+                                        f"[{manifest.get('name', server_id)}] "
+                                        f"{tool_info.get('description', '')}"
+                                    ).strip(),
+                                    "parameters": tool_info.get(
+                                        "parameters", {}
+                                    ),
+                                    "server_id": server_id,
+                                    "remote_tool_name": remote_name,
+                                }
+                                mcp_adapter = resolve_tool_runtime(
+                                    tool_id=mcp_tool_id,
+                                    tool_meta=tool_meta,
+                                    workspace_root=workspace_root,
+                                    registry=self._tool_registry,
+                                    job_id=job_id,
+                                )
+                                mcp_custom_tools.append(mcp_adapter)
+                                mcp_tool_ids.append(mcp_tool_id)
+                            except Exception as tool_exc:
+                                logger.warning(
+                                    "peldrun_agent_adapter.mcp_tool_failed",
+                                    extra={
+                                        "run_id": request.run_id,
+                                        "server_id": server_id,
+                                        "tool": remote_name,
+                                        "error": str(tool_exc),
+                                    },
+                                )
+                    except Exception as srv_exc:
+                        logger.warning(
+                            "peldrun_agent_adapter.mcp_server_failed",
+                            extra={
+                                "run_id": request.run_id,
+                                "server_id": server_id,
+                                "error": str(srv_exc),
+                            },
+                        )
+            except Exception as exc:
+                logger.warning(
+                    "peldrun_agent_adapter.mcp_subsystem_unavailable "
+                    "(run=%s): %s",
+                    request.run_id,
+                    exc,
+                )
+
+        # 5. Build AgentSpec with all resolved tools.
         tools_list = ["terminate", "file_saver"]
         for t in request.allowed_tools:
+            if t not in tools_list:
+                tools_list.append(t)
+        for t in mcp_tool_ids:
             if t not in tools_list:
                 tools_list.append(t)
 
@@ -188,11 +381,51 @@ class PeldrunAgentAdapter:
                 else None
             ),
             "provider": request.model_selection.provider_id,
+            # CRITICAL: `peldrun.runtime.executor` reads the model id
+            # from `llm_cfg_dict["model"]`, NOT `["model_name"]`:
+            #
+            #     model_name = llm_cfg_dict.get("model", "default")
+            #
+            # Sending only `"model_name"` makes the executor fall
+            # back to the literal string `"default"`, which every
+            # provider rejects with a 400. Observed failure:
+            #
+            #     "The supported API model names are deepseek-flash,
+            #      deepseek-v4-pro, but you passed default."
+            #
+            # We set BOTH keys:
+            #   * `model`      — the runtime id the executor uses to
+            #                    build the LLM request.
+            #   * `model_name` — retained for diagnostics / token
+            #                    ledger code that reads the older
+            #                    key name (harmless duplication).
+            "model": request.model_selection.model_id,
             "model_name": request.model_selection.model_id,
+            # The vault resolver returns the active connection's
+            # extra_params. The executor reads plugin descriptor
+            # data from `_peldrun_extra_params` (and passes it into
+            # `ConnectionContext.extra_params`), so we surface the
+            # same dict under both keys. Native providers (DeepSeek,
+            # OpenAI, ...) ignore extra_params, but package-based
+            # providers (gigachat, cloudflare-ai, ...) require this
+            # field to route through their plugin adapter — dropping
+            # it would silently fall back to `openai_compat` and
+            # break the request.
+            "extra_params": dict(connection.extra_params or {}),
+            "_peldrun_extra_params": dict(
+                connection.extra_params or {}
+            ),
+            # The dispatcher normally injects `_peldrun_provider_id`
+            # when the active provider is a plugin. For the automation
+            # path we don't have that dispatcher hop, so mirror the
+            # resolved provider id under the plugin key as well. This
+            # is a no-op for native providers (executor falls back to
+            # "openai_compat" when the value is the built-in id) and
+            # gives plugin providers the correct adapter id.
+            "_peldrun_provider_id": request.model_selection.provider_id,
             "connection_id": connection.connection_id,
             "base_url": connection.base_url,
             "api_key": connection.api_key,
-            "extra_params": dict(connection.extra_params or {}),
         }
 
         # 7. Resolve custom tools.
@@ -201,6 +434,205 @@ class PeldrunAgentAdapter:
             workspace_root=workspace_root,
             job_id=job_id,
         )
+        # Extend with MCP tool adapters resolved above.
+        custom_tools.extend(mcp_custom_tools)
+
+        # Phase 4b: auto-include ``knowledge_search`` when the
+        # run is project-scoped and a KnowledgeSearchPort was
+        # provided. This makes the agent aware of the project's
+        # uploaded reference documents without requiring the
+        # workflow author to add an explicit ``knowledge.search``
+        # node.
+        #
+        # The tool is added to BOTH ``custom_tools`` (so Core
+        # registers it as a callable) and ``tools_list`` (so the
+        # LLM sees it in AgentSpec.tools). Skipping either side
+        # would leave the tool either invisible to the model or
+        # uncallable at runtime.
+        if (
+            request.knowledge_source is not None
+            and isinstance(request.project_id, str)
+            and request.project_id.strip()
+        ):
+            try:
+                from omweb.automation.adapters.agents.knowledge_tool import (
+                    build_knowledge_search_tool,
+                )
+                knowledge_tool = build_knowledge_search_tool(
+                    knowledge_source=request.knowledge_source,
+                    project_id=request.project_id.strip(),
+                    workspace_root=str(workspace_root),
+                )
+                custom_tools.append(knowledge_tool)
+                if "knowledge_search" not in tools_list:
+                    tools_list.append("knowledge_search")
+                logger.info(
+                    "peldrun_agent_adapter.knowledge_tool_attached",
+                    extra={
+                        "run_id": request.run_id,
+                        "project_id": request.project_id,
+                    },
+                )
+            except Exception as exc:
+                logger.warning(
+                    "peldrun_agent_adapter.knowledge_tool_failed "
+                    "(run=%s project=%s): %s",
+                    request.run_id,
+                    request.project_id,
+                    exc,
+                )
+
+        # 7c. Attach capability-declaration tools that the
+        # workflow author explicitly wired into
+        # ``agent.run.tools``.
+        #
+        # Unlike ``knowledge_search`` (auto-attached when a
+        # project scope exists), these are added ONLY when their
+        # id appears in ``allowed_tools``. The user's explicit
+        # wiring is the signal — a project with 50 notebooks must
+        # not see all of them in every agent prompt unless the
+        # workflow actually needs that capability.
+        #
+        # Each block follows the same shape:
+        #   1. Check the id is present in ``allowed_tools``.
+        #   2. Check the source port is available.
+        #   3. Require a non-empty project scope.
+        #   4. Build the WebToolAdapter and append to
+        #      ``custom_tools``.
+        #   5. Ensure the tool id is present in ``tools_list``
+        #      so the LLM sees it in ``AgentSpec.tools``.
+        #
+        # Any failure is logged and skipped — one broken source
+        # must not fail the run.
+        _project_scope = (
+            isinstance(request.project_id, str)
+            and bool(request.project_id.strip())
+        )
+
+        if _project_scope and "notebook_list" in request.allowed_tools:
+            if request.notebook_source is not None:
+                try:
+                    from omweb.automation.adapters.agents.notebook_tool import (
+                        build_notebook_list_tool,
+                    )
+                    custom_tools.append(
+                        build_notebook_list_tool(
+                            notebook_source=request.notebook_source,
+                            project_id=request.project_id.strip(),
+                            workspace_root=str(workspace_root),
+                        )
+                    )
+                    if "notebook_list" not in tools_list:
+                        tools_list.append("notebook_list")
+                    logger.info(
+                        "peldrun_agent_adapter.notebook_list_attached",
+                        extra={
+                            "run_id": request.run_id,
+                            "project_id": request.project_id,
+                        },
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "peldrun_agent_adapter.notebook_list_failed"
+                        " (run=%s project=%s): %s",
+                        request.run_id,
+                        request.project_id,
+                        exc,
+                    )
+
+        if _project_scope and "notebook_read" in request.allowed_tools:
+            if request.notebook_source is not None:
+                try:
+                    from omweb.automation.adapters.agents.notebook_tool import (
+                        build_notebook_read_tool,
+                    )
+                    custom_tools.append(
+                        build_notebook_read_tool(
+                            notebook_source=request.notebook_source,
+                            project_id=request.project_id.strip(),
+                            workspace_root=str(workspace_root),
+                        )
+                    )
+                    if "notebook_read" not in tools_list:
+                        tools_list.append("notebook_read")
+                    logger.info(
+                        "peldrun_agent_adapter.notebook_read_attached",
+                        extra={
+                            "run_id": request.run_id,
+                            "project_id": request.project_id,
+                        },
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "peldrun_agent_adapter.notebook_read_failed"
+                        " (run=%s project=%s): %s",
+                        request.run_id,
+                        request.project_id,
+                        exc,
+                    )
+
+        if _project_scope and "tasks_list" in request.allowed_tools:
+            if request.project_context is not None:
+                try:
+                    from omweb.automation.adapters.agents.tasks_tool import (
+                        build_tasks_list_tool,
+                    )
+                    custom_tools.append(
+                        build_tasks_list_tool(
+                            project_context=request.project_context,
+                            project_id=request.project_id.strip(),
+                            workspace_root=str(workspace_root),
+                        )
+                    )
+                    if "tasks_list" not in tools_list:
+                        tools_list.append("tasks_list")
+                    logger.info(
+                        "peldrun_agent_adapter.tasks_list_attached",
+                        extra={
+                            "run_id": request.run_id,
+                            "project_id": request.project_id,
+                        },
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "peldrun_agent_adapter.tasks_list_failed"
+                        " (run=%s project=%s): %s",
+                        request.run_id,
+                        request.project_id,
+                        exc,
+                    )
+
+        if _project_scope and "memory_read" in request.allowed_tools:
+            if request.memory_source is not None:
+                try:
+                    from omweb.automation.adapters.agents.memory_tool import (
+                        build_memory_read_tool,
+                    )
+                    custom_tools.append(
+                        build_memory_read_tool(
+                            memory_source=request.memory_source,
+                            project_id=request.project_id.strip(),
+                            run_id=request.run_id,
+                            workspace_root=str(workspace_root),
+                        )
+                    )
+                    if "memory_read" not in tools_list:
+                        tools_list.append("memory_read")
+                    logger.info(
+                        "peldrun_agent_adapter.memory_read_attached",
+                        extra={
+                            "run_id": request.run_id,
+                            "project_id": request.project_id,
+                        },
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "peldrun_agent_adapter.memory_read_failed"
+                        " (run=%s project=%s): %s",
+                        request.run_id,
+                        request.project_id,
+                        exc,
+                    )
 
         # 8. Build RunRequest.
         run_metadata: dict[str, Any] = {
@@ -216,6 +648,46 @@ class PeldrunAgentAdapter:
             # Reserved for future streaming support:
             # "event_listener": <callable>,
         }
+
+        # 8a. Build a ContextSidecar with a real BudgetMetadata.
+        #
+        # MANDATORY — DO NOT REMOVE.
+        #
+        # `peldrun.context.builder.ContextManager` declares
+        # `_default_budget_metadata` on its *Protocol* only; the
+        # concrete class does NOT implement it. When
+        # `ContextManager.build_messages` is called with no sidecar,
+        # it falls through to:
+        #
+        #     budget_spec = sidecar.budget if sidecar else None
+        #     if budget_spec is None:
+        #         budget_spec = self._default_budget_metadata()
+        #
+        # ...which raises AttributeError on the missing method. The
+        # chat dispatcher avoids this by writing a fully-resolved
+        # sidecar into `metadata["sidecar"]` before dispatch; this
+        # adapter had no equivalent, so every automation run crashed
+        # on the first LLM call (see the peldrun_agent_adapter.py
+        # traceback in the incident logs).
+        #
+        # The sidecar carries the REAL context window for the model
+        # the user picked in the node config, so the token budget
+        # controller provisions the prompt correctly. Unknown models
+        # fall back to the conservative defaults (8192 / 1500) with
+        # a warning — see `_build_sidecar_for_run`.
+        context_sidecar = _build_sidecar_for_run(
+            model_id=request.model_selection.model_id,
+            session_id=str(request.run_id),
+        )
+        # The core executor reads this via
+        # `request.metadata.get("sidecar")` — see the sidecar
+        # resolution block in `peldrun/runtime/executor.py`.
+        run_metadata["sidecar"] = context_sidecar
+        # Belt-and-braces: some future executor version may prefer
+        # "context_sidecar". Setting both keys is harmless — the
+        # executor reads `context_sidecar` first, then `sidecar`.
+        run_metadata["context_sidecar"] = context_sidecar
+
         for key, value in (request.metadata or {}).items():
             run_metadata.setdefault(key, value)
 
@@ -273,8 +745,24 @@ class PeldrunAgentAdapter:
             )
 
         # 10. Map status.
+        #
+        # CRITICAL: the peldrun ``RunStatus`` enum uses ``COMPLETED``
+        # for successful runs — there is NO ``SUCCESS`` member. The
+        # previous mapping referenced ``RunStatus.SUCCESS``, which
+        # raised ``AttributeError: type object 'RunStatus' has no
+        # attribute 'SUCCESS'`` inside this try block. The exception
+        # was caught by ``AgentRunResult(status="failed")`` just
+        # below, so even a fully-successful agent execution (search
+        # completed, terminate called with success output) was
+        # reported as a failure and routed to the graph executor's
+        # ``unrecoverable_node_failure`` path.
+        #
+        # Source of truth: ``peldrun/runtime/executor.py`` — every
+        # RunResult is constructed with ``RunStatus.COMPLETED``,
+        # ``RunStatus.FAILED`` or ``RunStatus.CANCELLED``. No other
+        # members exist on the enum.
         status_map = {
-            RunStatus.SUCCESS: "succeeded",
+            RunStatus.COMPLETED: "succeeded",
             RunStatus.FAILED: "failed",
             RunStatus.CANCELLED: "cancelled",
         }
@@ -410,6 +898,94 @@ class PeldrunAgentAdapter:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _build_sidecar_for_run(
+    model_id: str,
+    session_id: str,
+) -> ContextSidecar:
+    """Build a ``ContextSidecar`` carrying a real ``BudgetMetadata``.
+
+    See the call site in ``PeldrunAgentAdapter.run`` (section 8a)
+    for the full rationale. In short: peldrun's ``ContextManager``
+    has no functional fallback when a sidecar is missing (the
+    ``_default_budget_metadata`` method is only declared on the
+    ``ContextManagerProtocol``), so the automation adapter MUST
+    supply one before dispatch.
+
+    Resolution strategy
+    -------------------
+    1. Try a STRICT lookup against ``models_budget.json`` /
+       ``models_metadata.json``. This yields the model's real
+       context window and output ceiling — the same path the chat
+       dispatcher uses for the same model.
+
+    2. If the model is not present in either file (e.g. the user
+       has not run Auto-Detect yet, or has typed a custom id), fall
+       back to the resolver's conservative defaults (8192 / 1500)
+       with a warning. The run proceeds with a smaller window; the
+       user can fix the budget later via Settings → Model Budgets &
+       Context without re-running the workflow.
+
+    The fallback values are NOT hardcoded here — they come from
+    ``resolve_model_budget_profile``'s documented behavior, so a
+    future change to that default (e.g. raising it to 32k)
+    automatically applies without a second edit.
+
+    Parameters
+    ----------
+    model_id
+        The model the user picked in the node config. This is the
+        *runtime* model id (``deepseek-chat``, ``gpt-4o-mini``, ...),
+        not the provider-package id.
+    session_id
+        Opaque session identifier used only for diagnostic labeling.
+        For automation runs this is the automation's ``run_id``; the
+        core executor does not use it for any lookup.
+    """
+    try:
+        context_window, max_output_tokens, ratios = (
+            resolve_model_budget_profile(
+                model_id,
+                storage_root=None,
+                strict=True,
+            )
+        )
+    except ValueError:
+        logger.warning(
+            "peldrun_agent_adapter.budget_metadata_missing "
+            "(model=%s). The model is not registered in "
+            "models_budget.json or models_metadata.json. "
+            "Falling back to conservative defaults (8192 / 1500); "
+            "configure the model in Settings → Model Budgets & "
+            "Context to unlock its real context window.",
+            model_id,
+        )
+        context_window, max_output_tokens, ratios = (
+            resolve_model_budget_profile(
+                model_id,
+                storage_root=None,
+                strict=False,
+            )
+        )
+
+    effective_limit, sections = calculate_budget_slices(
+        context_window, max_output_tokens, ratios
+    )
+    budget = BudgetMetadata(
+        total_tokens=0,
+        context_window=context_window,
+        max_output_tokens=max_output_tokens,
+        effective_limit=effective_limit,
+        ratios=ratios,
+        sections=sections,
+    )
+    return ContextSidecar(
+        session_id=session_id,
+        schema_version=1,
+        model_id=model_id,
+        budget=budget,
+    )
 
 
 def _scan_workspace(root: Path) -> dict[str, int]:

@@ -27,7 +27,7 @@
 
 import { ReactFlowProvider } from "@xyflow/react";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { AlertTriangle } from "lucide-react";
 
@@ -116,7 +116,15 @@ export function GraphWorkflowEditor({
     [nodes],
   );
 
-  // Hydrate the editor store once per automationId. Re-running on
+  // 1. Clear the canvas BEFORE the data arrives or renders.
+  // We use useLayoutEffect so it runs synchronously before the browser paints,
+  // preventing the flash of old nodes from a previous automation.
+  useLayoutEffect(() => {
+    useEditorStore.getState().reset();
+    loadedForRef.current = null;
+  }, [automationId]);
+
+  // 2. Hydrate the editor store once per automationId. Re-running on
   // every `graph` reference change would wipe in-progress edits when
   // React Query refetches in the background.
   useEffect(() => {

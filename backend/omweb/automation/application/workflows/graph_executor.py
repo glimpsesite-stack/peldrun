@@ -61,6 +61,7 @@ from omweb.automation.application.workflows.heartbeat import (
     heartbeat_scope,
 )
 from omweb.automation.domain.execution.graph_run_state import (
+    EdgeStatus,
     GraphRunState,
     NodeStatus,
     RunLifecycle,
@@ -366,6 +367,141 @@ class GraphExecutor:
                 )
                 return
 
+        # Populate upstream_inputs from incoming edges.
+        #
+        # Two sources are merged:
+        #
+        #   1. **Regular edges** whose source node SUCCEEDED. Their
+        #      ``output`` is placed under the edge's target handle.
+        #      This is how ``tools.provider``, ``skills.provider``,
+        #      ``mcp.provider``, and any real step node deliver their
+        #      payload.
+        #
+        #   2. **Capability-provider edges** whose source node is a
+        #      capability declaration (``web.search``,
+        #      ``knowledge.search``, ``notebook.*``, ``tasks.list``,
+        #      ``memory.read``). These nodes were marked SKIPPED at
+        #      init time — they never executed — but their
+        #      ``ui_schema.tool_id`` (or a ``type_id → snake_case``
+        #      fallback) must still reach the downstream consumer.
+        #
+        #      Critically, we DO NOT rely on edge activation state
+        #      for these: capability-provider edges are resolved to
+        #      NOT_ACTIVATED, so a state-only read would drop every
+        #      tool. We read from the graph definition instead.
+        #
+        #      All grant ports (``tools`` / ``skills`` / ``mcp``)
+        #      receive a FLAT LIST that merges every provider wired
+        #      into them. The previous "last edge wins" rule silently
+        #      dropped every tool except the last, which is why a
+        #      multi-tool workflow ran with only one tool available.
+        _GRANT_PORTS = frozenset({"tools", "skills", "mcp"})
+
+        upstream_inputs: dict[str, Any] = {}
+        _grant_accumulator: dict[str, list[str]] = {}
+
+        _incoming = getattr(graph, "incoming", None)
+        if _incoming is not None:
+            _edges = _incoming.get(node_id, ())
+        else:
+            _edges = tuple(
+                e for e in graph.edges if e.target == node_id
+            )
+
+        for edge in _edges:
+            target_handle = edge.target_handle
+            src_def = graph.definitions.get(edge.source)
+            src_state = state.node_states.get(edge.source)
+
+            # Determine whether the source is a capability provider
+            # that contributed an id but never executed.
+            is_capability_provider_source = bool(
+                src_def is not None
+                and (src_def.ui_schema or {}).get(
+                    "capability_provider"
+                ) is True
+            )
+
+            # Path A — capability provider contributes its tool id.
+            if (
+                is_capability_provider_source
+                and target_handle in _GRANT_PORTS
+            ):
+                ui_schema = src_def.ui_schema or {}
+                explicit = ui_schema.get("tool_id")
+                if isinstance(explicit, str) and explicit.strip():
+                    resource_id = explicit.strip()
+                else:
+                    # Fallback: `web.search` → `web_search`
+                    resource_id = edge.source.replace(".", "_")
+                _grant_accumulator.setdefault(
+                    target_handle, []
+                ).append(resource_id)
+                continue
+
+            # Path B — regular step edge with a real output.
+            try:
+                if (
+                    state.edge_state(edge.id)
+                    is not EdgeStatus.ACTIVATED
+                ):
+                    continue
+            except Exception:
+                continue
+            if src_state is None or src_state.output is None:
+                continue
+
+            if target_handle in _GRANT_PORTS:
+                # Extract the id list from the provider output and
+                # merge into the accumulator instead of overwriting
+                # (so multiple providers + multiple declared ids
+                # combine into one flat list).
+                _val = src_state.output
+                _ids: list[str] = []
+                if isinstance(_val, list):
+                    _ids = [
+                        str(x) for x in _val if isinstance(x, str)
+                    ]
+                elif isinstance(_val, dict):
+                    for _key in (
+                        "tools",
+                        "skills",
+                        "mcp_servers",
+                        "mcp",
+                        "tool_ids",
+                        "skill_ids",
+                        "server_ids",
+                    ):
+                        _candidate = _val.get(_key)
+                        if isinstance(_candidate, list):
+                            _ids = [
+                                str(x)
+                                for x in _candidate
+                                if isinstance(x, str)
+                            ]
+                            break
+                if _ids:
+                    _grant_accumulator.setdefault(
+                        target_handle, []
+                    ).extend(_ids)
+                continue
+
+            # Non-grant port: keep the raw output (single value).
+            upstream_inputs[target_handle] = src_state.output
+
+        # Deduplicate grant-port lists (order-preserving) and publish.
+        for port, ids in _grant_accumulator.items():
+            if not ids:
+                continue
+            seen: set[str] = set()
+            deduped: list[str] = []
+            for id_ in ids:
+                if id_ in seen:
+                    continue
+                seen.add(id_)
+                deduped.append(id_)
+            upstream_inputs[port] = deduped
+
         context = ExecutionContext(
             run_id=state.run_id,
             node_id=node_id,
@@ -376,6 +512,7 @@ class GraphExecutor:
             credentials=credentials,
             now_iso=now_fn(),
             services=services,
+            upstream_inputs=upstream_inputs,
         )
 
         # Resolve the effective retry policy for this node once
@@ -740,13 +877,88 @@ class GraphExecutor:
         from omweb.automation.domain.execution.graph_run_state import (
             initial_state,
         )
+        from omweb.automation.domain.workflow.graph_validation import (
+            _is_capability_provider,
+            _NodeInfo,
+        )
 
-        return initial_state(
+        state = initial_state(
             run_id=run_id,
             graph=graph.graph,
             entry_node_id=graph.entry_node_id,
             now_iso=now_iso,
         )
+
+        # ── Mark capability providers SKIPPED ─────────────────────
+        #
+        # Capability providers (tool / skill / mcp nodes wired only
+        # into ``agent.run``'s grant ports) are unreachable from the
+        # trigger by design — they are declarations, not execution
+        # steps. Two things must happen here:
+        #
+        #   1. Their state is set to SKIPPED so ``is_stalled()`` does
+        #      not treat them as pending work that will never
+        #      execute (which would incorrectly mark the run
+        #      STALLED after the main flow completes).
+        #
+        #   2. Their outgoing edges are resolved to NOT_ACTIVATED so
+        #      the downstream ``agent.run`` node can be promoted to
+        #      READY once its other (activated) inputs arrive. Without
+        #      this, the ``tools`` port edges stay PENDING forever
+        #      and ``agent.run`` never becomes ready.
+        #
+        # The executor does NOT skip providers that are reachable
+        # from the trigger — those are legitimate steps that fire
+        # normally and feed ``allowed_tools`` through port output.
+        node_infos: dict[str, _NodeInfo] = {
+            nid: _NodeInfo(
+                node=graph.graph.node_by_id(nid),  # type: ignore[arg-type]
+                definition=definition,
+            )
+            for nid, definition in graph.definitions.items()
+        }
+
+        reachable: set[str] = set()
+        stack: list[str] = [graph.entry_node_id]
+        while stack:
+            nid = stack.pop()
+            if nid in reachable:
+                continue
+            reachable.add(nid)
+            for edge in graph.outgoing.get(nid, ()):
+                if edge.target not in reachable:
+                    stack.append(edge.target)
+
+        from omweb.automation.application.workflows.graph_scheduler import (
+            resolve_outgoing_edges,
+        )
+
+        for node_id in list(graph.definitions.keys()):
+            if node_id in reachable:
+                continue
+            if not _is_capability_provider(node_id, node_infos, graph.graph):
+                continue
+            ns = state.node_states.get(node_id)
+            if ns is None or ns.status is not NodeStatus.PENDING:
+                continue
+
+            # Mark SKIPPED — the state machine only permits
+            # PENDING → SKIPPED (not PENDING → SUCCEEDED).
+            # The tool id is NOT propagated through state; instead
+            # ``_execute_node`` reads capability providers directly
+            # from the graph definition when computing
+            # ``upstream_inputs`` for their consumers. This is more
+            # robust than relying on edge activation state.
+            state.mark_node_skipped(node_id, now_iso=now_iso)
+            resolve_outgoing_edges(
+                node_id=node_id,
+                selected_outputs=(),
+                graph=graph,
+                state=state,
+                now_iso=now_iso,
+            )
+
+        return state
 
 
 # ---------------------------------------------------------------------------

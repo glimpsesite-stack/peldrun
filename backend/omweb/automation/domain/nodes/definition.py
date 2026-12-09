@@ -128,6 +128,22 @@ class NodeDefinition:
     supports_timeout: bool = True
     requires_credentials: bool = False
     credential_refs: tuple[str, ...] = ()
+    is_source: bool = False
+    """When ``True``, this node produces data without consuming any
+    input — it is a pure source like a trigger.
+
+    Used by **capability declaration** nodes (``web.search``,
+    ``knowledge.search``, ``notebook.read``, ``notebook.list``,
+    ``tasks.list``, ``memory.read``) whose only purpose is to expose
+    a tool to a downstream ``agent.run`` node. Their single output
+    port (``tools``) is wired into ``agent.run.tools``; the agent
+    invokes the tool itself in its inner loop.
+
+    Setting this flag exempts the definition from the "every node
+    must declare at least one INPUT port" rule, matching the
+    trigger exemption. The frontend renders such nodes as pure
+    emitters (single ``tools`` handle, no input row).
+    """
     default_retry: RetryPolicy | None = None
     allowed_providers: tuple[str, ...] | None = None
     """Optional allowlist of provider ids this node type may use
@@ -211,13 +227,26 @@ class NodeDefinition:
         # Combined port collection is validated as one unit so that
         # duplicate ids across input and output ports are caught.
         #
-        # Triggers legitimately have zero input ports — they are the
-        # graph's entry point and receive their data from outside the
-        # graph (a webhook payload, a schedule tick, a manual run, ...).
-        # Every other category must declare at least one input.
+        # Nodes that legitimately have NO input ports fall into two
+        # categories:
+        #
+        #   1. Triggers — the graph's entry point, receiving data
+        #      from outside the graph (webhook payload, schedule
+        #      tick, manual run, …). Identified by category.
+        #
+        #   2. Source / capability nodes — they DECLARE an available
+        #      tool/skill/resource for a downstream agent but do not
+        #      execute as a flow step (``web.search``,
+        #      ``knowledge.search``, ``notebook.*``, ``tasks.list``,
+        #      ``memory.read``). Identified by ``is_source=True``.
+        #
+        # Both must still declare at least one OUTPUT port —
+        # ``validate_ports`` enforces non-empty collections.
         validate_ports(
             self.input_ports + self.output_ports,
-            allow_no_input=(self.category == "trigger"),
+            allow_no_input=(
+                self.category == "trigger" or self.is_source
+            ),
         )
 
         for port in self.input_ports:

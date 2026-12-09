@@ -14,6 +14,8 @@
  */
 
 import {
+  BookOpen,
+  Bot,
   Clock,
   Cog,
   GitBranch,
@@ -22,11 +24,14 @@ import {
   Mail,
   Play,
   Repeat,
+  Search,
   Send,
+  Server,
   Sparkles,
   Square,
   UserCheck,
   Wand2,
+  Wrench,
   type LucideIcon,
 } from "lucide-react";
 
@@ -52,6 +57,17 @@ export const nodeIcons: Record<string, LucideIcon> = {
 
   // ── AI ────────────────────────────────────────────────────────────
   "ai.task": Sparkles,
+  "agent.run": Bot,
+
+  // ── Tools ─────────────────────────────────────────────────────────
+  // `web.search` is a tool *consumer* (calls the web_search tool),
+  // while the three `.provider` nodes emit id lists for `agent.run`.
+  // They share the "tools" category but distinct icons keep the
+  // sidebar scannable.
+  "web.search": Search,
+  "tools.provider": Wrench,
+  "skills.provider": BookOpen,
+  "mcp.provider": Server,
 };
 
 /**

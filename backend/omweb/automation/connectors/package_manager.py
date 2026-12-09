@@ -188,18 +188,29 @@ def _ensure_bundled_mirrored(packages_root: Path) -> int:
     ``<package_manager.py location>/bundled/`` -- a totally different
     path the registry never looks at. This function bridges the two.
 
-    Copy semantics:
+    Sync semantics (fixes "add bundled package after first boot"):
 
-      * A package subdirectory is copied ONLY when its destination
-        does not yet contain ``manifest.json``. Running the function
-        twice is a no-op the second time.
-      * Existing destination manifests are NEVER overwritten. If the
-        operator deliberately edited one on disk, that edit must
-        survive a bootstrap -- the ``source_hash`` mismatch check in
-        ``bootstrap_bundled_packages`` will report it separately.
+      * A package subdirectory is copied WHENEVER its source manifest
+        hash differs from the destination manifest hash. Two
+        consecutive runs with identical files are a no-op.
+      * A source manifest that is NEW (never mirrored before) is
+        ALWAYS copied, even if the destination directory exists --
+        this is exactly the scenario that broke when MAX was added
+        to the source tree AFTER email+telegram were already seeded
+        on a user's install.
+      * A source manifest that was EDITED in place (like a batch
+        repair) is copied on the next boot, replacing the stale
+        destination copy. This keeps the mirror in sync with the
+        code the operator is actually running.
+      * Non-manifest files (``connector.py``, helper modules) are
+        copied too, via ``dirs_exist_ok=True`` which merges without
+        deleting. If the source has additional files that the
+        destination lacks, they are added; if the destination has
+        extra files (an operator's local experiment), they are
+        preserved.
 
-    Returns the number of package subdirectories newly mirrored
-    (zero on every run after the first).
+    Returns the number of package subdirectories actually copied
+    (zero on every run once the mirror is in sync).
     """
     if not _SOURCE_BUNDLED_DIR.is_dir():
         logger.warning(
@@ -215,14 +226,59 @@ def _ensure_bundled_mirrored(packages_root: Path) -> int:
     for src_pkg in _SOURCE_BUNDLED_DIR.iterdir():
         if not src_pkg.is_dir():
             continue
-        if not (src_pkg / _MANIFEST_FILENAME).is_file():
+        src_manifest = src_pkg / _MANIFEST_FILENAME
+        if not src_manifest.is_file():
             continue
 
         dest_pkg = dest_root / src_pkg.name
         dest_manifest = dest_pkg / _MANIFEST_FILENAME
 
+        # Hash-based change detection. This is the FIX for the
+        # "add new bundled package after first boot" scenario:
+        # without it, a destination manifest from an earlier
+        # bootstrap silently prevented the new package from
+        # ever reaching storage.
         if dest_manifest.is_file():
-            continue
+            try:
+                src_hash = hashlib.sha256(
+                    src_manifest.read_bytes()
+                ).hexdigest()
+                dst_hash = hashlib.sha256(
+                    dest_manifest.read_bytes()
+                ).hexdigest()
+                if src_hash == dst_hash:
+                    # Manifests match. Also verify that every
+                    # file in the source package exists in the
+                    # destination -- a previous partial copy
+                    # (e.g. connector.py added after the
+                    # manifest was first mirrored) would
+                    # otherwise stay incomplete forever.
+                    src_files = {
+                        p.name
+                        for p in src_pkg.iterdir()
+                        if p.is_file()
+                    }
+                    dst_files = (
+                        {
+                            p.name
+                            for p in dest_pkg.iterdir()
+                            if p.is_file()
+                        }
+                        if dest_pkg.is_dir()
+                        else set()
+                    )
+                    if src_files <= dst_files:
+                        # Truly in sync -- nothing to do.
+                        continue
+            except OSError as exc:
+                logger.warning(
+                    "connector.bundled.hash_read_failed",
+                    extra={
+                        "package": src_pkg.name,
+                        "error": str(exc),
+                    },
+                )
+                # Fall through to copy -- safest default.
 
         try:
             shutil.copytree(src_pkg, dest_pkg, dirs_exist_ok=True)

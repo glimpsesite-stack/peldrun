@@ -59,7 +59,13 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
 
-ChannelKind = Literal["telegram", "email", "webhook", "fake"]
+ChannelKind = Literal[
+    "telegram",
+    "email",
+    "webhook",
+    "max",
+    "fake",
+]
 
 
 @dataclass(frozen=True)

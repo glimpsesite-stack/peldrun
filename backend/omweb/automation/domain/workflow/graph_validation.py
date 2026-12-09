@@ -503,6 +503,53 @@ def _find_reachable(
     return reached
 
 
+def _is_capability_provider(
+    node_id: str,
+    node_infos: dict[str, _NodeInfo],
+    graph: WorkflowGraph,
+) -> bool:
+    """True when ``node_id`` declares capability for an agent.
+
+    A "capability provider" is a node whose only outgoing edges go
+    to one of the ``tools`` / ``skills`` / ``mcp`` input ports of a
+    downstream ``agent.run`` node. Such a node is a *declaration*
+    that its underlying tool is available to the agent — it is NOT
+    an execution step in the main flow and does not need to be
+    reachable from the trigger.
+
+    Why this exemption is safe
+    --------------------------
+    The frontend's ``ConnectedNodesSync`` already adds the provider
+    node's ``tool_id`` to ``agent.run.allowed_tools`` when the edge
+    is drawn. The executor then resolves those ids through the
+    tool_registry at run time. So the provider node never needs to
+    fire; its job is purely declarative.
+
+    A node that IS reachable from the trigger (i.e. also has an
+    incoming edge) executes normally — it is a real step AND a
+    capability provider, and the executor uses its activated output
+    instead of ``allowed_tools``. Both behaviours coexist.
+    """
+    _GRANT_PORTS = frozenset({"tools", "skills", "mcp"})
+    for edge in graph.edges:
+        if edge.source != node_id:
+            continue
+        if edge.target_handle not in _GRANT_PORTS:
+            continue
+        target_info = node_infos.get(edge.target)
+        if target_info is None:
+            continue
+        # Verify the port actually exists on the target definition
+        # (defends against stale graphs referencing removed ports).
+        if not any(
+            p.id == edge.target_handle
+            for p in target_info.definition.input_ports
+        ):
+            continue
+        return True
+    return False
+
+
 def _check_reachability(
     graph: WorkflowGraph,
     node_infos: dict[str, _NodeInfo],
@@ -511,6 +558,13 @@ def _check_reachability(
 ) -> None:
     for node in graph.nodes:
         if node.id not in reachable:
+            # Capability providers are exempt: they declare an agent's
+            # available tools/skills/mcp without participating in the
+            # execution flow. Their id is synced into
+            # ``agent.run.allowed_tools`` by the frontend, so they
+            # never need to fire.
+            if _is_capability_provider(node.id, node_infos, graph):
+                continue
             issues.append(
                 GraphIssue(
                     code=Codes.UNREACHABLE_NODE,
@@ -661,5 +715,6 @@ __all__ = [
     "Codes",
     "GraphIssue",
     "Severity",
+    "_is_capability_provider",
     "validate_graph",
 ]

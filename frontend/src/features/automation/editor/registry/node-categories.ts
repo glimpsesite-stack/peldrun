@@ -19,6 +19,7 @@ import {
   MessageSquare,
   Play,
   Sparkles,
+  Wrench,
   Zap,
   type LucideIcon,
 } from "lucide-react";
@@ -66,6 +67,12 @@ export const nodeCategories: Record<string, NodeCategoryMeta> = {
     color: "pink",
     icon: Sparkles,
     order: 40,
+  },
+  tools: {
+    label: "Tools",
+    color: "orange",
+    icon: Wrench,
+    order: 50,
   },
   advanced: {
     label: "Advanced",

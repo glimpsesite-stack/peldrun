@@ -53,6 +53,12 @@ interface Props {
   providerId: string;
   modelId: string;
   onChange: (next: { providerId: string; modelId: string }) => void;
+  /**
+   * Use smaller text sizes and padding when embedded in narrow
+   * layouts (e.g. the automation node config sidebar). Defaults
+   * to false to preserve the existing settings-page appearance.
+   */
+  compact?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -114,7 +120,12 @@ function CapabilityBadges({ caps }: { caps: Caps }) {
 // Component
 // ---------------------------------------------------------------------------
 
-export function ModelSelector({ providerId, modelId, onChange }: Props) {
+export function ModelSelector({
+  providerId,
+  modelId,
+  onChange,
+  compact = false,
+}: Props) {
   const { byProvider, loading, error, reload } = useAvailableModels();
 
   const [providerOpen, setProviderOpen] = useState(false);
@@ -166,12 +177,38 @@ export function ModelSelector({ providerId, modelId, onChange }: Props) {
       ? "Pick provider first"
       : "Select model";
 
+  // Shared class tokens so every branch respects `compact` without
+  // duplicating ternaries at every call site. The non-compact
+  // variants must stay byte-for-byte identical to the previous
+  // class strings, so the settings-page rendering does not shift.
+  const triggerClass = `w-full ${
+    compact ? "px-2 py-1.5 text-xs" : "px-2.5 py-1.5 text-sm"
+  } bg-background border border-border rounded-md flex items-center justify-between gap-2 hover:border-rb/40 transition-colors`;
+  const triggerDisabledClass = `${triggerClass} disabled:opacity-60 disabled:cursor-not-allowed`;
+  const fallbackInputClass = `w-full ${
+    compact ? "px-2 py-1.5 text-xs" : "px-2.5 py-1.5 text-sm"
+  } bg-background border border-border rounded-md`;
+  const skeletonClass = `bg-muted rounded-md animate-pulse ${
+    compact ? "h-8" : "h-9"
+  }`;
+  // Popovers are portalled to `document.body`, so their width is
+  // independent of the narrow node-config sidebar that hosts the
+  // trigger. In compact mode we widen them to give long provider
+  // and model ids enough room to render on one line. The
+  // non-compact width is preserved exactly for the settings page.
+  const providerPopoverClass = `${
+    compact ? "w-[380px]" : "w-[400px]"
+  } p-1 max-h-[340px] overflow-y-auto`;
+  const modelPopoverClass = `${
+    compact ? "w-[440px]" : "w-[400px]"
+  } p-1 max-h-[340px] overflow-y-auto`;
+
   // ── Loading skeleton ──
   if (loading) {
     return (
       <div className="grid grid-cols-2 gap-3">
-        <div className="h-9 bg-muted rounded-md animate-pulse" />
-        <div className="h-9 bg-muted rounded-md animate-pulse" />
+        <div className={skeletonClass} />
+        <div className={skeletonClass} />
       </div>
     );
   }
@@ -215,7 +252,7 @@ export function ModelSelector({ providerId, modelId, onChange }: Props) {
                 onChange({ providerId: e.target.value, modelId })
               }
               placeholder="e.g. openai"
-              className="w-full px-2.5 py-1.5 bg-background border border-border rounded-md text-sm"
+              className={fallbackInputClass}
             />
           </div>
           <div>
@@ -227,7 +264,7 @@ export function ModelSelector({ providerId, modelId, onChange }: Props) {
                 onChange({ providerId, modelId: e.target.value })
               }
               placeholder="e.g. gpt-4o-mini"
-              className="w-full px-2.5 py-1.5 bg-background border border-border rounded-md text-sm"
+              className={fallbackInputClass}
             />
           </div>
         </div>
@@ -252,7 +289,7 @@ export function ModelSelector({ providerId, modelId, onChange }: Props) {
             <PopoverTrigger asChild>
               <button
                 type="button"
-                className="w-full px-2.5 py-1.5 bg-background border border-border rounded-md text-sm flex items-center justify-between gap-2 hover:border-rb/40 transition-colors"
+                className={triggerClass}
               >
                 <span className="flex items-center gap-2 min-w-0">
                   {providerId && (
@@ -276,7 +313,7 @@ export function ModelSelector({ providerId, modelId, onChange }: Props) {
             </PopoverTrigger>
             <PopoverContent
               align="start"
-              className="w-[300px] p-1 max-h-[340px] overflow-y-auto"
+              className={providerPopoverClass}
             >
               {byProvider.length === 0 ? (
                 <p className="text-xs text-muted-foreground px-2 py-3 text-center">
@@ -330,7 +367,7 @@ export function ModelSelector({ providerId, modelId, onChange }: Props) {
               <button
                 type="button"
                 disabled={!providerId || selectedModels.length === 0}
-                className="w-full px-2.5 py-1.5 bg-background border border-border rounded-md text-sm flex items-center justify-between gap-2 hover:border-rb/40 transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+                className={triggerDisabledClass}
               >
                 <span
                   className={`truncate ${
@@ -349,7 +386,7 @@ export function ModelSelector({ providerId, modelId, onChange }: Props) {
             </PopoverTrigger>
             <PopoverContent
               align="start"
-              className="w-[340px] p-1 max-h-[340px] overflow-y-auto"
+              className={modelPopoverClass}
             >
               {selectedModels.length === 0 ? (
                 <p className="text-xs text-muted-foreground px-2 py-3 text-center">

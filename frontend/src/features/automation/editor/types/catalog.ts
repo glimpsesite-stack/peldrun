@@ -61,7 +61,8 @@ export type UISchemaFieldType =
   | "json"
   | "credential_selector"
   | "file_selector"
-  | "model_selector";
+  | "model_selector"
+  | "array";
 
 export interface UISchemaSelectOption {
   value: string;
@@ -79,10 +80,37 @@ export interface UISchemaField {
   options?: UISchemaSelectOption[];
   /** Default value shown when a node is first dropped onto the canvas. */
   default?: unknown;
+  /**
+   * Optional grouping hint. Fields with `group: "advanced"` are
+   * rendered inside a collapsed-by-default section at the bottom
+   * of the form, keeping primary parameters above the fold.
+   */
+  group?: string;
+  /**
+   * Name of the input port that, when connected, overrides this
+   * parameter at execution time. The config panel uses this to
+   * render a "from port" badge so the user understands why the
+   * parameter may be ignored during a run.
+   */
+  overridden_by_port?: string;
 }
 
 export interface UISchema {
   fields: UISchemaField[];
+  /**
+   * When `true`, the node is a **capability declaration** rather
+   * than an execution step: it exposes a single `tools` output
+   * that feeds an agent's `tools` input, and has no meaningful
+   * input of its own.
+   *
+   * The backend still declares a placeholder `input` port (a
+   * construction-time constraint in `NodeDefinition`), but the
+   * canvas component hides it so the node renders as a pure
+   * source — the user only sees the `tools` handle.
+   */
+  capability_provider?: boolean;
+    /** Optional runtime tool id (e.g. `web_search`). */
+  tool_id?: string;
 }
 
 /**

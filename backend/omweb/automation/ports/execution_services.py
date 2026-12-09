@@ -122,6 +122,40 @@ class ExecutionServices:
     knowledge_source: KnowledgeSearchPort | None = None
     memory_source: MemorySourcePort | None = None
     project_context: ProjectContextPort | None = None
+    notebook_source: Any | None = None
+    """Filesystem-backed project notebook adapter (Phase 5).
+
+    Reads Markdown files from ``<workspace>/notebook/``. Typed
+    as ``Any`` (rather than a concrete adapter class) to keep
+    this ports module free of an import back to the adapters
+    layer — a cleaner hexagonal boundary than the P0-2 imports
+    that already accept this trade-off.
+
+    Consumers read ``list_notebooks`` and ``read_notebook``
+    from this object. ``None`` for global automations, and any
+    node that needs it will fail at
+    ``require_notebook_source()`` with a clear message.
+    """
+    tool_registry: Any | None = None
+    """Platform tool registry (Phase 4).
+
+    The same ``web_tool_registry`` singleton used by the chat
+    dispatcher. Gives nodes access to every built-in tool
+    (``web_search``, ``http_fetch``, ``bash``,
+    ``str_replace_editor``, ...) and any bundle-installed tool
+    without running the full agent loop.
+
+    Notable consumers:
+      * ``web.search`` (Phase 4) — resolves ``web_search`` via
+        ``resolve_tool_runtime`` and invokes it directly.
+      * (planned Phase 5) ``tool.run`` — arbitrary tool by name.
+      * (planned Phase 5) ``mcp.call`` — via
+        ``mcp__<server>__<tool>`` ids.
+
+    When ``None``, nodes that need it fail at
+    ``require_tool_registry()`` with a clear message. The field is
+    scope-independent: both global and project automations see it.
+    """
     agent_runner: AgentRunPort | None = None
     """Headless PELDRUN agent runtime (Phase 3).
 
@@ -258,6 +292,31 @@ class ExecutionServices:
             )
         return self.project_context
 
+    def require_notebook_source(self) -> Any:
+        """Return the notebook adapter, or raise a clear error.
+
+        Nodes that use ``notebook.list`` / ``notebook.read``
+        MUST call this rather than reading
+        ``self.notebook_source`` directly — the error message
+        explicitly names the composition-root wiring requirement
+        so operators know exactly what to check.
+        """
+        if self.notebook_source is None:
+            from omweb.automation.shared.errors import ExecutionError
+
+            raise ExecutionError(
+                "This node requires a NotebookSource, but none is "
+                "available in the execution context. Ensure the "
+                "automation is project-scoped and the composition "
+                "root built ExecutionServices with a "
+                "notebook_source.",
+                extra={
+                    "reason": "missing_service",
+                    "service": "notebook_source",
+                },
+            )
+        return self.notebook_source
+
     def require_agent_runner(self) -> AgentRunPort:
         if self.agent_runner is None:
             from omweb.automation.shared.errors import ExecutionError
@@ -273,6 +332,29 @@ class ExecutionServices:
                 },
             )
         return self.agent_runner
+
+    def require_tool_registry(self) -> Any:
+        """Return the tool registry, or raise a clear error.
+
+        Used by nodes that invoke a built-in or bundle tool
+        directly (e.g. ``web.search``). The registry is the same
+        singleton the chat dispatcher uses, so tool settings,
+        provider routing, and circuit breakers are identical.
+        """
+        if self.tool_registry is None:
+            from omweb.automation.shared.errors import ExecutionError
+
+            raise ExecutionError(
+                "This node requires a tool_registry, but none is "
+                "available in the execution context. Ensure the "
+                "composition root wired "
+                "ExecutionServices.tool_registry.",
+                extra={
+                    "reason": "missing_service",
+                    "service": "tool_registry",
+                },
+            )
+        return self.tool_registry
 
 
 __all__ = ["ExecutionServices"]

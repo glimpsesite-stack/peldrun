@@ -68,7 +68,7 @@ AI_TASK_DEFINITION = NodeDefinition(
             "output_schema": {
                 "type": "object",
                 "default": {"type": "object"},
-                "description": "JSON Schema the response must satisfy.",
+                "description": "JSON Schema the response must satisfy. properties:reply:type:string,required:reply,type:object",
             },
             "max_output_tokens": {
                 "type": "integer",

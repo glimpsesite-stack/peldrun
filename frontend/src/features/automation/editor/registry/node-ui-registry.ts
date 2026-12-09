@@ -43,6 +43,16 @@ export const fallbackNodeComponent = ActionNode;
  * reference per render, defeating the purpose.
  */
 export const nodeTypes: NodeTypes = {
+  // ── Fallback ──────────────────────────────────────────────────────
+  // React Flow looks for the literal key "default" when a node's
+  // `type` is not present in this map. Without it, React Flow falls
+  // back to its built-in blank node, which renders as an empty box
+  // with handles — exactly the "blank node" symptom. `ActionNode`
+  // already reads `data.typeId` and renders the correct icon /
+  // label, so using it here gives every unregistered type a
+  // meaningful appearance until a dedicated component is added.
+  default: ActionNode,
+
   // ── Trigger ───────────────────────────────────────────────────────
   "core.trigger.start": TriggerNode,
 
@@ -61,6 +71,20 @@ export const nodeTypes: NodeTypes = {
   "telegram.sendMessage": ActionNode,
   "email.send": ActionNode,
   "ai.task": ActionNode,
+
+  // ── AI (runtime agent) ────────────────────────────────────────────
+  "agent.run": ActionNode,
+
+  // ── Tools ─────────────────────────────────────────────────────────
+  // `web.search` is the tool consumer; the three `.provider` nodes
+  // are producers of id lists (tools / skills / MCP servers). All
+  // of them render through the generic ActionNode, which draws
+  // the correct number of input/output handles from the catalog
+  // definition at render time.
+  "web.search": ActionNode,
+  "tools.provider": ActionNode,
+  "skills.provider": ActionNode,
+  "mcp.provider": ActionNode,
 };
 
 /**

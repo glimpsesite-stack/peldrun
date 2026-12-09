@@ -102,6 +102,11 @@ class Connection:
     last_tested_result: dict[str, Any] | None
     revision: int
     deleted_at: str | None
+    # When True, ConnectorPoller restarts this connection at
+    # server boot. Manual Start flips it to True; manual Stop
+    # flips it to False. Disabling the connection
+    # (status='disabled') is the permanent off switch.
+    auto_start: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -585,6 +590,33 @@ class SqlConnectorRepository:
         await self._session.flush()
         return self._to_connection_dto(row)
 
+    async def set_auto_start(
+        self, connection_id: str, *, auto_start: bool
+    ) -> None:
+        """Update the ``auto_start`` flag on a connection.
+
+        Bypasses the optimistic-concurrency path on purpose: this
+        flag reflects manual user intent (Start=True, Stop=False),
+        not a state transition that races against other writers.
+        The ``revision`` column is intentionally left untouched so
+        an in-flight edit started before this flip does not
+        trigger a spurious ConcurrencyError.
+
+        Uses a targeted UPDATE rather than the full ORM load path
+        because the callers (start_connection_endpoint /
+        stop_connection_endpoint) already hold a live session and
+        only need the single column changed.
+        """
+        from sqlalchemy import update as _update
+
+        stmt = (
+            _update(ConnectionModel)
+            .where(ConnectionModel.id == connection_id)
+            .values(auto_start=bool(auto_start))
+        )
+        await self._session.execute(stmt)
+        await self._session.flush()
+
     # ------------------------------------------------------------------
     # Secrets
     # ------------------------------------------------------------------
@@ -860,6 +892,7 @@ class SqlConnectorRepository:
             last_tested_result=last_tested_result,
             revision=row.revision,
             deleted_at=row.deleted_at,
+            auto_start=getattr(row, "auto_start", True),
         )
 
     @staticmethod

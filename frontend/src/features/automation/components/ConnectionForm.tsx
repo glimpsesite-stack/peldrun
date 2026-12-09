@@ -40,9 +40,11 @@ import {
   splitConfigAndSecrets,
   type ManifestField,
 } from "../lib/schema-form";
+import { MaxCertificateBanner } from "./MaxCertificateBanner";
 
 interface Props {
   manifest: unknown;
+  packageKey?: string;
   initialConfig?: Record<string, unknown>;
   submitting?: boolean;
   submitLabel?: string;
@@ -55,6 +57,7 @@ interface Props {
 
 export function ConnectionForm({
   manifest,
+  packageKey,
   initialConfig,
   submitting,
   submitLabel = "Save",
@@ -147,6 +150,8 @@ export function ConnectionForm({
 
   return (
     <form onSubmit={handleSubmit} className="space-y-4">
+      {packageKey === "max" && <MaxCertificateBanner />}
+
       {fields.map((field) => (
         <FieldInput
           key={field.key}
