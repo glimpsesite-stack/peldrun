@@ -10,6 +10,8 @@ import React, {
   useState,
 } from "react";
 import NeuralLoaderV3 from "@/components/NeuralLoaderV3";
+import BrainNetwork from "@/components/BrainNetwork";
+
 import {
   Bot,
   MessageSquare,
@@ -917,9 +919,17 @@ export function ChatLanding({
       : `Chat directly with ${displayProvider} (${displayModel})...`;
 
   return (
+
+
+
     <div className="glow-wrapper flex-1 flex flex-col items-center justify-center p-6 text-center max-w-3xl mx-auto w-full font-sans relative">
+
+
       <div className="flex items-center justify-center chatlanding-neuralloader">
+
         <NeuralLoaderV3 size={100} color="blue" speed={30} />
+        <BrainNetwork width="min(90vw,100px)" />
+
       </div>
 
       <h1 className="font-serif text-3xl sm:text-5xl font-normal text-black dark:text-white tracking-tight mb-4">

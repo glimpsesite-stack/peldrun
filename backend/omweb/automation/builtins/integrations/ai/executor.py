@@ -23,28 +23,68 @@ from omweb.automation.ports.node_executor import (
 from omweb.automation.shared.errors import ExecutionError
 
 
-def _coerce_model_selection(raw: Any) -> ModelSelection | None:
+def _coerce_model_selection(
+    raw: Any,
+    *,
+    data_context: dict[str, Any] | None = None,
+) -> ModelSelection | None:
+    """Coerce ``raw`` into a ``ModelSelection``, with optional templating.
+
+    P1-4: when ``data_context`` is provided, every string field
+    (``provider_id``, ``model_id``, ``connection_id``) is passed
+    through ``substitute()``. This lets a workflow route to a
+    different provider/model per run:
+
+        "model": {
+          "provider_id": "{{trigger.provider}}",
+          "model_id": "{{trigger.model}}"
+        }
+
+    Templates that resolve to an empty string are treated as
+    missing (``None``) so a conditional template like
+    ``"{{trigger.connection_id}}"`` degrades gracefully to "use
+    the default connection".
+
+    ``data_context=None`` disables templating -- useful for
+    callers that already know the model is literal.
+    """
     if raw is None:
         return None
     if isinstance(raw, ModelSelection):
         return raw
     if not isinstance(raw, dict):
         return None
-    provider_id = raw.get("provider_id")
-    model_id = raw.get("model_id")
-    if not isinstance(provider_id, str) or not provider_id.strip():
+
+    def _resolve_str(value: Any) -> str | None:
+        if not isinstance(value, str):
+            return None
+        if data_context is not None:
+            value = substitute(value, data_context)
+            if not isinstance(value, str):
+                value = str(value)
+        stripped = value.strip()
+        # If the result still contains ``{{``, the template did
+        # NOT resolve -- ``substitute`` leaves unknown placeholders
+        # intact (a deliberate safety choice: it never silently
+        # deletes text the user typed). From the caller's
+        # perspective this is equivalent to "no value supplied",
+        # so we return ``None`` and let the fallback path (default
+        # model / default connection) apply.
+        if "{{" in stripped:
+            return None
+        return stripped if stripped else None
+
+    provider_id = _resolve_str(raw.get("provider_id"))
+    model_id = _resolve_str(raw.get("model_id"))
+    if not provider_id or not model_id:
         return None
-    if not isinstance(model_id, str) or not model_id.strip():
-        return None
-    connection_id = raw.get("connection_id")
+
+    connection_id = _resolve_str(raw.get("connection_id"))
+
     return ModelSelection(
-        provider_id=provider_id.strip(),
-        model_id=model_id.strip(),
-        connection_id=(
-            connection_id.strip()
-            if isinstance(connection_id, str) and connection_id.strip()
-            else None
-        ),
+        provider_id=provider_id,
+        model_id=model_id,
+        connection_id=connection_id,
     )
 
 
@@ -81,7 +121,16 @@ class AiTaskExecutor:
             )
 
         params = node.parameters or {}
-        node_model = _coerce_model_selection(params.get("model"))
+        ctx = context.data_context
+
+        # P1-4: resolve model with template substitution against
+        # the run's data context. This lets a workflow route to
+        # different providers per run, e.g.:
+        #   "model": {"provider_id": "{{trigger.provider}}", ...}
+        node_model = _coerce_model_selection(
+            params.get("model"),
+            data_context=ctx,
+        )
         default_model = _coerce_model_selection(
             getattr(context.services, "default_model", None)
         )
@@ -97,7 +146,25 @@ class AiTaskExecutor:
                 },
             )
 
-        ctx = context.data_context
+        # P1-4: enforce the definition's provider allowlist, if
+        # declared. ``None`` means "no restriction"; an empty
+        # tuple means "nothing allowed" (defensive: a
+        # mis-configured definition fails fast with a clear
+        # message instead of silently running with a wrong
+        # provider).
+        allowed = getattr(definition, "allowed_providers", None)
+        if allowed is not None and model.provider_id not in allowed:
+            raise ExecutionError(
+                f"Node {node.id!r} (ai.task) resolved to provider "
+                f"{model.provider_id!r}, which is not in the "
+                f"allowed_providers list {allowed!r}.",
+                extra={
+                    "reason": "provider_not_allowed",
+                    "node_id": node.id,
+                    "provider_id": model.provider_id,
+                    "allowed_providers": list(allowed),
+                },
+            )
         raw_system = params.get("system_prompt", "")
         raw_user = params.get("user_prompt")
         if not isinstance(raw_user, str) or not raw_user.strip():

@@ -72,6 +72,8 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from types import SimpleNamespace
+from typing import Any
 
 from omweb.automation.application.runs.create import create_run
 from omweb.automation.domain.automation.status import AutomationStatus
@@ -93,6 +95,49 @@ from omweb.automation.shared.idempotency import run_key
 logger = logging.getLogger(
     "omweb.automation.triggers.event_intake"
 )
+
+
+# ---------------------------------------------------------------------------
+# Global-scope sentinel
+# ---------------------------------------------------------------------------
+
+GLOBAL_SCOPE_ID: str = "00000000-0000-0000-0000-000000000000"
+"""Sentinel UUID representing the "global" (project-less) scope.
+
+The support model (Contact/Case) accepts ``project_id`` as a
+non-empty string — the entities themselves accept ``None``, but
+``process_inbound_message`` and ``match_or_create_case`` both
+reject an empty value. Rather than force every downstream use
+case to grow a ``None``-branch today, we substitute this
+well-known UUID when the automation has no project.
+
+Properties of this UUID:
+  * All-zero — visually unmistakable in the DB.
+  * RFC 4122-valid — passes any UUID-column constraint.
+  * Reserved: NO real project should ever be created with this
+    id. If that ever happens, the migration that retires this
+    sentinel will need to disambiguate (see plan §C4).
+
+Migration path (future):
+  When ``support_repo`` learns to handle ``project_id IS NULL``
+  in its WHERE clauses, this constant is dropped and
+  ``process_inbound_message``/``match_or_create_case`` accept
+  ``None`` directly. All existing rows with this UUID are then
+  rewritten to NULL in one migration step.
+"""
+
+
+def _effective_project_id(project_id: str | None) -> str:
+    """Map ``None`` to ``GLOBAL_SCOPE_ID`` for support ingestion.
+
+    Returns ``project_id`` unchanged when non-empty. Centralized
+    here so callers do not sprinkle the fallback at every call
+    site (three call sites today, more later).
+    """
+    if project_id is None:
+        return GLOBAL_SCOPE_ID
+    pid = project_id.strip()
+    return pid if pid else GLOBAL_SCOPE_ID
 
 
 # ---------------------------------------------------------------------------
@@ -237,6 +282,22 @@ async def ingest_inbound_message(
 # ---------------------------------------------------------------------------
 
 
+# NOTE: ``_inbound_proxy`` was replaced by the shared
+# ``inbound_proxy`` in ``payload_proxy.py``, which handles
+# multiple historical payload shapes (see its docstring). The
+# wrapper below preserves the call sites' signatures while
+# delegating to the shared implementation.
+from omweb.automation.application.triggers.payload_proxy import (
+    inbound_proxy as _shared_inbound_proxy,
+    lookup_connection_channel_kind as _lookup_connection_channel_kind,
+)
+
+
+def _inbound_proxy(payload: dict[str, Any]) -> Any:
+    """Backwards-compatible wrapper — see ``payload_proxy.py``."""
+    return _shared_inbound_proxy(payload)
+
+
 async def dispatch_inbound_event(
     *,
     event: InboxEvent,
@@ -247,6 +308,7 @@ async def dispatch_inbound_event(
     queue: DurableQueue,
     now_iso: str,
     retry_after_seconds: int = 30,
+    session: Any | None = None,
 ) -> DispatchResult:
     """Fan a claimed event out to every matching subscription.
 
@@ -264,6 +326,14 @@ async def dispatch_inbound_event(
         queue: Forwarded to ``create_run``.
         now_iso: ISO 8601 UTC timestamp.
         retry_after_seconds: Backoff for the failed attempt.
+        session: Optional ``AsyncSession``. When provided AND
+            a subscription carries a ``project_id``, the message
+            is ingested into the support model
+            (``process_inbound_message``) using this session so
+            that contact/case creation and run creation share
+            one transaction. Pass ``None`` (default) to skip
+            support integration — tests and dry-run dispatches
+            use this.
 
     Returns:
         ``DispatchResult`` with the run ids and skipped ids.
@@ -310,14 +380,128 @@ async def dispatch_inbound_event(
                 )
                 continue
 
+            # (P0-5 v2) Support records are registered BEFORE the
+            # routing loop, once per distinct EFFECTIVE project
+            # scope present across ALL subscriptions of this
+            # event -- including subscriptions whose automation
+            # has been deleted. Global-scope subscriptions
+            # (project_id=None) map to ``GLOBAL_SCOPE_ID`` so
+            # contacts/cases are still produced for installations
+            # that operate entirely outside the projects system.
+            #
+            # This decouples "civil registry" (contact/case) from
+            # "routing" (run creation): a user who messages a bot
+            # whose automation was removed still appears in the
+            # contacts list; the operator can act on it manually
+            # even though no run fired.
+            #
+            # Idempotency: process_inbound_message is find-or-
+            # create (contact) and match-or-create (case), so
+            # re-dispatch after a retry produces no duplicates.
+            #
+            # Failure isolation: a failure here is logged and
+            # skipped; routing still runs. A run without
+            # contact_id/case_id in its payload is valid.
+            support_by_project: dict[str, tuple[str, str]] = {}
+            if session is not None:
+                # Determine every effective scope that needs a
+                # support record. ``GLOBAL_SCOPE_ID`` is included
+                # whenever at least one subscription is
+                # global-scope.
+                effective_scopes: set[str] = set()
+                for sub_for_support in subscriptions:
+                    pid = getattr(sub_for_support, "project_id", None)
+                    effective_scopes.add(_effective_project_id(pid))
+                if not effective_scopes:
+                    # No subscriptions at all. Still register the
+                    # contact/case under the global scope so a
+                    # message arriving on a connection with no
+                    # matching automation is not silently lost.
+                    effective_scopes.add(GLOBAL_SCOPE_ID)
+
+                # Look up the connection's channel_kind ONCE —
+                # it supplies the ``channel_kind`` fallback when
+                # the payload lacks it (which is the case for
+                # rows written directly by ``connector_poller``).
+                _connection_channel_kind = (
+                    await _lookup_connection_channel_kind(
+                        session, event.connection_id
+                    )
+                )
+                # Build the proxy ONCE per event (not per scope);
+                # the scope only affects project_id, not the
+                # message shape.
+                _proxy = _shared_inbound_proxy(
+                    event.payload,
+                    event_type=event.event_type,
+                    connection_channel_kind=_connection_channel_kind,
+                )
+
+                for scope_id in effective_scopes:
+                    try:
+                        from omweb.automation.application.support.process_message import (
+                            process_inbound_message,
+                        )
+                        support_result = await process_inbound_message(
+                            session=session,
+                            project_id=scope_id,
+                            connection_id=event.connection_id,
+                            inbound=_proxy,
+                            now_iso=now_iso,
+                        )
+                        support_by_project[scope_id] = (
+                            support_result.contact.id,
+                            support_result.case.id,
+                        )
+                        logger.info(
+                            "event_intake.support_records_created",
+                            extra={
+                                "event_id": event.id,
+                                "scope_id": scope_id,
+                                "is_global": (
+                                    scope_id == GLOBAL_SCOPE_ID
+                                ),
+                                "contact_id": (
+                                    support_result.contact.id
+                                ),
+                                "case_id": support_result.case.id,
+                                "is_new_contact": (
+                                    support_result.is_new_contact
+                                ),
+                                "is_new_case": (
+                                    support_result.is_new_case
+                                ),
+                            },
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "event_intake.support_ingest_failed",
+                            extra={
+                                "event_id": event.id,
+                                "scope_id": scope_id,
+                                "error": str(exc),
+                            },
+                        )
+
+            # Per-subscription routing. Each run gets the
+            # contact/case that belong to ITS OWN scope. A run's
+            # payload thus never leaks a cross-scope contact_id.
             idem = run_key(sub.automation_id, event.id)
+            run_payload = dict(event.payload)
+            _sub_scope = _effective_project_id(
+                getattr(sub, "project_id", None)
+            )
+            if _sub_scope in support_by_project:
+                contact_id, case_id = support_by_project[_sub_scope]
+                run_payload["contact_id"] = contact_id
+                run_payload["case_id"] = case_id
             run = await create_run(
                 automation_id=sub.automation_id,
                 workflow_version=automation.workflow_version,
                 trigger_kind="event",
                 idempotency_key=idem,
                 trigger_event_id=event.id,
-                input_payload=event.payload,
+                input_payload=run_payload,
                 now_iso=now_iso,
                 run_repo=run_repo,
                 queue=queue,
@@ -381,6 +565,7 @@ async def dispatch_inbound_event(
 
 
 __all__ = [
+    "GLOBAL_SCOPE_ID",
     "DispatchResult",
     "IngestResult",
     "dispatch_inbound_event",

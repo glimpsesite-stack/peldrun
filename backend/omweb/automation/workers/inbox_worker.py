@@ -137,6 +137,15 @@ class InboxWorker:
                     retry_after_seconds=(
                         self._retry_after_seconds
                     ),
+                    # P0-5: pass the worker's session so that
+                    # support-model ingestion
+                    # (contact/case creation) shares this
+                    # transaction with run creation. This is
+                    # the "same session and transaction" rule
+                    # from the plan — a failed run creation
+                    # rolls back the contact/case inserts too,
+                    # preventing orphaned support records.
+                    session=sess,
                 )
             except Exception:
                 # Already logged and marked failed by the use

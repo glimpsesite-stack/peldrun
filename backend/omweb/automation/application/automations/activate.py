@@ -183,6 +183,51 @@ async def _transition(
             "to_revision": updated.revision,
         },
     )
+
+    # P0-3a: propagate the status change to every schedule
+    # belonging to this automation.
+    #
+    # Best-effort: a sync failure must NOT roll back the
+    # automation transition — the operator's primary intent
+    # (pause or enable the automation) has already committed.
+    # Failures are logged inside ``sync_schedules_for_status_change``
+    # and never re-raised. The lazy import keeps a broken sync
+    # module from breaking every status transition.
+    try:
+        from omweb.automation.application.schedules.sync import (
+            sync_schedules_for_status_change,
+        )
+
+        sched_changed, sched_errors = (
+            await sync_schedules_for_status_change(
+                session=session,
+                automation_id=automation_id,
+                target_status=target,
+                now_iso=now_iso,
+            )
+        )
+        if sched_changed or sched_errors:
+            logger.info(
+                "automation.schedule_sync_applied",
+                extra={
+                    "automation_id": automation_id,
+                    "operation": op_name,
+                    "target_status": target.value,
+                    "schedules_changed": sched_changed,
+                    "schedules_errors": sched_errors,
+                },
+            )
+    except Exception as exc:  # noqa: BLE001 — best-effort follow-up
+        logger.warning(
+            "automation.schedule_sync_failed",
+            extra={
+                "automation_id": automation_id,
+                "operation": op_name,
+                "target_status": target.value,
+                "error": str(exc),
+            },
+        )
+
     return updated
 
 

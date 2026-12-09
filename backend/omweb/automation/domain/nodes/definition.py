@@ -29,6 +29,7 @@ from omweb.automation.domain.nodes.ports import (
     PortDefinition,
     validate_ports,
 )
+from omweb.automation.domain.workflow.step import RetryPolicy
 from omweb.automation.shared.errors import ValidationError
 
 
@@ -126,6 +127,59 @@ class NodeDefinition:
     supports_retry: bool = True
     supports_timeout: bool = True
     requires_credentials: bool = False
+    credential_refs: tuple[str, ...] = ()
+    default_retry: RetryPolicy | None = None
+    allowed_providers: tuple[str, ...] | None = None
+    """Optional allowlist of provider ids this node type may use
+    (P1-4).
+
+    When ``None`` (default), any provider registered with the
+    automation's vault is permitted. When a tuple is supplied,
+    a node instance whose ``model.provider_id`` is not in the
+    tuple is REJECTED at run time with a clear
+    ``ExecutionError``.
+
+    This is the "SMTP server for a mail client" pattern: the
+    node type declares its capability boundary, the operator
+    cannot inadvertently route a task to a provider the node
+    was never designed for (e.g., a summarization node
+    accidentally configured with a specialized embedding
+    provider).
+
+    An empty tuple is a valid value meaning "no providers
+    allowed" -- useful for placeholder nodes during
+    development. Prefer ``None`` when intent is "no
+    restriction."
+    """
+    """Default retry policy for this node type (P1-2).
+
+    When set, ``GraphExecutor`` wraps ``executor.execute()`` in
+    a retry loop bounded by ``max_attempts`` with exponential
+    backoff. When ``None``, the runtime uses
+    ``DEFAULT_NODE_RETRY_POLICY`` (3 attempts, 1s/2s backoff,
+    capped at 30s).
+
+    ``supports_retry=False`` on the node OVERRIDES this field:
+    the executor performs a single attempt regardless.
+
+    Only transient errors (see
+    ``domain.execution.retry.is_transient_error``) trigger a
+    retry. Permanent errors fail the node immediately.
+    """
+    """Stable identifiers of credential entries this node type
+    consumes. Each entry is a key into the per-run resolved
+    credential map (see ``ExecutionContext.credentials``).
+
+    The composition root resolves these per-run via the
+    ``SecretStore`` and passes the resulting ``{key: value}``
+    dict into the ``GraphExecutor``. Empty tuple means the node
+    declares no credential dependencies.
+
+    ``requires_credentials=True`` with an empty
+    ``credential_refs`` is a configuration bug. It is caught at
+    graph compile time (see
+    ``domain/workflow/graph_validation.py``) so that no run
+    ever starts with an unresolvable dependency."""
 
     # ------------------------------------------------------------------
     # Validation

@@ -133,6 +133,7 @@ from omweb.automation.ports.execution_scheduler import (
 from omweb.automation.shared.clock import SystemClock, to_iso
 from omweb.automation.shared.db.session import DatabaseConfig
 from omweb.automation.shared.errors import ConcurrencyError
+from omweb.automation.shared.signals import RunPausedForApproval
 
 
 logger = logging.getLogger("omweb.automation.run_worker")
@@ -141,6 +142,17 @@ logger = logging.getLogger("omweb.automation.run_worker")
 # ---------------------------------------------------------------------------
 # Types
 # ---------------------------------------------------------------------------
+
+
+CredentialResolver = Callable[
+    [tuple[str, ...], "str | None"], Awaitable[dict[str, str]]
+]
+"""Async resolver for per-node credentials.
+
+Alias of ``graph_executor.CredentialResolver`` — re-exported
+here so the ``RunWorker`` constructor and the composition root
+share a single type without importing the executor module.
+"""
 
 
 DispatcherFactory = Callable[[Run, Automation, AsyncSession], StepDispatcher]
@@ -228,6 +240,7 @@ class RunWorker:
         # --- V2 runtime (new) ---
         catalog: NodeCatalog | None = None,
         service_factory: ServiceFactory | None = None,
+        credential_resolver: CredentialResolver | None = None,
         # --- V1 runtime (legacy, kept for backward compat) ---
         workflow_loader: WorkflowLoader | None = None,
         dispatcher: StepDispatcher | None = None,
@@ -288,6 +301,7 @@ class RunWorker:
         self._mode = "v2" if has_v2_params else "v1"
         self._catalog = catalog
         self._service_factory = service_factory
+        self._credential_resolver = credential_resolver
         self._workflow_loader = workflow_loader
         self._dispatcher = dispatcher
         self._dispatcher_factory = dispatcher_factory
@@ -462,19 +476,35 @@ class RunWorker:
             )
             run = running
         elif run.status is RunStatus.WAITING_APPROVAL:
-            await self._fail_run_and_queue(
-                run_repo=run_repo,
-                run=run,
-                scheduler=scheduler,
-                leased=leased,
-                error={
-                    "code": "approval_not_supported_in_v2",
-                    "message": (
-                        "Run is waiting for approval, but the "
-                        "approval flow is not yet wired into the "
-                        "V2 graph runtime."
-                    ),
+            # P1-1: the run is paused awaiting approval. We do
+            # NOT execute — no work is ready until the approval
+            # is decided. We also do NOT fail — the approval
+            # flow (resume_run_after_approval) will transition
+            # the run to RUNNING and enqueue a FRESH queue item
+            # once a decision is made.
+            #
+            # The current queue item is COMPLETED (not failed)
+            # so it does not block the queue. It will be
+            # replaced by resume_run_after_approval's enqueue.
+            #
+            # Corrupted-state caveat: this branch is reachable
+            # only if a queue item exists for a run that is
+            # already WAITING_APPROVAL. Under normal operation,
+            # resume_run_after_approval transitions the run to
+            # RUNNING BEFORE enqueueing, so this branch is
+            # never hit — but completing the item is safe either
+            # way.
+            logger.info(
+                "run_worker.skip_waiting_approval",
+                extra={
+                    "run_id": run.id,
+                    "automation_id": run.automation_id,
                 },
+            )
+            await scheduler.complete(
+                leased.queue_item_id,
+                worker_id=self._worker_id,
+                now_iso=to_iso(self._clock.now()),
             )
             return
         elif run.status is not RunStatus.RUNNING:
@@ -568,6 +598,7 @@ class RunWorker:
             catalog=self._catalog,
             state_store=committing_store,
             scheduler=scheduler,
+            credential_resolver=self._credential_resolver,
         )
 
         # Build ExecutionServices for this run (integration nodes
@@ -613,15 +644,71 @@ class RunWorker:
                     },
                 )
 
-        state = await executor.execute(
-            graph=compiled,
-            run_id=run.id,
-            initial_data=dict(run.input_payload or {}),
-            queue_item_id=leased.queue_item_id,
-            worker_id=self._worker_id,
-            now_fn=lambda: to_iso(self._clock.now()),
-            services=services,
-        )
+        try:
+            state = await executor.execute(
+                graph=compiled,
+                run_id=run.id,
+                initial_data=dict(run.input_payload or {}),
+                queue_item_id=leased.queue_item_id,
+                worker_id=self._worker_id,
+                now_fn=lambda: to_iso(self._clock.now()),
+                services=services,
+            )
+        except RunPausedForApproval as pause_exc:
+            # P1-1: a node paused for approval. The
+            # GraphExecutor already persisted the state (via
+            # mark_run_waiting_approval + save) BEFORE re-
+            # raising. Our job here is only to mirror the pause
+            # onto the Run row so:
+            #
+            #   * The approvals API can list it under the
+            #     operator's queue.
+            #   * resume_run_after_approval can read
+            #     run.error.approval_id to decide the approval.
+            #   * A subsequent lease skips the run (see the
+            #     WAITING_APPROVAL branch above).
+            logger.info(
+                "run_worker.run_paused_for_approval",
+                extra={
+                    "run_id": run.id,
+                    "approval_id": pause_exc.approval_id,
+                    "action_type": pause_exc.action_type,
+                    "step_id": pause_exc.step_id,
+                },
+            )
+            paused = run.with_status(
+                RunStatus.WAITING_APPROVAL,
+                now_iso=to_iso(self._clock.now()),
+                error={
+                    "code": "waiting_approval",
+                    "approval_id": pause_exc.approval_id,
+                    "action_type": pause_exc.action_type,
+                    "step_id": pause_exc.step_id,
+                },
+            )
+            try:
+                await run_repo.update_status(
+                    paused, expected_status=RunStatus.RUNNING
+                )
+            except ConcurrencyError:
+                # Another worker transitioned the run
+                # concurrently (rare with max_concurrency=1).
+                # Recovery: the state is already WAITING_APPROVAL,
+                # so the next lease will hit the skip branch.
+                logger.warning(
+                    "run_worker.pause_concurrency_conflict",
+                    extra={"run_id": run.id},
+                )
+
+            # Complete the queue item — resume_run_after_approval
+            # will enqueue a FRESH one once the approval is
+            # decided.
+            await scheduler.complete(
+                leased.queue_item_id,
+                worker_id=self._worker_id,
+                now_iso=to_iso(self._clock.now()),
+            )
+            return
 
         await self._apply_lifecycle_to_run(
             run_repo=run_repo, run=run, state=state
@@ -674,6 +761,28 @@ class RunWorker:
             )
             await run_repo.update_status(
                 succeeded, expected_status=RunStatus.RUNNING
+            )
+        elif state.lifecycle is RunLifecycle.WAITING_APPROVAL:
+            # Deprecated path: normally the caller catches
+            # RunPausedForApproval and transitions the run
+            # itself. This branch only fires if a buggy
+            # executor set the state without raising — keep
+            # defensively so the run does not get stuck in
+            # RUNNING.
+            approval_id = (
+                (state.failure_reason or {}).get("approval_id")
+                or ""
+            )
+            waiting = run.with_status(
+                RunStatus.WAITING_APPROVAL,
+                now_iso=now,
+                error={
+                    "code": "waiting_approval",
+                    "approval_id": approval_id,
+                },
+            )
+            await run_repo.update_status(
+                waiting, expected_status=RunStatus.RUNNING
             )
         elif state.lifecycle in {
             RunLifecycle.FAILED,
@@ -955,4 +1064,9 @@ class RunWorker:
         return await automation_repo.get(automation_id)
 
 
-__all__ = ["DispatcherFactory", "RunWorker", "ServiceFactory"]
+__all__ = [
+    "CredentialResolver",
+    "DispatcherFactory",
+    "RunWorker",
+    "ServiceFactory",
+]

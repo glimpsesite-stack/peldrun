@@ -195,6 +195,42 @@ async def create_automation(
             },
         )
 
+    # Best-effort schedule sync: materialize any
+    # ``type == "schedule"`` entries in ``automation.triggers``
+    # into ``schedules`` rows so the SchedulerWorker can
+    # dispatch this automation. Same failure-isolation pattern
+    # as the subscription sync above -- a sync failure does not
+    # roll back the automation, and recovery is available via
+    # the update path or the manual /schedules API.
+    try:
+        from omweb.automation.application.schedules.sync import (
+            sync_schedules_for_automation,
+        )
+        sched_created, sched_resumed, sched_paused = (
+            await sync_schedules_for_automation(
+                session=session,
+                automation=automation,
+                now_iso=now_iso,
+            )
+        )
+        logger.info(
+            "automation.created.schedules",
+            extra={
+                "automation_id": automation.id,
+                "created": sched_created,
+                "resumed": sched_resumed,
+                "paused": sched_paused,
+            },
+        )
+    except Exception as exc:
+        logger.warning(
+            "automation.created.schedules_failed",
+            extra={
+                "automation_id": automation.id,
+                "error": str(exc),
+            },
+        )
+
     logger.info(
         "automation.created",
         extra={

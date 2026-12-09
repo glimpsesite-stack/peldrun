@@ -118,6 +118,13 @@ def _attachment_to_dict(att: Any) -> dict[str, Any]:
     dicts. Copy only the fields we want to persist -- never
     blindly ``asdict()`` a domain-boundary object because future
     fields would leak into storage.
+
+    Duck-typed: ``att`` may be an ``Attachment`` DTO, a
+    ``SimpleNamespace`` reconstructed from an inbox payload, or
+    any object exposing the four named attributes. This is what
+    allows ``dispatch_inbound_event`` to replay support
+    ingestion from a serialized event payload without importing
+    the concrete ``Attachment`` class.
     """
     return {
         "filename": att.filename,

@@ -58,7 +58,10 @@ import logging
 from dataclasses import dataclass
 
 from omweb.automation.application.runs.create import create_run
-from omweb.automation.domain.automation.status import AutomationStatus
+from omweb.automation.domain.automation.status import (
+    AutomationStatus,
+    RunStatus,
+)
 from omweb.automation.domain.execution.run import Run
 from omweb.automation.ports.automation_repository import (
     AutomationRepository,
@@ -100,6 +103,135 @@ class IntakeResult:
     skipped: int
     run_ids: tuple[str, ...]
     errors: tuple[tuple[str, str], ...]
+
+
+# ---------------------------------------------------------------------------
+# Concurrency (overlap) policy -- P1-3
+# ---------------------------------------------------------------------------
+
+
+_CONCURRENCY_DEFAULT_MODE = "queue"
+
+
+def _resolve_concurrency_mode(automation) -> str:
+    """Return the effective overlap policy for ``automation``.
+
+    Reads ``automation.concurrency`` (free-form dict, populated
+    by the create/update use cases from the API's ``concurrency``
+    field). Accepted keys, in priority order:
+
+      1. ``on_overlap`` -- primary key.
+      2. ``mode``       -- alias for compact JSON.
+
+    Recognized values (case-insensitive, trimmed):
+
+      * ``"skip"``     -- do NOT create a run when the automation
+                        already has an active run (PENDING /
+                        RUNNING / WAITING_APPROVAL). Advance the
+                        schedule's ``next_fire_at`` to the next
+                        slot so the scheduler does not busy-loop.
+      * ``"queue"``    -- current behavior: create a run
+                        regardless (multiple runs may overlap).
+      * ``"cancel_previous"`` -- NOT IMPLEMENTED. Logged and
+                        treated as ``"queue"`` so behavior does
+                        not regress on a config we cannot honor.
+
+    Defaults to ``"queue"`` when the field is missing, ``None``,
+    not a dict, or carries an unrecognized value. The default
+    is chosen so that existing automations (which have
+    ``concurrency == {}``) keep their current behavior.
+    """
+    raw = getattr(automation, "concurrency", None)
+    if not isinstance(raw, dict):
+        return _CONCURRENCY_DEFAULT_MODE
+    mode = raw.get("on_overlap") or raw.get("mode")
+    if not isinstance(mode, str):
+        return _CONCURRENCY_DEFAULT_MODE
+    mode = mode.strip().lower()
+    if not mode:
+        return _CONCURRENCY_DEFAULT_MODE
+    if mode in ("skip", "queue"):
+        return mode
+    if mode in ("cancel_previous", "cancel_old", "replace"):
+        logger.warning(
+            "intake.concurrency_mode_unsupported",
+            extra={
+                "automation_id": getattr(automation, "id", "?"),
+                "mode": mode,
+                "fallback": "queue",
+            },
+        )
+        return _CONCURRENCY_DEFAULT_MODE
+    logger.warning(
+        "intake.concurrency_mode_unknown",
+        extra={
+            "automation_id": getattr(automation, "id", "?"),
+            "mode": mode,
+            "fallback": "queue",
+        },
+    )
+    return _CONCURRENCY_DEFAULT_MODE
+
+
+async def _has_active_run_in_db(
+    *,
+    run_repo: RunRepository,
+    automation_id: str,
+) -> bool:
+    """Return True if ``automation_id`` has a non-terminal run.
+
+    Uses the CONFIRMED ``RunRepository.list_by_automation`` method
+    (see ``ports/run_repository.py``). For each active status we
+    issue one `limit=1` query — existence is enough, no need to
+    count. On a typical installation with an index on
+    ``(automation_id, status)``, each query is sub-millisecond.
+
+    Active statuses (all four block a "skip" fire):
+
+      * PENDING           — queued, not started
+      * RUNNING           — in-flight
+      * WAITING_APPROVAL  — paused for human decision (P1-1)
+      * WAITING_DELAY     — paused on a ``delay`` node
+
+    Terminal statuses (SUCCEEDED / FAILED / CANCELLED) do NOT
+    block — a completed run does not prevent the schedule from
+    firing again on its next slot.
+
+    Failure handling: any per-status query error is logged at
+    WARNING and the loop continues. If ALL queries fail, we
+    return ``False`` — matching the runtime default of "queue"
+    so a broken query does not silently suppress runs. The
+    upstream ``_resolve_concurrency_mode`` gate is what makes
+    this safe: ``"queue"`` mode never calls this function at
+    all, so a broken query only affects automations that
+    explicitly opted into ``"skip"``.
+    """
+    active_statuses = (
+        RunStatus.PENDING,
+        RunStatus.RUNNING,
+        RunStatus.WAITING_APPROVAL,
+        RunStatus.WAITING_DELAY,
+    )
+    for status in active_statuses:
+        try:
+            runs = await run_repo.list_by_automation(
+                automation_id,
+                status=status,
+                limit=1,
+            )
+        except Exception as exc:
+            logger.warning(
+                "intake.active_run_query_failed",
+                extra={
+                    "automation_id": automation_id,
+                    "status": status.value,
+                    "error": str(exc),
+                },
+            )
+            continue
+        if runs:
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -147,6 +279,14 @@ async def dispatch_due_schedules(
     skipped = 0
     errors: list[tuple[str, str]] = []
 
+    # Tracks automations that fired in THIS pass. Prevents two
+    # schedules for the SAME automation from both firing when
+    # the policy is "skip" -- the first one creates a run, the
+    # second sees the newly-created run through this set
+    # before it would see it in the DB (the run is still
+    # PENDING and uncommitted within the pass).
+    fired_automation_ids: set[str] = set()
+
     for request in requests:
         try:
             outcome = await _process_one(
@@ -156,6 +296,7 @@ async def dispatch_due_schedules(
                 run_repo=run_repo,
                 queue=queue,
                 now_iso=now_iso,
+                fired_automation_ids=fired_automation_ids,
             )
         except Exception as exc:
             logger.exception(
@@ -177,6 +318,7 @@ async def dispatch_due_schedules(
             skipped += 1
         else:
             created_run_ids.extend(outcome)
+            fired_automation_ids.add(request.automation_id)
 
     return IntakeResult(
         claimed=len(requests),
@@ -200,6 +342,7 @@ async def _process_one(
     run_repo: RunRepository,
     queue: DurableQueue,
     now_iso: str,
+    fired_automation_ids: set[str] | None = None,
 ) -> list[str] | None:
     """Process one claimed schedule.
 
@@ -235,6 +378,65 @@ async def _process_one(
             request, next_fire_at=None, now_iso=now_iso
         )
         return None
+
+    # P1-3: overlap / concurrency gate. When the automation's
+    # ``concurrency.on_overlap`` (or legacy ``concurrency.mode``)
+    # is ``"skip"`` and either:
+    #
+    #   * a previous schedule in THIS pass already fired a run
+    #     for the same automation (see ``fired_automation_ids``),
+    #   * or the DB reports a non-terminal run for the
+    #     automation (PENDING / RUNNING / WAITING_APPROVAL),
+    #
+    # do NOT create a run. Instead, advance the schedule to
+    # its next slot -- the SAME "advance one slot" behavior
+    # the ``run_once`` misfire policy already implements. This
+    # prevents busy-loop while keeping the schedule's cadence
+    # intact once the in-flight run completes.
+    #
+    # Note: ``"queue"`` (default) short-circuits this entire
+    # block, so automations that have not opted in see byte-
+    # identical behavior.
+    _concurrency_mode = _resolve_concurrency_mode(automation)
+    if _concurrency_mode == "skip":
+        _should_skip = False
+        _skip_reason = ""
+        if (
+            fired_automation_ids is not None
+            and request.automation_id in fired_automation_ids
+        ):
+            _should_skip = True
+            _skip_reason = "fired_earlier_in_same_pass"
+        else:
+            _has_active = await _has_active_run_in_db(
+                run_repo=run_repo,
+                automation_id=request.automation_id,
+            )
+            if _has_active:
+                _should_skip = True
+                _skip_reason = "active_run_in_db"
+
+        if _should_skip:
+            logger.info(
+                "intake.skip_for_overlap",
+                extra={
+                    "schedule_id": request.schedule_id,
+                    "automation_id": request.automation_id,
+                    "reason": _skip_reason,
+                    "scheduled_for": request.scheduled_for,
+                },
+            )
+            # Advance past the skipped slot without firing.
+            next_fire = await scheduler.compute_next_fire(
+                request.schedule_id,
+                after_iso=request.scheduled_for,
+            )
+            await scheduler.complete_fire(
+                request,
+                next_fire_at=next_fire,
+                now_iso=now_iso,
+            )
+            return None
 
     policy = request.misfire_policy
     if policy == "skip":

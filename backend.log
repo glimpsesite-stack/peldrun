@@ -1,0 +1,199 @@
+Registered source-control provider 'github'.
+BundleManager singleton initialized at D:\AI\peldrun\backend\storage\store\tools
+BundleManager attached to ToolRegistry.
+INFO:     Started server process [8228]
+INFO:     Waiting for application startup.
+Session recovery: scanned=16 interrupted=0 resumable=0 alive=0 terminal=16 unreadable=0 errors=0
+Session recovery clean: 16 session(s) scanned, no orphans.
+Created memory provider 'sqlite_fts' (SqliteFtsProvider).
+SqliteFtsProvider opened (db_path=D:\AI\peldrun\storage\memory.db).
+MemoryLifecycleManager: provider 'sqlite_fts' opened (db_path=D:\AI\peldrun\storage\memory.db).
+MemoryLifecycleManager ready (mode=read_write, provider=sqlite_fts).
+EmbeddingOutbox opened: path='D:\\AI\\peldrun\\storage\\memory.db' busy_timeout=60000ms stale_running=300s
+MemoryService: embedding pipeline initialized (model_key='lmstudio::text-embedding-qwen3-embedding-0.6b', models_in_snapshot=27, outbox_db=D:\AI\peldrun\storage\memory.db, worker_id=embw_TM_8228_9ec2d011, hybrid=disabled). Worker will start when start_embedding_worker() is called.
+MemoryService: graph SEARCH enabled (max_depth=2, memories_per_entity=20).
+MemoryService: agentic_enabled=True but ai.enabled=False; agentic retrieval inactive (agentic runs need an LLM).
+MemoryService initialized (mode=read_write, provider=sqlite_fts, extraction=disabled, embedding=enabled, graph=disabled).
+Memory service initialized (mode=read_write, provider=sqlite_fts).
+MemoryService initialized cleanly on startup.
+[hybrid-build] Starting background hybrid build (model_key='lmstudio::text-embedding-qwen3-embedding-0.6b'). Server startup is NOT blocked; retrieval uses FTS-only until this completes.
+EmbeddingWorker started (worker_id=embw_TM_8228_9ec2d011, poll_interval=1.0s, models_in_snapshot=27).
+EmbeddingWorker started (worker_id=embw_TM_8228_9ec2d011, models_in_snapshot=27).
+EmbeddingWorker started; queued embedding jobs (if any) will be processed in the background using the configured embedding model.
+BatchScheduler started (poll_interval=60.0s).
+BatchScheduler started (poll_interval=60s); auto-batch will run when `batch_auto_schedule_hours` is set in the AI settings. This is a no-op until then.
+setup plugin alembic.autogenerate.schemas
+setup plugin alembic.autogenerate.tables
+setup plugin alembic.autogenerate.types
+setup plugin alembic.autogenerate.constraints
+setup plugin alembic.autogenerate.defaults
+setup plugin alembic.autogenerate.comments
+setup plugin alembic.ext.checkconstraint_byname
+Context impl SQLiteImpl.
+Will assume non-transactional DDL.
+ConnectorRegistry scan: valid=2, broken=0
+Loaded connector permission grants for 1 package(s) from DB.
+Node catalog initialized: 9 node definition(s) registered.
+{"logger": "omweb.automation.workers.supervisor", "extra": {"workers": ["connector_poller", "inbox", "knowledge", "outbox", "recovery", "run", "scheduler"]}, "event": "worker_supervisor.started", "level": "info", "timestamp": "2026-12-09T11:48:47.906205Z"}
+connector_poller.started
+inbox_worker.started
+scheduler_worker.started
+knowledge_worker.started
+{"logger": "omweb.automation.workers.recovery_worker", "extra": {"worker_id": "recovery-worker-main", "interval_seconds": 300.0}, "event": "recovery_worker.started", "level": "info", "timestamp": "2026-12-09T11:48:47.933210Z"}
+run_worker.started
+outbox_worker.started
+Automation platform initialized: db=D:\AI\peldrun\storage\automation.db (outbox worker running)
+Starting PELDRUN Resource Monitor service...
+knowledge.sync.completed
+Resource Monitor session initialized: ID=d8868b52-dc4c-47b1-898e-ffb71679ff80, PID=8228, Python=3.12.10, Node=v24.21.0
+Adaptive sampling scheduler started.
+PELDRUN Resource Monitor service started successfully (Session: d8868b52-dc4c-47b1-898e-ffb71679ff80).
+ResourceMonitorService started cleanly on startup.
+Skill subsystem cleanup on startup: {'removed_temp_dirs': 0, 'removed_trash_dirs': 0}
+Skill registry discovered 3 skill(s) (broken: 0, aliases: 0).
+Skills progressive disclosure: ENABLED (PELDRUN_PROGRESSIVE_DISCLOSURE=true (default)).
+TempArtifactsCleaner started (interval=4.00h, max_age=24.00h)
+TempArtifactsCleaner started cleanly on startup.
+Registered plugin provider 'cloudflare-ai' (version='1.0.6', transport='native').
+Registered plugin provider 'gigachat' (version='1.0.0', transport='native').
+Registered plugin provider 'huggingface' (version='1.1.0', transport='native').
+Registered plugin provider 'openrouter' (version='1.0.1', transport='native').
+Plugin provider registration: 4 package(s) registered.
+Registered 4 provider package(s) as runtime adapters.
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://0.0.0.0:8088 (Press CTRL+C to quit)
+MemoryService: probe_dimensions for 'text-embedding-qwen3-embedding-0.6b' timed out after 3.0s -- model provider is unreachable. Hybrid retrieval remains FTS-only. Once the provider is available, restart the server to enable hybrid.
+MemoryService: hybrid retrieval DISABLED -- vector dimensions for model 'lmstudio::text-embedding-qwen3-embedding-0.6b' could not be resolved (probe failed or model unreachable). Retrieval will remain FTS-only until the next restart succeeds in probing. The embedding worker still runs and writes vectors -- this only affects the READ path.
+[hybrid-build] Hybrid build returned False (probe failed or pipeline unavailable). Retrieval remains FTS-only until the next successful boot.
+TempArtifactsCleaner sweep: scanned=0 deleted=0 kept=0 reclaimed=0 bytes (threshold=24.00h)
+knowledge.sync.completed
+knowledge.sync.completed
+knowledge.sync.completed
+knowledge.sync.completed
+knowledge.sync.completed
+knowledge.sync.completed
+knowledge.sync.completed
+knowledge.sync.completed
+knowledge_worker.pass_completed
+INFO:     127.0.0.1:51669 - "GET /api/resource-monitor/diagnostics?limit=10 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51669 - "GET /api/automation/v1/healthz HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51671 - "GET /api/automation/v1/readyz HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51673 - "GET /api/status/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51675 - "GET /api/resource-monitor/diagnostics?limit=10 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51675 - "GET /api/automation/v1/healthz HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51675 - "GET /api/automation/v1/readyz HTTP/1.1" 200 OK
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID list_all_agents_api_store_agents_get for function list_all_agents at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID list_agent_catalog_api_store_agents_catalog_get for function list_agent_catalog at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID get_agent_catalog_status_api_store_agents_catalog_status_get for function get_agent_catalog_status at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID refresh_agent_catalog_api_store_agents_catalog_refresh_post for function refresh_agent_catalog at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID get_agent_catalog_item_api_store_agents_catalog__item_id__get for function get_agent_catalog_item at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID install_agent_from_catalog_api_store_agents_catalog__item_id__install_post for function install_agent_from_catalog at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID get_agent_detail_api_store_agents__agent_id__get for function get_agent_detail at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID create_agent_api_store_agents_post for function create_agent at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID update_agent_api_store_agents__agent_id__put for function update_agent at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID delete_agent_api_store_agents__agent_id__delete for function delete_agent at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID toggle_agent_api_store_agents__agent_id__toggle_post for function toggle_agent at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID get_agent_tools_endpoint_api_store_agents__agent_id__tools_get for function get_agent_tools_endpoint at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID update_agent_tools_endpoint_api_store_agents__agent_id__tools_put for function update_agent_tools_endpoint at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID get_agent_skills_endpoint_api_store_agents__agent_id__skills_get for function get_agent_skills_endpoint at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID update_agent_skills_endpoint_api_store_agents__agent_id__skills_put for function update_agent_skills_endpoint at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID get_agent_mcp_endpoint_api_store_agents__agent_id__mcp_get for function get_agent_mcp_endpoint at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID update_agent_mcp_endpoint_api_store_agents__agent_id__mcp_put for function update_agent_mcp_endpoint at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID get_agent_settings_endpoint_api_store_agents__agent_id__settings_get for function get_agent_settings_endpoint at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID update_agent_settings_endpoint_api_store_agents__agent_id__settings_put for function update_agent_settings_endpoint at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID get_agent_icon_api_store_agents__agent_id__icon_svg_get for function get_agent_icon at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID list_all_tools_api_store_tools_get for function list_all_tools at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID list_bundles_api_store_tools_bundles_get for function list_bundles at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID get_bundle_api_store_tools_bundles__bundle_id__get for function get_bundle at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID delete_bundle_endpoint_api_store_tools_bundles__bundle_id__delete for function delete_bundle_endpoint at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID activate_bundle_version_api_store_tools_bundles__bundle_id__activate_post for function activate_bundle_version at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID get_bundle_health_api_store_tools_bundles__bundle_id__health_get for function get_bundle_health at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID upload_bundle_endpoint_api_store_tools_upload_bundle_post for function upload_bundle_endpoint at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID get_tool_detail_api_store_tools__tool_id__get for function get_tool_detail at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID get_tool_settings_api_store_tools__tool_id__settings_get for function get_tool_settings at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID update_tool_settings_api_store_tools__tool_id__settings_put for function update_tool_settings at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID test_tool_environment_api_store_tools__tool_id__test_environment_get for function test_tool_environment at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID get_tool_icon_api_store_tools__tool_id__icon_svg_get for function get_tool_icon at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID toggle_tool_api_store_tools__tool_id__toggle_post for function toggle_tool at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID upload_tool_file_api_store_tools_upload_post for function upload_tool_file at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID delete_custom_tool_api_store_tools__tool_id__delete for function delete_custom_tool at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID list_all_extensions_api_store_extensions_get for function list_all_extensions at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID upload_extension_file_api_store_extensions_upload_post for function upload_extension_file at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID delete_extension_endpoint_api_store_extensions__ext_id__delete for function delete_extension_endpoint at D:\AI\peldrun\backend\omweb\routers\store_rtr.py
+  warnings.warn(message, stacklevel=1)
+D:\AI\peldrun\backend\.venv\Lib\site-packages\fastapi\openapi\utils.py:295: UserWarning: Duplicate Operation ID list_bundles_api_store_tools_bundles_get for function list_bundles at D:\AI\peldrun\backend\omweb\routers\store\bundles.py
+  warnings.warn(message, stacklevel=1)
+INFO:     127.0.0.1:51677 - "GET /openapi.json HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51680 - "GET /api/status/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51681 - "GET /api/resource-monitor/diagnostics?limit=10 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51681 - "GET /api/automation/v1/healthz HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51681 - "GET /api/automation/v1/readyz HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51683 - "GET /api/resource-monitor/diagnostics?limit=10 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51683 - "GET /api/automation/v1/healthz HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51683 - "GET /api/automation/v1/readyz HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51692 - "GET /api/config/vault HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51694 - "GET /api/config/generative-ui HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51695 - "GET /api/config/generative-ui-telemetry HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51696 - "GET /api/chats?limit=50 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51697 - "GET /api/chats/projects HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51694 - "GET /api/status/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51698 - "GET /api/run/jobs/active HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51695 - "GET /api/automation/v1/healthz HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51696 - "GET /api/resource-monitor/diagnostics?limit=10 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51697 - "GET /api/automation/v1/readyz HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51697 - "GET /api/automation/v2/workflows/01a24c61-0b63-7541-a072-2dffeed7a332/graph HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51696 - "GET /api/automation/v2/nodes HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51697 - "GET /api/automation/v2/workflows/01a24c61-0b63-7541-a072-2dffeed7a332/publish-status HTTP/1.1" 200 OK
+Workspace registry D:\AI\peldrun\backend\data\source_control\workspaces.json: loaded=4 pruned=0
+Loaded 1 connection(s) from D:\AI\peldrun\backend\data\source_control\connections.json (pid=8228, module=omweb.services.source_control_facade, facade_id=15f57f10440)
+SourceControlFacade singleton ready (pid=8228, module=omweb.services.source_control_facade, instance_id=15f57f10440, newly_created=True)
+INFO:     127.0.0.1:51692 - "GET /api/source-control/settings HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51704 - "GET /api/automation/v1/automations/01a24c61-0b63-7541-a072-2dffeed7a332 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51704 - "GET /api/config/models-metadata HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51707 - "GET /api/config/models-metadata HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51704 - "GET /api/config/vault HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51706 - "GET /api/automation/v1/connections HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51705 - "GET /api/automation/v1/events?limit=50 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51706 - "GET /api/store/providers HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51707 - "GET /api/config/vault HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51711 - "GET /api/automation/v2/workflows/01a24c61-0b63-7541-a072-2dffeed7a332/publish-status HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51713 - "GET /api/resource-monitor/diagnostics?limit=10 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51713 - "GET /api/automation/v1/healthz HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51713 - "GET /api/automation/v1/readyz HTTP/1.1" 200 OK

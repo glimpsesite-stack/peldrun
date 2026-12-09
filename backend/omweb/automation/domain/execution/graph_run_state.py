@@ -77,6 +77,12 @@ class EdgeStatus(StrEnum):
 
 class RunLifecycle(StrEnum):
     RUNNING = "running"
+    # WAITING_APPROVAL is a PAUSED state, not a failure.
+    # is_terminal() intentionally does NOT include it, so the
+    # executor loop halts on this state via the mark_* methods
+    # (which do nothing on terminal) — but a subsequent resume
+    # (reset_for_resume) transitions back to RUNNING.
+    WAITING_APPROVAL = "waiting_approval"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     STALLED = "stalled"
@@ -202,6 +208,79 @@ class GraphRunState:
         self.lifecycle = RunLifecycle.CANCELLED
         self.updated_at = now_iso
 
+    def mark_run_waiting_approval(
+        self,
+        *,
+        approval_id: str,
+        now_iso: str,
+    ) -> None:
+        """Mark the run as paused, waiting for human approval (P1-1).
+
+        Unlike mark_run_failed, this state is RESUME-ABLE: the
+        approval flow (``resume_run_after_approval``) transitions
+        the run's status to RUNNING and re-enqueues it. On the
+        next worker lease, ``reset_for_resume`` reverses this
+        state and the paused node re-executes — this time finding
+        the approved decision via the broker's ``find_approved``
+        lookup, which allows the action to proceed.
+
+        ``failure_reason`` carries the ``approval_id`` so that a
+        diagnostic inspecting the state can trace the pause back
+        to its approval row. The field name is a legacy overload
+        from the pre-P1-1 era; it now also serves as a "reason
+        container" for non-failure lifecycle states.
+        """
+        if self.is_terminal:
+            return
+        self.lifecycle = RunLifecycle.WAITING_APPROVAL
+        self.failure_reason = {
+            "code": "waiting_approval",
+            "approval_id": approval_id,
+        }
+        self.updated_at = now_iso
+
+    def reset_for_resume(self, *, now_iso: str) -> None:
+        """Reset a WAITING_APPROVAL run for re-execution (P1-1).
+
+        Called by ``GraphExecutor.execute`` when it loads a state
+        whose lifecycle is WAITING_APPROVAL. Returns the state to
+        a "ready to continue" form:
+
+          * lifecycle → RUNNING
+          * failure_reason → None
+          * any node in RUNNING → READY (so the scheduler
+            returns it for re-execution)
+
+        Re-executing a paused node is correct: the action's
+        effects must be idempotent (plan §11.8), and the
+        previously-paused action now finds its approval via
+        ``ApprovalPort.find_approved``.
+        """
+        self.lifecycle = RunLifecycle.RUNNING
+        self.failure_reason = None
+        self.reset_running_nodes(now_iso=now_iso)
+
+    def reset_running_nodes(self, *, now_iso: str) -> None:
+        """Reset any node in RUNNING back to READY.
+
+        Used both by ``reset_for_resume`` (WAITING_APPROVAL →
+        re-execute) and directly by ``GraphExecutor.execute`` on
+        crash recovery (a node left in RUNNING by a killed
+        process must be re-attempted).
+
+        A node in RUNNING that is a LEGITIMATE ongoing execution
+        cannot exist here — the caller (``GraphExecutor.execute``)
+        is only ever invoked from a fresh worker lease, meaning
+        no other process owns the node right now.
+        """
+        changed = False
+        for node_state in self.node_states.values():
+            if node_state.status is NodeStatus.RUNNING:
+                node_state.status = NodeStatus.READY
+                changed = True
+        if changed:
+            self.updated_at = now_iso
+
     # ------------------------------------------------------------------
     # Node transitions
     # ------------------------------------------------------------------
@@ -274,6 +353,34 @@ class GraphRunState:
                 f"{state.status.value} to SKIPPED.",
             )
         state.status = NodeStatus.SKIPPED
+        self.updated_at = now_iso
+
+    def mark_node_retry(
+        self, node_id: str, *, now_iso: str
+    ) -> None:
+        """Increment the attempt counter on a RUNNING node.
+
+        Called by the executor BEFORE each retry sleep, so that
+        a crash during backoff leaves a durable record of how
+        many attempts have been made. Recovery loads the state
+        and the executor's retry loop resumes from
+        ``attempt + 1`` — matching the number of attempts that
+        already fired.
+
+        Unlike ``mark_node_running`` (READY → RUNNING, once),
+        this method keeps the node in RUNNING and only bumps
+        ``attempt``. Calling it on a non-RUNNING node is a bug:
+        the retry loop should never see a PENDING/SUCCEEDED/
+        FAILED/SKIPPED node.
+        """
+        state = self._require_node(node_id)
+        if state.status is not NodeStatus.RUNNING:
+            raise ValidationError(
+                f"Cannot increment attempt on node {node_id!r} "
+                f"in status {state.status.value} "
+                f"(expected RUNNING).",
+            )
+        state.attempt += 1
         self.updated_at = now_iso
 
     # ------------------------------------------------------------------

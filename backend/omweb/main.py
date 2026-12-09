@@ -733,6 +733,138 @@ async def lifespan(app: FastAPI):
             worker_id="scheduler-worker-main",
         )
 
+        # --- P0-1: KnowledgeWorker bootstrap ---
+        #
+        # Re-indexes every project's knowledge folder on a
+        # 30-minute interval. Without this worker, uploading a
+        # file to ``/api/projects/{id}/knowledge`` has NO effect
+        # on ``/api/automation`` knowledge-search calls: the file
+        # is on disk but never enters the FTS/hybrid index.
+        #
+        # Ordering: the worker runs its FIRST pass immediately on
+        # start (see design note 6 in knowledge_worker.py), so a
+        # freshly-uploaded file is searchable within seconds, not
+        # 30 minutes.
+        #
+        # Failure handling: the worker NEVER crashes the loop --
+        # per-project failures are logged and skipped. A broken
+        # project_provider logs once per pass. Global failure
+        # modes (DB lock, disk full) surface as per-project
+        # errors, not a crashed task.
+        from omweb.automation.workers.knowledge_worker import (
+            KnowledgeWorker,
+        )
+        from omweb.project_manager import project_manager as _pm
+
+        async def _list_project_ids_for_knowledge() -> list[str]:
+            """Enumerate project IDs for the knowledge indexer.
+
+            Primary source: ``project_manager.list_projects()``
+            when that API exists (normal builds). Fallback: scan
+            ``STORAGE_ROOT/projects/`` -- that is the CANONICAL
+            storage layout that ``routers.projects`` itself
+            relies on, so the fallback cannot miss a project
+            that has ever been created.
+
+            External workspaces ARE included: ``project_manager``
+            always creates ``STORAGE_ROOT/projects/<id>/`` even
+            when ``workspace_type='external'`` -- only the
+            workspace FILES live elsewhere, not the project
+            metadata folder.
+            """
+            # Preferred path -- public listing API.
+            try:
+                lister = getattr(_pm, "list_projects", None)
+                if callable(lister):
+                    result = lister()
+                    if asyncio.iscoroutine(result):
+                        result = await result
+                    if isinstance(result, list):
+                        ids: list[str] = []
+                        for entry in result:
+                            if isinstance(entry, dict):
+                                pid = entry.get("id")
+                            else:
+                                pid = getattr(entry, "id", None)
+                            if (
+                                isinstance(pid, str)
+                                and pid.strip()
+                            ):
+                                ids.append(pid)
+                        return ids
+            except Exception as exc:
+                logger.warning(
+                    "KnowledgeWorker: project_manager."
+                    "list_projects() failed (%s); falling "
+                    "back to filesystem scan.",
+                    exc,
+                )
+
+            # Fallback -- canonical directory layout.
+            projects_root = STORAGE_ROOT / "projects"
+            if not projects_root.is_dir():
+                return []
+            return sorted(
+                child.name
+                for child in projects_root.iterdir()
+                if child.is_dir()
+                and not child.name.startswith(".")
+            )
+
+        def _resolve_project_workspace_for_knowledge(
+            project_id: str,
+        ) -> Path:
+            """Resolve the workspace path for ``project_id``.
+
+            Mirrors ``routers.projects._get_project_workspace_path``
+            but WITHOUT FastAPI exceptions -- the worker catches
+            any ``FileNotFoundError``/``ValueError`` per project
+            and continues with the next one (see knowledge_worker
+            design note 1).
+
+            For ``workspace_type='external'`` the configured
+            absolute path is returned. For ``'internal'`` the
+            canonical ``STORAGE_ROOT/projects/<id>/workspace``
+            directory is returned.
+            """
+            project = _pm.get_project(project_id)
+            if not isinstance(project, dict):
+                raise FileNotFoundError(
+                    f"Project not found: {project_id}"
+                )
+            workspace_type = str(
+                project.get("workspace_type") or "internal"
+            ).strip().lower()
+            if workspace_type == "internal":
+                return (
+                    STORAGE_ROOT
+                    / "projects"
+                    / project_id
+                    / "workspace"
+                )
+            if workspace_type == "external":
+                configured = project.get("workspace_path")
+                if (
+                    not isinstance(configured, str)
+                    or not configured.strip()
+                ):
+                    raise FileNotFoundError(
+                        f"External workspace path is not "
+                        f"configured for project {project_id!r}."
+                    )
+                return Path(configured).expanduser().resolve()
+            raise ValueError(
+                f"Invalid workspace_type for project "
+                f"{project_id!r}: {workspace_type!r}"
+            )
+
+        _knowledge_worker = KnowledgeWorker(
+            db_config=_automation_db,
+            worker_id="knowledge-worker-main",
+            project_provider=_list_project_ids_for_knowledge,
+            workspace_resolver=_resolve_project_workspace_for_knowledge,
+        )
+
         from omweb.automation.workers.run_worker import RunWorker
         from omweb.automation.application.nodes.catalog import NodeCatalog
         from omweb.automation.application.nodes.runtime_catalog import (
@@ -765,10 +897,14 @@ async def lifespan(app: FastAPI):
         from omweb.automation.builtins.integrations.telegram import (
             register_telegram_nodes,
         )
+        from omweb.automation.builtins.integrations.agent import (
+            register_agent_nodes,
+        )
         register_http_nodes(_node_catalog)
         register_telegram_nodes(_node_catalog)
         register_email_nodes(_node_catalog)
         register_ai_nodes(_node_catalog)
+        register_agent_nodes(_node_catalog)
 
         # Expose the catalog as a process-wide singleton so the V2
         # API endpoints (/api/automation/v2/nodes, .../workflows)
@@ -843,6 +979,45 @@ async def lifespan(app: FastAPI):
 
         _vault_resolver = VaultResolver()
 
+        # --- Phase 3: PELDRUN agent adapter ---
+        #
+        # Runs the headless core agent loop (tool discovery,
+        # multi-step reasoning) via ``core_executor.execute``.
+        # The adapter deliberately bypasses ``PeldrunEngine.run()``
+        # (see ``adapters/agents/peldrun_agent_adapter.py``) so
+        # automation runs are isolated from chat/job/SSE state.
+        #
+        # Tool registry: the same one used by chat
+        # (``omweb.tools.registry.tool_registry``), aliased at
+        # module top as ``_tool_registry``.
+        #
+        # Failure handling: an ImportError here (e.g. broken
+        # peldrun.core module) is logged but does NOT abort the
+        # automation platform — the rest of the nodes still work.
+        # ``agent.run`` nodes will fail at runtime with a clear
+        # "missing_agent_runner" error if the adapter could not
+        # be built.
+        _agent_adapter = None
+        try:
+            from omweb.automation.adapters.agents.peldrun_agent_adapter import (
+                PeldrunAgentAdapter,
+            )
+            _agent_adapter = PeldrunAgentAdapter(
+                vault_resolver=_vault_resolver,
+                tool_registry=_tool_registry,
+            )
+            logger.info(
+                "Agent runtime adapter initialized "
+                "(headless PELDRUN core)."
+            )
+        except Exception as _agent_err:
+            logger.warning(
+                "Agent runtime adapter initialization failed "
+                "(agent.run nodes will fail until this is fixed): "
+                "%s",
+                _agent_err,
+            )
+
         def _build_dispatcher_for_run(
             run,
             automation,
@@ -893,6 +1068,14 @@ async def lifespan(app: FastAPI):
         # blocks as the V1 dispatcher factory (broker, delivery,
         # model gateway) so integration nodes see identical
         # automation-scoped services in both modes.
+        #
+        # P0-2 addition: project-scoped services (knowledge,
+        # memory, project_context) are constructed here for
+        # project-scope automations. Global-scope automations
+        # receive None for all three; any project.* node they
+        # run will fail with a clear ExecutionError at the
+        # ``require_*()`` boundary, matching the plan's "global
+        # refuses project nodes" rule.
         async def _build_services_for_run(
             run,
             automation,
@@ -909,6 +1092,76 @@ async def lifespan(app: FastAPI):
                 budget_port=SqlBudgetRepository(session),
             )
             delivery = SessionBoundOutboxAdapter(session)
+
+            # P0-2: build project-scoped services conditionally.
+            # The three adapters below are cheap to construct
+            # (closures + lazy database handles) and are ONLY
+            # created when the automation has a project_id.
+            project_context = None
+            memory_source = None
+
+            if automation.project_id:
+                from omweb.automation.adapters.project.knowledge_adapter import (
+                    KnowledgeAdapter,
+                )
+                from omweb.automation.adapters.project.instructions_adapter import (
+                    InstructionsAdapter,
+                )
+                from omweb.automation.adapters.project.tasks_adapter import (
+                    build_tasks_adapter,
+                )
+                from omweb.automation.adapters.project.composite_project_context_adapter import (
+                    CompositeProjectContextAdapter,
+                )
+
+                # Composite bound to THIS run's project_id. The
+                # workspace resolver is the same one the
+                # KnowledgeWorker uses, so both see an identical
+                # filesystem view per project. The config loader
+                # is project_manager.get_project -- the same
+                # source routers.projects reads from -- so
+                # instruction edits in the UI take effect on the
+                # NEXT run without a restart.
+                project_context = CompositeProjectContextAdapter(
+                    project_id=automation.project_id,
+                    knowledge=KnowledgeAdapter(
+                        _resolve_project_workspace_for_knowledge,
+                    ),
+                    instructions=InstructionsAdapter(
+                        config_loader=_pm.get_project,
+                    ),
+                    tasks=build_tasks_adapter(),
+                )
+
+                # MemorySourcePort -- attached only when the memory
+                # service was initialized cleanly in lifespan
+                # block 0b. If it failed there, memory_source
+                # stays None and any memory.read node fails with
+                # a clear ExecutionError at require_memory_source().
+                try:
+                    from omweb.memory import get_memory_service
+                    from omweb.automation.adapters.project.memory_adapter import (
+                        MemoryAdapter,
+                    )
+                    _mem_svc = get_memory_service()
+                    if _mem_svc is not None:
+                        memory_source = MemoryAdapter(_mem_svc)
+                except Exception as exc:
+                    logger.warning(
+                        "Could not attach MemorySource to run "
+                        "services (run=%s, project=%s): %s",
+                        run.id,
+                        automation.project_id,
+                        exc,
+                    )
+
+                # knowledge_source (KnowledgeSearchPort) is Phase 5:
+                # the FTS-backed adapter lands together with the
+                # ``knowledge.search`` node. No node consumes it
+                # today, so leaving it None is safe; when the
+                # node is registered, compile-time validation
+                # will require it to be non-None for project runs.
+
             return ExecutionServices(
                 policy_broker=broker,
                 delivery_port=delivery,
@@ -916,13 +1169,72 @@ async def lifespan(app: FastAPI):
                 automation_id=automation.id,
                 project_id=automation.project_id,
                 default_model=automation.model,
+                project_context=project_context,
+                memory_source=memory_source,
+                # Phase 3: agent runtime is scope-independent —
+                # available for both global and project automations.
+                # ``None`` when the adapter failed to initialize;
+                # agent.run nodes then raise a clear error at
+                # require_agent_runner().
+                agent_runner=_agent_adapter,
             )
+
+        # --- P0-4: credential resolver ---
+        #
+        # Nodes that declare ``credential_refs`` need their secrets
+        # resolved at execution time. The resolver below is
+        # constructed once at startup and bound to the session
+        # factory; every call opens its own session so it cannot
+        # deadlock against the run's transaction.
+        #
+        # Reference format (see credential_resolver_adapter.py):
+        #   "<connection_id>/<secret_key>"  -- explicit
+        #   "<secret_key>"                  -- default connection
+        #
+        # Writes go through OsKeyringSecretStore, which prefers the
+        # OS keyring and falls back to AES-256-GCM encrypted DB
+        # storage. The master key source is the automation root,
+        # matching the layout used by build_default_secret_store.
+        from omweb.automation.adapters.secrets.credential_resolver_adapter import (
+            CredentialResolverAdapter,
+        )
+        from omweb.automation.adapters.secrets.os_keyring import (
+            build_default_secret_store,
+        )
+
+        def _build_secret_store_for_session(session):
+            return build_default_secret_store(
+                session=session,
+                data_dir=(
+                    getattr(_automation_paths, "root", None)
+                    or _automation_paths.db_path.parent
+                ),
+            )
+
+        async def _resolve_credentials_for_run(
+            refs: tuple[str, ...],
+            automation_id: str | None,
+        ) -> dict[str, str]:
+            """Per-call credential resolution for the V2 runtime.
+
+            Opens its own session so the graph executor's session
+            stays free of external awaits. Failures propagate as
+            ExecutionError and are routed through the standard
+            node-failure path.
+            """
+            resolver = CredentialResolverAdapter(
+                session_factory=_automation_db.session_factory,
+                secret_store_factory=_build_secret_store_for_session,
+                automation_id=automation_id,
+            )
+            return await resolver.resolve(refs)
 
         _run_worker = RunWorker(
             db_config=_automation_db,
             worker_id="run-worker-main",
             catalog=_node_catalog,
             service_factory=_build_services_for_run,
+            credential_resolver=_resolve_credentials_for_run,
         )
 
         from omweb.automation.workers.recovery_worker import (
@@ -969,15 +1281,72 @@ async def lifespan(app: FastAPI):
         #   6. outbox           -- delivers outbound messages
         #                          (stops last; in-flight deliveries
         #                          complete).
+        # Insertion order == shutdown order. ``knowledge`` sits
+        # between ``scheduler`` and ``recovery`` because:
+        #   * It is a producer (writes index rows), so it must
+        #     stop BEFORE the run worker (consumer).
+        #   * It has NO dependency on scheduler/recovery state,
+        #     so its position within the producer group is
+        #     cosmetic -- placed here for log readability.
         _worker_supervisor = WorkerSupervisor({
             "connector_poller": _connector_poller.run,
             "inbox": _inbox_worker.run,
             "scheduler": _scheduler_worker.run,
+            "knowledge": _knowledge_worker.run,
             "recovery": _recovery_worker.run,
             "run": _run_worker.run,
             "outbox": _outbox_worker.run,
         })
         await _worker_supervisor.start()
+
+        # One-time cleanup: delete event_subscriptions whose
+        # owning automation no longer exists. There is no
+        # ``delete_automation`` use case (deletion happens via
+        # the entity's ``with_soft_delete`` + repo.update path,
+        # which does NOT touch subscriptions). Without this
+        # sweep, every message on a bot whose automation was
+        # removed produces a ``skip_missing_automation`` log
+        # line and never creates contact/case records.
+        #
+        # Runs ONCE per process start; idempotent (the DELETE is
+        # a no-op when there are no orphans). Failures are logged
+        # but never block startup -- a broken cleanup is a
+        # nuisance, not a regression.
+        try:
+            from sqlalchemy import delete as _sql_delete, select as _sql_select
+            from omweb.automation.adapters.persistence.models.event import (
+                EventSubscriptionModel as _EventSubModel,
+            )
+            from omweb.automation.adapters.persistence.models.automation import (
+                AutomationModel as _AutomationModel,
+            )
+
+            async with _automation_db.session_factory() as _cleanup_sess:
+                _live_ids_subq = _sql_select(_AutomationModel.id)
+                _result = await _cleanup_sess.execute(
+                    _sql_delete(_EventSubModel).where(
+                        ~_EventSubModel.automation_id.in_(_live_ids_subq)
+                    )
+                )
+                _deleted = int(_result.rowcount or 0)
+                await _cleanup_sess.commit()
+                if _deleted > 0:
+                    logger.info(
+                        "Orphan event_subscriptions cleaned: %d "
+                        "subscription(s) pointed at deleted "
+                        "automations and were removed.",
+                        _deleted,
+                    )
+                else:
+                    logger.debug(
+                        "Orphan event_subscriptions: none found."
+                    )
+        except Exception as _cleanup_err:
+            logger.warning(
+                "Orphan event_subscription cleanup failed "
+                "(non-fatal): %s",
+                _cleanup_err,
+            )
 
         app.state.connector_runtime = _connector_runtime
         app.state.connector_supervisor = _connector_supervisor
@@ -991,6 +1360,7 @@ async def lifespan(app: FastAPI):
         app.state.outbox_worker = _outbox_worker
         app.state.inbox_worker = _inbox_worker
         app.state.scheduler_worker = _scheduler_worker
+        app.state.knowledge_worker = _knowledge_worker
         app.state.recovery_worker = _recovery_worker
 
         logger.info(

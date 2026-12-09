@@ -137,6 +137,13 @@ AI_TASK_DEFINITION = NodeDefinition(
     supports_retry=True,
     supports_timeout=True,
     requires_credentials=False,
+    # P1-4: ai.task may use ANY registered provider. When a
+    # specific workflow wants to constrain the choice (e.g.,
+    # "this summarization node must use lmstudio only"), the
+    # ``allowed_providers`` field on a node INSTANCE can be set
+    # by the graph compiler from a future "policy" section.
+    # Today, ``None`` means "no restriction".
+    allowed_providers=None,
 )
 
 

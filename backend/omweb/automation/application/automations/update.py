@@ -228,6 +228,44 @@ async def update_automation(
             },
         )
 
+    # Best-effort schedule sync (P0-3b'): materialize changes to
+    # ``automation.triggers`` into ``schedules`` rows. Matches the
+    # create-path hook. Idempotent when triggers are unchanged,
+    # so this is cheap on unrelated field edits.
+    #
+    # Failure handling mirrors the subscriptions block above: a
+    # sync error is logged but does NOT roll back the update.
+    # Recovery paths: the operator can re-save, or call the
+    # manual /schedules API to rebuild the rows.
+    try:
+        from omweb.automation.application.schedules.sync import (
+            sync_schedules_for_automation,
+        )
+        sched_created, sched_resumed, sched_paused = (
+            await sync_schedules_for_automation(
+                session=session,
+                automation=updated,
+                now_iso=now_iso,
+            )
+        )
+        logger.info(
+            "automation.updated.schedules",
+            extra={
+                "automation_id": automation_id,
+                "created": sched_created,
+                "resumed": sched_resumed,
+                "paused": sched_paused,
+            },
+        )
+    except Exception as exc:
+        logger.warning(
+            "automation.updated.schedules_failed",
+            extra={
+                "automation_id": automation_id,
+                "error": str(exc),
+            },
+        )
+
     logger.info(
         "automation.updated",
         extra={

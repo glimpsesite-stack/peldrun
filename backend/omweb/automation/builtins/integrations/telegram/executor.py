@@ -37,6 +37,7 @@ from omweb.automation.ports.node_executor import (
 )
 from omweb.automation.ports.policy import ActionRequest
 from omweb.automation.shared.errors import ExecutionError
+from omweb.automation.shared.signals import RunPausedForApproval
 
 
 class TelegramSendExecutor:
@@ -148,25 +149,26 @@ class TelegramSendExecutor:
         )
 
         if decision.requires_approval:
-            # Approval pause + resume is deferred. Returning a
-            # clear error here is better than silently succeeding.
-            return NodeResult(
-                output={
-                    "status": "requires_approval",
-                    "approval_id": decision.approval_id or "",
-                    "decision_id": decision.decision_id or "",
-                    "message": (
-                        "Policy requires human approval for this "
-                        "Telegram message. Approval-driven pause/"
-                        "resume is not yet wired into the graph "
-                        "runtime."
-                    ),
-                },
-                selected_outputs=("error",),
-                metadata={
-                    "reason": "approval_required",
-                    "decision_id": decision.decision_id,
-                },
+            # P1-1: pause the run for human approval. The graph
+            # executor catches this, persists WAITING_APPROVAL in
+            # the state, and re-raises to the worker, which
+            # transitions the Run row and completes the queue
+            # item. ``resume_run_after_approval`` later re-
+            # enqueues the run; on the next attempt, the broker's
+            # ``find_approved`` lookup returns the approved
+            # decision, so the action proceeds without a second
+            # pause.
+            #
+            # The ``node.id`` value is passed as ``step_id``
+            # because ``RunPausedForApproval`` predates the V2
+            # runtime and its field name reflects the V1
+            # "step" terminology; the semantic meaning is
+            # identical (the "thing that paused").
+            raise RunPausedForApproval(
+                approval_id=decision.approval_id or "",
+                decision_id=decision.decision_id or "",
+                action_type="telegram",
+                step_id=node.id,
             )
 
         if not decision.is_allow:

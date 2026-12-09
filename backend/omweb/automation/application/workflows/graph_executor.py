@@ -63,8 +63,16 @@ from omweb.automation.application.workflows.heartbeat import (
 from omweb.automation.domain.execution.graph_run_state import (
     GraphRunState,
     NodeStatus,
+    RunLifecycle,
+)
+from omweb.automation.domain.execution.retry import (
+    DEFAULT_NODE_RETRY_POLICY,
+    compute_backoff_seconds,
+    is_transient_error,
 )
 from omweb.automation.domain.workflow.graph_node import GraphNode
+from omweb.automation.domain.workflow.step import RetryPolicy
+from omweb.automation.shared.signals import RunPausedForApproval
 from omweb.automation.ports.execution_scheduler import (
     ExecutionSchedulerPort,
 )
@@ -80,6 +88,33 @@ from omweb.automation.shared.errors import (
 
 
 logger = logging.getLogger("omweb.automation.graph_executor")
+
+
+# ---------------------------------------------------------------------------
+# Per-node credential resolution (P0-4)
+# ---------------------------------------------------------------------------
+
+CredentialResolver = Callable[
+    [tuple[str, ...], "str | None"], Awaitable[dict[str, str]]
+]
+"""Async resolver for per-node credentials.
+
+Called from ``_execute_node`` when a node's definition declares
+``credential_refs``. Receives the tuple of keys (e.g.
+``("telegram_bot_token",)``), returns a ``{key: value}`` dict of
+resolved secrets.
+
+Any exception here is treated as a node failure and routed
+through the same error path as a regular execute() exception
+(``_handle_node_failure``), so error edges still apply — a
+missing credential is recoverable for graphs that define a
+fallback branch.
+
+When ``None`` (tests, legacy compositions), ``_execute_node``
+skips resolution and passes ``{}`` to the executor — matching
+the pre-P0-4 behavior. Nodes without ``credential_refs`` never
+call the resolver.
+"""
 
 
 # ---------------------------------------------------------------------------
@@ -131,6 +166,10 @@ class GraphExecutor:
     state_store: GraphStateStore
     scheduler: ExecutionSchedulerPort | None = None
     max_concurrency: int = 1
+    credential_resolver: CredentialResolver | None = None
+    """Per-node credential resolver (P0-4). When None, node
+    execution proceeds without credentials — matching legacy
+    behavior. Wired in production by ``omweb/main.py``."""
 
     async def execute(
         self,
@@ -172,6 +211,45 @@ class GraphExecutor:
                 initial_data=initial_data,
             )
             await self.state_store.save(state)
+        else:
+            # Resume handling (P1-1 + crash recovery).
+            #
+            # Two scenarios both require the same reset:
+            #
+            #   A. Resume after approval (P1-1): the previous
+            #      worker paused here via mark_run_waiting_approval.
+            #      We reset lifecycle → RUNNING so the loop
+            #      continues, and reset RUNNING nodes → READY so
+            #      they re-execute (this time finding the
+            #      approved decision via the broker's
+            #      find_approved lookup).
+            #
+            #   B. Crash recovery: a worker died mid-execution,
+            #      leaving nodes in RUNNING. The lease has expired,
+            #      a fresh worker has leased the run, and this is
+            #      the first load after the crash. We MUST reset
+            #      those nodes or the loop will see them as
+            #      "busy" and mark the run STALLED.
+            #
+            # Re-executing is correct in both cases: node effects
+            # must be idempotent per plan §11.8, and any side
+            # effect that fired before the crash was either
+            # delivered by the outbox (idempotency_key) or
+            # rolled back with the DB transaction.
+            _reset_needed = False
+            if state.lifecycle is RunLifecycle.WAITING_APPROVAL:
+                state.reset_for_resume(now_iso=now_fn())
+                _reset_needed = True
+            else:
+                # Crash recovery: only reset nodes left in
+                # RUNNING — do not touch RUNNING lifecycle
+                # nodes otherwise.
+                _before = state.updated_at
+                state.reset_running_nodes(now_iso=now_fn())
+                if state.updated_at != _before:
+                    _reset_needed = True
+            if _reset_needed:
+                await self.state_store.save(state)
 
         # 2. Reconcile any half-finished edges (crash recovery).
         #    If a node is SUCCEEDED but has pending outgoing edges,
@@ -254,9 +332,40 @@ class GraphExecutor:
         state.mark_node_running(node_id, now_iso=now_fn())
         await self.state_store.save(state)
 
-        # Build the execution context. Credentials would be resolved
-        # here via the Credential Store — left as a stub for the
-        # credential integration phase (ST-004).
+        # P0-4: resolve credentials for this node, if it declares
+        # any and a resolver is wired. On failure the node is
+        # marked FAILED and routed through the same error path as
+        # a regular execute() exception — a graph with a fallback
+        # branch handles missing credentials gracefully, and a
+        # graph without one fails the run with a clear message
+        # naming the missing dependency.
+        credentials: dict[str, str] = {}
+        if definition.credential_refs and self.credential_resolver:
+            try:
+                # ``automation_id`` is available on services when the
+                # run has an automation context. It lets the resolver
+                # fall back to "the automation's single enabled
+                # connection" when a credential_ref omits the
+                # connection_id prefix.
+                _automation_id = (
+                    getattr(services, "automation_id", None)
+                    if services is not None
+                    else None
+                )
+                credentials = await self.credential_resolver(
+                    definition.credential_refs,
+                    _automation_id,
+                )
+            except Exception as exc:
+                await self._handle_node_failure(
+                    node_id=node_id,
+                    graph=graph,
+                    state=state,
+                    exc=exc,
+                    now_fn=now_fn,
+                )
+                return
+
         context = ExecutionContext(
             run_id=state.run_id,
             node_id=node_id,
@@ -264,12 +373,24 @@ class GraphExecutor:
             data_context=self._build_data_context(
                 state=state, initial_data=initial_data
             ),
-            credentials={},
+            credentials=credentials,
             now_iso=now_fn(),
             services=services,
         )
 
-        # Heartbeat-wrapped execution.
+        # Resolve the effective retry policy for this node once
+        # (cheap, deterministic) so the retry wrapper can use it
+        # without re-inspecting the definition on every attempt.
+        retry_policy = self._resolve_retry_policy(definition)
+
+        # Heartbeat-wrapped execution with retry.
+        #
+        # The retry loop runs INSIDE ``heartbeat_scope`` so that
+        # a long backoff sleep (e.g. 30s) does not lose the
+        # lease: the heartbeat task keeps renewing while the
+        # executor is inside ``asyncio.sleep``. A single lease
+        # renewal interval shorter than the max backoff is
+        # guaranteed by the queue layer's heartbeat cadence.
         try:
             if queue_item_id and worker_id and self.scheduler:
                 async with heartbeat_scope(
@@ -278,16 +399,26 @@ class GraphExecutor:
                     worker_id=worker_id,
                     now_fn=now_fn,
                 ):
-                    result = await executor.execute(
+                    result = await self._execute_with_retry(
+                        executor=executor,
                         node=node,
                         definition=definition,
                         context=context,
+                        state=state,
+                        policy=retry_policy,
+                        node_id=node_id,
+                        now_fn=now_fn,
                     )
             else:
-                result = await executor.execute(
+                result = await self._execute_with_retry(
+                    executor=executor,
                     node=node,
                     definition=definition,
                     context=context,
+                    state=state,
+                    policy=retry_policy,
+                    node_id=node_id,
+                    now_fn=now_fn,
                 )
         except LeaseLostError:
             # The worker no longer owns the queue item. Do NOT
@@ -300,6 +431,28 @@ class GraphExecutor:
         except asyncio.CancelledError:
             # External cancellation. Leave the node in RUNNING —
             # another worker will resume it if appropriate.
+            raise
+        except RunPausedForApproval as pause_exc:
+            # P1-1: a node requested human approval. Persist
+            # the pause in the durable state BEFORE re-raising,
+            # so that:
+            #
+            #   * A crash immediately after this point leaves
+            #     the state consistent (WAITING_APPROVAL), and
+            #     a fresh worker sees it and does NOT re-execute.
+            #   * The run_worker can read state.failure_reason
+            #     to know which approval_id to record on the
+            #     Run row.
+            #
+            # Do NOT mark the node FAILED — the run is paused,
+            # not failed. On resume, reset_for_resume undoes
+            # both this state change and the RUNNING node
+            # status.
+            state.mark_run_waiting_approval(
+                approval_id=pause_exc.approval_id,
+                now_iso=now_fn(),
+            )
+            await self.state_store.save(state)
             raise
         except Exception as exc:
             await self._handle_node_failure(
@@ -359,6 +512,158 @@ class GraphExecutor:
                 ),
                 now_iso=now_fn(),
             )
+
+    # ------------------------------------------------------------------
+    # Retry wrapper (P1-2)
+    # ------------------------------------------------------------------
+
+    def _resolve_retry_policy(
+        self, definition: Any
+    ) -> RetryPolicy:
+        """Pick the retry policy for a node definition.
+
+        Priority:
+          1. ``supports_retry=False`` on the definition → single
+             attempt, regardless of ``default_retry``.
+          2. ``definition.default_retry`` → the node's own policy.
+          3. ``DEFAULT_NODE_RETRY_POLICY`` → runtime default
+             (3 attempts, 1s/2s backoff, 30s cap).
+
+        The resolution is deterministic and side-effect-free, so
+        it can be called on every node execution without a
+        cache. Policy is not serialized into ``GraphRunState`` —
+        a crash mid-retry resumes with whatever the CURRENT
+        definition says, matching the plan's "definition is
+        authoritative" rule.
+        """
+        if not getattr(definition, "supports_retry", True):
+            return RetryPolicy(max_attempts=1)
+        explicit = getattr(definition, "default_retry", None)
+        if explicit is not None:
+            return explicit
+        return DEFAULT_NODE_RETRY_POLICY
+
+    async def _execute_with_retry(
+        self,
+        *,
+        executor: NodeExecutor,
+        node: GraphNode,
+        definition: Any,
+        context: ExecutionContext,
+        state: GraphRunState,
+        policy: RetryPolicy,
+        node_id: str,
+        now_fn: Callable[[], str],
+    ) -> NodeResult:
+        """Execute a node with bounded retries on transient errors.
+
+        Behavior:
+          * ``max_attempts <= 1`` → single attempt, no wrapper.
+          * Non-transient errors fail immediately (see
+            ``is_transient_error`` for the classification).
+          * Transient errors trigger a backoff sleep and another
+            attempt, up to ``max_attempts``.
+          * ``LeaseLostError`` and ``asyncio.CancelledError`` are
+            never retried — they signal external ownership
+            changes, not node failures.
+          * ``RunPausedForApproval`` is never retried — the
+            node is waiting, not failing.
+
+        State bookkeeping:
+          * ``mark_node_retry`` increments the durable attempt
+            counter BEFORE the backoff sleep. A crash during
+            sleep leaves ``attempt=N`` persisted, so recovery
+            resumes the loop from ``attempt=N+1``.
+          * The state remains in ``RUNNING`` between attempts
+            (no intermediate ``RETRYING`` state) — the scheduler
+            only inspects ``SUCCEEDED``/``FAILED``/``PENDING``,
+            so a RUNNING node is treated as "in flight, do not
+            touch" across the retry loop.
+        """
+        if policy.max_attempts <= 1:
+            return await executor.execute(
+                node=node,
+                definition=definition,
+                context=context,
+            )
+
+        last_exc: BaseException | None = None
+        for attempt in range(1, policy.max_attempts + 1):
+            try:
+                return await executor.execute(
+                    node=node,
+                    definition=definition,
+                    context=context,
+                )
+            except (LeaseLostError, asyncio.CancelledError):
+                # Never retry — external state has changed.
+                raise
+            except RunPausedForApproval:
+                # Paused, not failed. Let the caller persist the
+                # pause and release the queue item.
+                raise
+            except Exception as exc:
+                last_exc = exc
+
+                if not is_transient_error(exc):
+                    logger.info(
+                        "graph_executor.node_permanent_failure",
+                        extra={
+                            "run_id": state.run_id,
+                            "node_id": node_id,
+                            "attempt": attempt,
+                            "error_type": type(exc).__name__,
+                            "error_message": str(exc)[:200],
+                        },
+                    )
+                    raise
+
+                if attempt >= policy.max_attempts:
+                    logger.warning(
+                        "graph_executor.node_retries_exhausted",
+                        extra={
+                            "run_id": state.run_id,
+                            "node_id": node_id,
+                            "attempts_made": attempt,
+                            "error_type": type(exc).__name__,
+                            "error_message": str(exc)[:200],
+                        },
+                    )
+                    raise
+
+                delay = compute_backoff_seconds(policy, attempt)
+                logger.info(
+                    "graph_executor.node_retry_scheduled",
+                    extra={
+                        "run_id": state.run_id,
+                        "node_id": node_id,
+                        "attempt": attempt,
+                        "max_attempts": policy.max_attempts,
+                        "backoff_seconds": delay,
+                        "error_type": type(exc).__name__,
+                        "error_message": str(exc)[:200],
+                    },
+                )
+
+                # Persist the attempt BEFORE the sleep — a crash
+                # during sleep is recoverable: the state shows
+                # attempt=N, and the next worker resumes the
+                # retry loop from attempt=N+1.
+                state.mark_node_retry(
+                    node_id, now_iso=now_fn()
+                )
+                await self.state_store.save(state)
+
+                await asyncio.sleep(delay)
+
+        # Unreachable — the loop either returns or raises.
+        # Defensive raise for type narrowing.
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError(
+            "_execute_with_retry fell through the loop without "
+            "raising or returning."
+        )
 
     # ------------------------------------------------------------------
     # Recovery helpers
@@ -467,6 +772,7 @@ class InMemoryGraphStateStore(GraphStateStore):
 
 
 __all__ = [
+    "CredentialResolver",
     "GraphExecutor",
     "GraphStateStore",
     "InMemoryGraphStateStore",

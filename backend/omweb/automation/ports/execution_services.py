@@ -29,16 +29,57 @@ Design rules
 * **No business logic.** This is a container, not a service locator.
   Do not add ``get_*()`` methods that lazily build services.
 
+Project-scoped services (engineering plan P0-2)
+-----------------------------------------------
+The three fields ``knowledge_source``, ``memory_source`` and
+``project_context`` provide access to the current run's project
+data. They are built per-run by the composition root
+(``omweb/main.py``) and are ALWAYS scoped to the automation's
+``project_id``:
+
+* ``knowledge_source`` -- read-only search over the project's
+  indexed knowledge (FTS / hybrid). Used by ``knowledge.search``
+  nodes. MUST be ``None`` for global-scope automations.
+* ``memory_source``    -- read-only retrieval of conversation
+  memory for the run's scope. Used by ``memory.read`` nodes.
+  MUST be ``None`` for global-scope automations.
+* ``project_context``  -- resolver for project metadata
+  (notebook, tasks, instructions). Used by ``project.*`` nodes.
+  MUST be ``None`` for global-scope automations.
+
+Enforcement of the "project-scope only" rule happens at compile
+time (``domain/workflow/graph_validation.py``, future work) and at
+run time (the ``require_*`` helpers below return a clear error
+when the scope is wrong). Do NOT relax these checks in executors.
+
 No external imports from omweb/peldrun are allowed here.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 from omweb.automation.ports.delivery import DeliveryPort
 from omweb.automation.ports.model_gateway import ModelGateway
 from omweb.automation.ports.policy import PolicyBrokerPort
+
+if TYPE_CHECKING:
+    # Imported for type-checkers and IDEs only. The runtime module
+    # does not need the concrete classes because every annotation
+    # in this file is a string (see ``from __future__ import
+    # annotations`` above). Keeping these imports behind
+    # TYPE_CHECKING protects the module from import failures while
+    # a port is being developed in parallel — the field defaults to
+    # ``None`` regardless of whether the port module exists yet.
+    from omweb.automation.ports.agent_run import AgentRunPort
+    from omweb.automation.ports.knowledge_source import (
+        KnowledgeSearchPort,
+    )
+    from omweb.automation.ports.memory_source import MemorySourcePort
+    from omweb.automation.ports.project_context import (
+        ProjectContextPort,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +101,17 @@ class ExecutionServices:
         project_id: The project scope of the automation (None for
             global-scope automations). Also passed to
             ``ActionRequest``.
+        knowledge_source: Project-scoped knowledge search port
+            (P0-2). ``None`` for global-scope automations.
+        memory_source: Project-scoped memory retrieval port
+            (P0-2). ``None`` for global-scope automations.
+        project_context: Project-scoped metadata resolver port
+            (P0-2). ``None`` for global-scope automations.
+        default_model: ``ModelSelection`` from
+            ``domain.automation.entity``. Typed as ``Any`` to
+            avoid a circular import -- the entity module imports
+            from ``ports`` transitively. ``ai.task`` uses this
+            when the node does not specify its own model.
     """
 
     policy_broker: PolicyBrokerPort | None = None
@@ -67,11 +119,22 @@ class ExecutionServices:
     model_gateway: ModelGateway | None = None
     automation_id: str | None = None
     project_id: str | None = None
+    knowledge_source: KnowledgeSearchPort | None = None
+    memory_source: MemorySourcePort | None = None
+    project_context: ProjectContextPort | None = None
+    agent_runner: AgentRunPort | None = None
+    """Headless PELDRUN agent runtime (Phase 3).
+
+    Used by the ``agent.run`` node to invoke the full agent loop
+    (tool discovery, multi-step reasoning) rather than a single
+    LLM call. When ``None``, ``agent.run`` fails with a clear
+    error at ``require_agent_runner()``.
+
+    Available regardless of scope (global or project); unlike
+    ``knowledge_source``/``memory_source``, this is NOT scoped
+    to a project. The adapter itself enforces the workspace
+    boundary passed in ``AgentRunRequest.workspace_root``."""
     default_model: Any | None = None
-    """``ModelSelection`` from ``domain.automation.entity``. Typed
-    as ``Any`` to avoid a circular import — the entity module
-    imports from ``ports`` transitively. ``ai.task`` uses this
-    when the node does not specify its own model."""
 
     # ------------------------------------------------------------------
     # Convenience constructors
@@ -122,6 +185,94 @@ class ExecutionServices:
                 extra={"reason": "missing_service", "service": "automation_id"},
             )
         return self.automation_id
+
+    # ------------------------------------------------------------------
+    # Project-scope helpers (P0-2)
+    # ------------------------------------------------------------------
+
+    def require_project_scope(self) -> str:
+        """Return the ``project_id``, or raise a clear error.
+
+        Used by every project-scoped executor (``knowledge.search``,
+        ``memory.read``, ``project.*``). Global-scope automations
+        have ``project_id=None``; a project-scoped node in a global
+        automation is a compile-time error per the plan, but we
+        also fail at run time as defense in depth.
+
+        The returned string is guaranteed non-empty — a whitespace-
+        only project_id is treated the same as ``None``.
+        """
+        if not self.project_id or not self.project_id.strip():
+            from omweb.automation.shared.errors import ExecutionError
+
+            raise ExecutionError(
+                "This node requires project scope, but the run has "
+                "no project_id. Project-scoped nodes are not "
+                "allowed in global-scope automations.",
+                extra={"reason": "project_scope_required"},
+            )
+        return self.project_id
+
+    def require_knowledge_source(self) -> KnowledgeSearchPort:
+        if self.knowledge_source is None:
+            from omweb.automation.shared.errors import ExecutionError
+
+            raise ExecutionError(
+                "This node requires a KnowledgeSource, but none is "
+                "available in the execution context. Ensure the "
+                "automation is project-scoped and the composition "
+                "root built ExecutionServices with a "
+                "knowledge_source.",
+                extra={
+                    "reason": "missing_service",
+                    "service": "knowledge_source",
+                },
+            )
+        return self.knowledge_source
+
+    def require_memory_source(self) -> MemorySourcePort:
+        if self.memory_source is None:
+            from omweb.automation.shared.errors import ExecutionError
+
+            raise ExecutionError(
+                "This node requires a MemorySource, but none is "
+                "available in the execution context.",
+                extra={
+                    "reason": "missing_service",
+                    "service": "memory_source",
+                },
+            )
+        return self.memory_source
+
+    def require_project_context(self) -> ProjectContextPort:
+        if self.project_context is None:
+            from omweb.automation.shared.errors import ExecutionError
+
+            raise ExecutionError(
+                "This node requires a ProjectContext, but none is "
+                "available in the execution context.",
+                extra={
+                    "reason": "missing_service",
+                    "service": "project_context",
+                },
+            )
+        return self.project_context
+
+    def require_agent_runner(self) -> AgentRunPort:
+        if self.agent_runner is None:
+            from omweb.automation.shared.errors import ExecutionError
+
+            raise ExecutionError(
+                "This node requires an AgentRunPort, but none is "
+                "available in the execution context. Ensure the "
+                "composition root wired "
+                "ExecutionServices.agent_runner.",
+                extra={
+                    "reason": "missing_service",
+                    "service": "agent_runner",
+                },
+            )
+        return self.agent_runner
 
 
 __all__ = ["ExecutionServices"]
