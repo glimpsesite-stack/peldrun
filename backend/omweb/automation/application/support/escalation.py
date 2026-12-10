@@ -152,6 +152,35 @@ async def escalate_case(
         CaseStatus.WAITING_HUMAN, now_iso=now_iso
     )
 
+    # --- Handoff to human mode on escalation ---
+    #
+    # Escalation is an explicit statement that a human must
+    # take over. Setting handling_mode="human" makes the
+    # event_intake gate skip subsequent inbound messages -- no
+    # bot run is created for a case that a human is actively
+    # handling. Without this flip, the bot would keep answering
+    # in parallel with the operator, exactly the failure mode
+    # this batch fixes.
+    #
+    # The 24h default SLA mirrors the manual-reply path; a
+    # future phase could add a per-escalation ``assign_to``
+    # override that also bumps the SLA (e.g. 72h for complex
+    # cases). Batch 9E will lift the literal to a settings
+    # field.
+    from datetime import datetime, timedelta
+
+    _now_dt = datetime.fromisoformat(
+        now_iso.replace("Z", "+00:00")
+    )
+    _sla_iso = (
+        _now_dt + timedelta(hours=24)
+    ).isoformat().replace("+00:00", "Z")
+    transitioned = transitioned.with_handling_mode(
+        "human",
+        now_iso=now_iso,
+        sla_expires_at=_sla_iso,
+    )
+
     # ``with_status`` does not touch ``assigned_to``; when the
     # caller specified an assignee, replace the field explicitly.
     # ``Case`` is frozen, so ``dataclasses.replace`` produces a

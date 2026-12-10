@@ -44,10 +44,11 @@ AGENT_RUN_DEFINITION = NodeDefinition(
             required=False,
             multiple=True,  # Allow connecting multiple tool nodes
             description=(
-                "Tool IDs to expose to the agent. Expects a list "
-                "of strings OR a dict with key ``tools``. "
-                "Overrides ``parameters.allowed_tools`` when "
-                "present."
+                "Optional upstream tool ids. Must be a SUBSET "
+                "of ``parameters.allowed_tools`` -- ids not "
+                "present in that ceiling are dropped with a "
+                "warning. ``__all__`` is NOT honoured here "
+                "(config-only)."
             ),
         ),
         input_port(
@@ -125,11 +126,13 @@ AGENT_RUN_DEFINITION = NodeDefinition(
                 "type": "array",
                 "items": {"type": "string"},
                 "description": (
-                    "Tool ids the agent may use. Empty means "
-                    "terminate + file_saver only. Use "
-                    "['__all__'] to expose every enabled tool. "
-                    "Overridden by the ``tools`` input port when "
-                    "connected."
+                    "CEILING of tool ids the agent may use. "
+                    "This is the ONLY trusted source of tool "
+                    "authorization -- the ``tools`` input "
+                    "port may NARROW but never widen it. "
+                    "Empty means terminate + file_saver only. "
+                    "Use ['__all__'] to opt in to full "
+                    "exposure (operator decision)."
                 ),
             },
             "skills": {
@@ -241,16 +244,15 @@ AGENT_RUN_DEFINITION = NodeDefinition(
             {
                 "name": "allowed_tools",
                 "type": "array",
-                "label": "Allowed tools",
+                "label": "Allowed tools (ceiling)",
                 "required": False,
                 "placeholder": "web_search",
-                "overridden_by_port": "tools",
                 "description": (
-                    "Runtime tool ids the agent may call (e.g. "
-                    "``web_search``). Prefer wiring a Tools Provider "
-                    "node to the ``tools`` port for guided "
-                    "selection. Overridden by that port when "
-                    "connected."
+                    "CEILING of runtime tool ids the agent may "
+                    "call. This is the trusted authorization "
+                    "source -- the ``tools`` port may narrow "
+                    "but never widen it. Use ['__all__'] for "
+                    "full exposure (security decision)."
                 ),
             },
             {

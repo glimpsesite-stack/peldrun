@@ -99,4 +99,108 @@ def _substitute_str(template: str, context: dict[str, Any]) -> str:
     return _PLACEHOLDER.sub(replace_one, template)
 
 
-__all__ = ["substitute"]
+def substitute_with_trust(
+    template: str,
+    context: dict[str, Any],
+    *,
+    is_untrusted: "Callable[[str], bool] | None" = None,
+    run_id: str | None = None,
+) -> tuple[str, list[str]]:
+    """Substitute placeholders, wrapping untrusted paths in markers.
+
+    Behaves like ``substitute()`` for ``str`` input, with one
+    difference: any resolved path that the ``is_untrusted``
+    predicate reports as untrusted has its value wrapped in
+    ``<untrusted_content source="...">`` delimiters. The
+    resulting string is safe to pass to a language model --
+    the model can distinguish trusted instructions from
+    untrusted data.
+
+    Args:
+        template: A string containing ``{{path}}`` placeholders.
+            Must be a ``str`` -- unlike ``substitute()`` which
+            accepts arbitrary types, this function's contract
+            is prompt-shaping and prompts are always strings.
+        context: The substitution dictionary (typically
+            ``{"trigger": ..., "<step_id>": ...}``).
+        is_untrusted: An optional predicate. When omitted,
+            ``shared.security.untrusted.is_untrusted_path``
+            is used. The predicate receives the FULL dotted
+            path as it appeared in the placeholder
+            (e.g. ``"trigger.content"``) -- not a resolved
+            value -- so callers can decide based on path
+            shape alone.
+        run_id: Optional run identifier forwarded to the
+            detector inside ``wrap_untrusted`` so operators
+            can correlate injection warnings with a specific
+            automation run.
+
+    Returns:
+        ``(result, untrusted_paths_used)``.
+
+        * ``result`` is the substituted string. Untrusted paths
+          are wrapped; trusted paths are returned verbatim;
+          unresolvable placeholders are left in place (same
+          behaviour as ``substitute``).
+        * ``untrusted_paths_used`` lists, in order of first
+          occurrence, every path that was both resolved AND
+          classified as untrusted. Callers log this so
+          operators can see the sources that actually
+          contributed to a given prompt.
+
+    Raises:
+        TypeError: if ``template`` is not a ``str``.
+    """
+    if not isinstance(template, str):
+        raise TypeError(
+            "substitute_with_trust requires a string template; "
+            f"got {type(template).__name__}."
+        )
+
+    # Lazy import to avoid a hard cycle with shared.security.
+    from omweb.automation.shared.security.untrusted import (
+        is_untrusted_path as _default_is_untrusted,
+        wrap_untrusted,
+    )
+
+    check = (
+        is_untrusted
+        if is_untrusted is not None
+        else _default_is_untrusted
+    )
+    used: list[str] = []
+    seen: set[str] = set()
+
+    def replace_one(match: re.Match[str]) -> str:
+        path_str = match.group(1)
+        path = path_str.split(".")
+        cursor: Any = context
+        for segment in path:
+            if not isinstance(cursor, dict):
+                return match.group(0)
+            if segment not in cursor:
+                return match.group(0)
+            cursor = cursor[segment]
+        if cursor is None:
+            return ""
+        if isinstance(cursor, (dict, list)):
+            import json
+            value_str = json.dumps(cursor, ensure_ascii=False)
+        else:
+            value_str = str(cursor)
+
+        if check(path_str):
+            if path_str not in seen:
+                seen.add(path_str)
+                used.append(path_str)
+            return wrap_untrusted(
+                value_str,
+                source=path_str,
+                run_id=run_id,
+            )
+        return value_str
+
+    return _PLACEHOLDER.sub(replace_one, template), used
+
+
+__all__ = ["substitute", "substitute_with_trust"]

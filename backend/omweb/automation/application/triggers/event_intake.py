@@ -491,10 +491,110 @@ async def dispatch_inbound_event(
             _sub_scope = _effective_project_id(
                 getattr(sub, "project_id", None)
             )
+            _case_id_for_gate: str | None = None
             if _sub_scope in support_by_project:
                 contact_id, case_id = support_by_project[_sub_scope]
                 run_payload["contact_id"] = contact_id
                 run_payload["case_id"] = case_id
+                _case_id_for_gate = case_id
+
+            # --- Human-handling gate (Batch 9D) ---
+            #
+            # If a human operator has taken over the case
+            # (handling_mode == "human"), DO NOT create a bot
+            # run for this subscription. The customer's message
+            # was already recorded in the case timeline by the
+            # support ingestion step above, so the operator
+            # sees it in the UI -- but the automation stays
+            # silent. This is the exact defect this batch
+            # fixes: without the gate, the bot and the operator
+            # reply to the same customer in parallel.
+            #
+            # SLA expiry: when the human SLA has elapsed (24h
+            # default, tunable in Batch 9E), the bot resumes
+            # automatically so the customer is never left
+            # without a reply indefinitely. The flip is
+            # persisted BEFORE the run is created so a crash
+            # mid-run does not leave the case in a half-state.
+            #
+            # Fail-open: a gate failure (e.g. support DB
+            # unreachable) MUST NOT drop legitimate messages.
+            # The warning log is the signal an operator uses
+            # to investigate; the run still proceeds.
+            if (
+                _case_id_for_gate is not None
+                and session is not None
+            ):
+                try:
+                    from omweb.automation.adapters.persistence.repositories.support_repo import (
+                        SqlSupportRepository as _SupportRepo,
+                    )
+
+                    _support_repo = _SupportRepo(session)
+                    _gate_case = await _support_repo.get_case(
+                        _case_id_for_gate
+                    )
+                    if (
+                        _gate_case is not None
+                        and _gate_case.is_human_handling
+                    ):
+                        if _gate_case.is_sla_expired(now_iso):
+                            # SLA elapsed -- hand back to bot.
+                            _gate_case = (
+                                _gate_case.with_handling_mode(
+                                    "bot", now_iso=now_iso
+                                )
+                            )
+                            await _support_repo.update_case(
+                                _gate_case
+                            )
+                            logger.info(
+                                "event_intake.sla_expired_handback",
+                                extra={
+                                    "event_id": event.id,
+                                    "case_id": _case_id_for_gate,
+                                    "automation_id": (
+                                        sub.automation_id
+                                    ),
+                                    "previous_sla": (
+                                        _gate_case.sla_expires_at
+                                    ),
+                                },
+                            )
+                            # Fall through -- create the run so
+                            # the bot answers this message.
+                        else:
+                            # Human is actively handling --
+                            # skip run creation entirely.
+                            logger.info(
+                                "event_intake.skip_human_handling",
+                                extra={
+                                    "event_id": event.id,
+                                    "case_id": _case_id_for_gate,
+                                    "automation_id": (
+                                        sub.automation_id
+                                    ),
+                                    "sla_expires_at": (
+                                        _gate_case.sla_expires_at
+                                    ),
+                                },
+                            )
+                            skipped.append(sub.automation_id)
+                            continue
+                except Exception as _gate_exc:  # noqa: BLE001
+                    logger.warning(
+                        "event_intake.handling_mode_gate_failed",
+                        extra={
+                            "event_id": event.id,
+                            "case_id": _case_id_for_gate,
+                            "automation_id": (
+                                sub.automation_id
+                            ),
+                            "error": str(_gate_exc),
+                        },
+                    )
+                    # Fail-open: proceed to create_run.
+
             run = await create_run(
                 automation_id=sub.automation_id,
                 workflow_version=automation.workflow_version,

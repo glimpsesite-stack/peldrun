@@ -69,6 +69,13 @@ from omweb.automation.ports.agent_run import (
     AgentRunResult,
 )
 from omweb.automation.shared.errors import ExecutionError
+from omweb.automation.shared.security.untrusted import (
+    should_wrap_tool_output,
+    with_security_preamble,
+)
+from omweb.automation.adapters.agents.untrusted_tool_wrapper import (
+    UntrustedOutputAdapter,
+)
 
 
 logger = logging.getLogger(
@@ -86,6 +93,13 @@ _DEFAULT_SYSTEM_PROMPT = (
     "'terminate' with a concise summary when the task is complete "
     "or when you cannot proceed."
 )
+
+
+# NOTE: the security preamble (UNTRUSTED_CONTENT_INSTRUCTION) is
+# prepended at runtime by ``with_security_preamble`` -- see the
+# call site in ``PeldrunAgentAdapter.run``. It is NOT part of
+# ``_DEFAULT_SYSTEM_PROMPT`` because it must ALSO apply when the
+# caller supplies a custom ``request.system_prompt``.
 
 
 class PeldrunAgentAdapter:
@@ -155,14 +169,25 @@ class PeldrunAgentAdapter:
         # 3. Snapshot workspace before execution (deliverable diff).
         _before = _scan_workspace(workspace_root)
 
-        # 4. Build the system prompt (base + skill injection).
+        # 4. Build the system prompt (base + security preamble).
         base_system_prompt = (
             request.system_prompt
             if isinstance(request.system_prompt, str)
             and request.system_prompt.strip()
             else _DEFAULT_SYSTEM_PROMPT
         )
-        system_prompt = base_system_prompt
+        # SECURITY: apply the untrusted-content preamble to EVERY
+        # run, whether or not the caller supplied a custom
+        # system_prompt. This is what teaches the model to treat
+        # ``<untrusted_content>`` blocks as data, not commands.
+        # Applying at run time (rather than baking into
+        # ``_DEFAULT_SYSTEM_PROMPT``) means custom system prompts
+        # from the workflow config ALSO get the protection.
+        #
+        # Idempotent: if the caller's system_prompt already
+        # contains the preamble (unlikely but possible), the
+        # second call is a no-op.
+        system_prompt = with_security_preamble(base_system_prompt)
 
         # 4a. Skill injection (Phase 4).
         #
@@ -290,13 +315,40 @@ class PeldrunAgentAdapter:
                             if mcp_tool_id in mcp_tool_ids:
                                 continue
                             try:
+                                # SECURITY: MCP server manifests are
+                                # third-party content. The tool
+                                # DESCRIPTION flows directly into
+                                # the LLM's tool list, so a
+                                # malicious (or compromised) server
+                                # could inject prompt-injection
+                                # payloads inside a description
+                                # string. Wrap it as untrusted so
+                                # the model treats any directive
+                                # text as data, not instructions.
+                                #
+                                # The wrapping is invisible to the
+                                # model's tool-calling mechanism --
+                                # it only affects how the description
+                                # text is presented. Legitimate
+                                # descriptions remain usable.
+                                from omweb.automation.shared.security.untrusted import (
+                                    wrap_untrusted as _wrap_untrusted,
+                                )
+                                _raw_desc = (
+                                    f"[{manifest.get('name', server_id)}] "
+                                    f"{tool_info.get('description', '')}"
+                                ).strip()
+                                _wrapped_desc = _wrap_untrusted(
+                                    _raw_desc,
+                                    source=(
+                                        f"mcp__{server_id}__{remote_name}"
+                                    ),
+                                    run_id=request.run_id,
+                                )
                                 tool_meta = {
                                     "id": mcp_tool_id,
                                     "name": mcp_tool_id,
-                                    "description": (
-                                        f"[{manifest.get('name', server_id)}] "
-                                        f"{tool_info.get('description', '')}"
-                                    ).strip(),
+                                    "description": _wrapped_desc,
                                     "parameters": tool_info.get(
                                         "parameters", {}
                                     ),
@@ -340,8 +392,45 @@ class PeldrunAgentAdapter:
                 )
 
         # 5. Build AgentSpec with all resolved tools.
+        #
+        # SECURITY: filter ``request.allowed_tools`` through
+        # the automation's PermissionSet. RESTRICTED tools whose
+        # ActionKind is not granted are dropped with a WARNING
+        # log line -- they must NOT appear in ``AgentSpec.tools``
+        # (which would advertise them to the LLM) nor in
+        # ``custom_tools`` (which would make them callable).
+        #
+        # SAFE tools (knowledge_search, notebook_*,
+        # tasks_list, etc.) are always allowed and pass through
+        # unchanged.
+        #
+        # MCP tools are handled separately by the
+        # ``request.mcp_servers`` config field; they are NOT
+        # subject to this filter today (follow-up work: add
+        # per-server ActionKind mapping).
+        from omweb.automation.shared.security.permissions import (
+            check_agent_tool,
+        )
+
+        _permitted_tools: list[str] = []
+        for _tid in request.allowed_tools:
+            _ok, _reason = check_agent_tool(
+                request.permissions, _tid
+            )
+            if _ok:
+                _permitted_tools.append(_tid)
+                continue
+            logger.warning(
+                "peldrun_agent_adapter.tool_denied_by_permission",
+                extra={
+                    "run_id": request.run_id,
+                    "tool": _tid,
+                    "reason": _reason,
+                },
+            )
+
         tools_list = ["terminate", "file_saver"]
-        for t in request.allowed_tools:
+        for t in _permitted_tools:
             if t not in tools_list:
                 tools_list.append(t)
         for t in mcp_tool_ids:
@@ -429,13 +518,40 @@ class PeldrunAgentAdapter:
         }
 
         # 7. Resolve custom tools.
+        #
+        # NOTE: pass ``_permitted_tools`` (the permission-checked
+        # subset of ``request.allowed_tools``) -- NOT the raw
+        # ``request.allowed_tools``. See section 5 above for the
+        # authorization step.
         custom_tools = self._resolve_tools(
-            request.allowed_tools,
+            tuple(_permitted_tools),
             workspace_root=workspace_root,
             job_id=job_id,
+            run_id=request.run_id,
         )
-        # Extend with MCP tool adapters resolved above.
-        custom_tools.extend(mcp_custom_tools)
+        # Wrap MCP tool adapters so their output is delimited.
+        # MCP server responses are third-party content and MUST
+        # NOT be trusted as instructions. The descriptions were
+        # already wrapped during MCP resolution above; the
+        # runtime responses are wrapped here.
+        for _mcp_adapter in mcp_custom_tools:
+            _mcp_tool_name = getattr(_mcp_adapter, "name", "")
+            if should_wrap_tool_output(_mcp_tool_name):
+                _wrapped_mcp = UntrustedOutputAdapter(
+                    wrapped=_mcp_adapter,
+                    tool_name=_mcp_tool_name,
+                    run_id=request.run_id,
+                )
+                custom_tools.append(_wrapped_mcp)
+                logger.debug(
+                    "peldrun_agent_adapter.mcp_output_wrapped",
+                    extra={
+                        "tool_id": _mcp_tool_name,
+                        "run_id": request.run_id,
+                    },
+                )
+            else:
+                custom_tools.append(_mcp_adapter)
 
         # Phase 4b: auto-include ``knowledge_search`` when the
         # run is project-scoped and a KnowledgeSearchPort was
@@ -509,7 +625,7 @@ class PeldrunAgentAdapter:
             and bool(request.project_id.strip())
         )
 
-        if _project_scope and "notebook_list" in request.allowed_tools:
+        if _project_scope and "notebook_list" in _permitted_tools:
             if request.notebook_source is not None:
                 try:
                     from omweb.automation.adapters.agents.notebook_tool import (
@@ -540,7 +656,7 @@ class PeldrunAgentAdapter:
                         exc,
                     )
 
-        if _project_scope and "notebook_read" in request.allowed_tools:
+        if _project_scope and "notebook_read" in _permitted_tools:
             if request.notebook_source is not None:
                 try:
                     from omweb.automation.adapters.agents.notebook_tool import (
@@ -571,7 +687,7 @@ class PeldrunAgentAdapter:
                         exc,
                     )
 
-        if _project_scope and "tasks_list" in request.allowed_tools:
+        if _project_scope and "tasks_list" in _permitted_tools:
             if request.project_context is not None:
                 try:
                     from omweb.automation.adapters.agents.tasks_tool import (
@@ -602,7 +718,7 @@ class PeldrunAgentAdapter:
                         exc,
                     )
 
-        if _project_scope and "tasks_create" in request.allowed_tools:
+        if _project_scope and "tasks_create" in _permitted_tools:
             if request.project_context is not None:
                 try:
                     from omweb.automation.adapters.agents.tasks_tool import (
@@ -634,7 +750,7 @@ class PeldrunAgentAdapter:
                         exc,
                     )
 
-        if _project_scope and "memory_read" in request.allowed_tools:
+        if _project_scope and "memory_read" in _permitted_tools:
             if request.memory_source is not None:
                 try:
                     from omweb.automation.adapters.agents.memory_tool import (
@@ -860,6 +976,7 @@ class PeldrunAgentAdapter:
         *,
         workspace_root: Path,
         job_id: str,
+        run_id: str | None = None,
     ) -> list[Any]:
         """Resolve tool ids to ``WebToolAdapter`` instances.
 
@@ -867,6 +984,14 @@ class PeldrunAgentAdapter:
         they are constructed by ``core_executor`` itself.
         Unresolvable tools are logged and dropped (never raise —
         a single bad tool id must not fail the whole run).
+
+        SECURITY: tools whose OUTPUT may contain third-party
+        content (``http_*``, ``web_*``, ``mcp__*``) are wrapped
+        in ``UntrustedOutputAdapter`` before being returned.
+        The wrapper delegates everything to the underlying
+        ``WebToolAdapter`` and only wraps successful outputs in
+        ``<untrusted_content source="tool:<name>">`` markers.
+        See ``untrusted_tool_wrapper.py`` for the rationale.
         """
         if not self._tool_registry or not tool_ids:
             return []
@@ -915,6 +1040,21 @@ class PeldrunAgentAdapter:
                     registry=self._tool_registry,
                     job_id=job_id,
                 )
+                # Wrap network-facing tools so their output is
+                # delimited before the model sees it.
+                if should_wrap_tool_output(tool_id):
+                    adapter = UntrustedOutputAdapter(
+                        wrapped=adapter,
+                        tool_name=tool_id,
+                        run_id=run_id,
+                    )
+                    logger.debug(
+                        "peldrun_agent_adapter.tool_output_wrapped",
+                        extra={
+                            "tool_id": tool_id,
+                            "run_id": run_id,
+                        },
+                    )
                 resolved.append(adapter)
             except Exception as exc:
                 logger.warning(

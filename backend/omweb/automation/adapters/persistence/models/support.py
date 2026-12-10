@@ -201,6 +201,31 @@ class CaseModel(Base, IdMixin, TimestampMixin):
     closed_at: Mapped[str | None] = mapped_column(
         ISO_TS, nullable=True
     )
+    # Who is currently driving the conversation.
+    #   "bot"   -- automation answers inbound messages
+    #   "human" -- a human operator has taken over
+    # The server_default ensures the migration is safe on existing
+    # rows; the domain also defaults to "bot" when constructing a
+    # fresh Case.
+    handling_mode: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="bot",
+        server_default="bot",
+    )
+    # ISO 8601 UTC of the last handling_mode change. NULL until the
+    # first switch (a fresh case created as "bot" has never been
+    # switched; a fresh case created as "human" is a rare explicit
+    # choice that we do not timestamp here -- the application layer
+    # may set it when calling with_handling_mode during creation).
+    handling_mode_updated_at: Mapped[str | None] = mapped_column(
+        ISO_TS, nullable=True
+    )
+    # When handling_mode == "human", the instant at which the bot
+    # resumes automatically. NULL means "no SLA" (human keeps the
+    # case indefinitely). Cleared automatically when handling_mode
+    # returns to "bot".
+    sla_expires_at: Mapped[str | None] = mapped_column(
+        ISO_TS, nullable=True
+    )
     metadata_json: Mapped[str] = mapped_column(
         JSON_TEXT, nullable=False, default="{}"
     )

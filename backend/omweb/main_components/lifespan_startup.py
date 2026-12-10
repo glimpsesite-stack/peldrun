@@ -396,11 +396,26 @@ async def execute_startup(app: FastAPI):
                 except Exception as _nb_err:
                     logger.warning("Could not build NotebookAdapter for run=%s project=%s: %s", run.id, automation.project_id, _nb_err)
 
+            # Load the automation's permission policy so the
+            # agent adapter can enforce it on RESTRICTED tools.
+            # ``parse_permissions`` is fail-closed: a missing or
+            # malformed policy yields EMPTY_PERMISSIONS, which
+            # causes every RESTRICTED tool to be denied at run
+            # time. SAFE tools (knowledge_search, web_search,
+            # notebook_*, tasks_list, etc.) are unaffected.
+            from omweb.automation.shared.security.permissions import (
+                parse_permissions as _parse_permissions,
+            )
+            _permission_set = _parse_permissions(
+                getattr(automation, "policies", None)
+            )
+
             return ExecutionServices(
                 policy_broker=broker, delivery_port=delivery, model_gateway=gateway,
                 automation_id=automation.id, project_id=automation.project_id, default_model=automation.model,
                 project_context=project_context, memory_source=memory_source, knowledge_source=knowledge_source,
                 notebook_source=notebook_source, agent_runner=_agent_adapter, tool_registry=_tool_registry,
+                permission_set=_permission_set,
             )
 
         from omweb.automation.adapters.secrets.credential_resolver_adapter import CredentialResolverAdapter

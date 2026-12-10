@@ -6,7 +6,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from omweb.automation.application.workflows.template import substitute
+from omweb.automation.application.workflows.template import (
+    substitute,
+    substitute_with_trust,
+)
 from omweb.automation.builtins.integrations.ai.definition import (
     AI_TASK_DEFINITION,
 )
@@ -176,14 +179,36 @@ class AiTaskExecutor:
                 },
             )
 
-        system_prompt = (
-            substitute(raw_system, ctx)
-            if isinstance(raw_system, str)
-            else str(raw_system)
+        # Trust-aware substitution. Same semantics as agent.run
+        # (Batch 3): untrusted paths get wrapped so the model
+        # can distinguish data from instructions.
+        if isinstance(raw_system, str):
+            system_prompt, _system_untrusted = (
+                substitute_with_trust(raw_system, ctx)
+            )
+            if _system_untrusted:
+                import logging as _logging
+                _logging.getLogger(__name__).warning(
+                    "ai.task system_prompt includes untrusted "
+                    "paths (node=%s): %s. Consider moving this "
+                    "content to user_prompt instead.",
+                    node.id,
+                    _system_untrusted,
+                )
+        else:
+            system_prompt = str(raw_system)
+
+        user_prompt, _user_untrusted = substitute_with_trust(
+            raw_user, ctx
         )
-        user_prompt = substitute(raw_user, ctx)
-        if not isinstance(user_prompt, str):
-            user_prompt = str(user_prompt)
+        if _user_untrusted:
+            import logging as _logging
+            _logging.getLogger(__name__).info(
+                "ai.task user_prompt includes untrusted paths "
+                "(node=%s): %s",
+                node.id,
+                _user_untrusted,
+            )
 
         raw_schema = params.get("output_schema")
         output_schema = (

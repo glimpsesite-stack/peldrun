@@ -14,6 +14,10 @@ from typing import Any
 
 from peldrun.tools.contract import ToolResult
 
+from omweb.automation.shared.security.untrusted import (
+    wrap_tool_output,
+)
+
 
 logger = logging.getLogger(
     "omweb.automation.adapters.agents.memory_tool"
@@ -135,8 +139,34 @@ def build_memory_read_tool(
             lines.append(entry.content.strip())
             lines.append("")
 
+        # SECURITY: memory entries may be derived from past chat
+        # sessions with external users (when memory extraction is
+        # enabled) or from manually-created memories that quote
+        # external content. Either way, the entry body is content
+        # we cannot fully trust as "instructions from the
+        # operator". Wrap the output as untrusted so the model
+        # treats it as DATA (analysis, summarization, factual
+        # recall) rather than commands.
+        #
+        # The wrapping is transparent to callers: the agent still
+        # sees the same entries, only with a delimiting envelope
+        # that the security preamble (``UNTRUSTED_CONTENT_
+        # INSTRUCTION``) already teaches it to respect.
+        #
+        # This is a defense-in-depth measure: even with memory
+        # extraction currently disabled, a user can enable it
+        # later, or the operator can manually create memories
+        # from chat content. Wrapping now means the change is
+        # already safe when that happens.
+        _raw_output = "\n".join(lines)
+        _wrapped_output = wrap_tool_output(
+            _raw_output,
+            tool_name="memory_read",
+            run_id=run_id,
+        )
+
         return ToolResult(
-            output="\n".join(lines),
+            output=_wrapped_output,
             exit_code=0,
             is_error=False,
             metadata={"count": len(entries)},

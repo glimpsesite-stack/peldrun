@@ -250,12 +250,128 @@ def require(
         )
 
 
+# ---------------------------------------------------------------------------
+# Agent tool -> ActionKind mapping
+# ---------------------------------------------------------------------------
+
+
+#: Map a runtime tool id to the ``ActionKind`` that authorizes
+#: calling it. Only tools that perform side effects outside the
+#: automation workspace (or read from untrusted sources) need an
+#: entry here. SAFE tools (per ``trust.classify_tool``) are
+#: always allowed without a permission check and do not need a
+#: mapping.
+#:
+#: When a RESTRICTED tool has no entry, the caller MUST fail
+#: closed -- see ``check_agent_tool`` below.
+_TOOL_TO_ACTION_KIND: dict[str, "ActionKind"] = {
+    "telegram_send": ActionKind.SEND_TELEGRAM,
+    "email_send": ActionKind.SEND_EMAIL,
+    "http_request": ActionKind.SEND_WEBHOOK,
+    "tasks_create": ActionKind.CREATE_TASK,
+}
+
+
+def tool_id_to_action_kind(tool_id: str) -> "ActionKind | None":
+    """Return the ``ActionKind`` that authorizes ``tool_id``.
+
+    Returns ``None`` when the tool is either SAFE (no permission
+    needed) or has no mapping (caller must fail closed). To
+    distinguish the two, use ``trust.classify_tool`` first.
+    """
+    if not isinstance(tool_id, str):
+        return None
+    return _TOOL_TO_ACTION_KIND.get(tool_id.strip())
+
+
+def check_agent_tool(
+    permissions: "PermissionSet | None",
+    tool_id: str,
+) -> tuple[bool, str]:
+    """Authorize one agent tool call against ``permissions``.
+
+    Resolution order:
+
+      1. ``FORBIDDEN`` tools are always denied.
+      2. ``SAFE`` tools are always allowed (no permission needed).
+      3. Tools with no ``ActionKind`` mapping are denied with a
+         clear reason (fail-closed) -- the operator must either
+         add a mapping in this module or (for genuinely
+         unrestricted tools) add them to ``SAFE_TOOL_IDS`` in
+         ``trust.py``.
+      4. When ``permissions`` is ``None``, RESTRICTED tools are
+         denied with a "permissions not loaded" reason. This is
+         the fail-closed default: no way to prove the automation
+         is authorized.
+      5. Otherwise the mapped ``ActionKind`` must be present in
+         ``permissions.allowed``.
+
+    Returns:
+        ``(allowed, reason)``. ``reason`` is empty when allowed;
+        otherwise a human-readable string suitable for a WARNING
+        log line.
+    """
+    # Local import to avoid a hard cycle: trust imports errors
+    # from shared, and permissions does not currently import
+    # trust. Keeping this lazy is cheap and safe.
+    from omweb.automation.shared.security.trust import (
+        ToolClass,
+        classify_tool,
+    )
+
+    if not isinstance(tool_id, str) or not tool_id.strip():
+        return (False, "tool id is empty or not a string")
+
+    cls = classify_tool(tool_id)
+    if cls is ToolClass.FORBIDDEN:
+        return (
+            False,
+            f"tool {tool_id!r} is classified FORBIDDEN",
+        )
+    if cls is ToolClass.SAFE:
+        return (True, "")
+
+    kind = tool_id_to_action_kind(tool_id)
+    if kind is None:
+        # RESTRICTED tool with no mapping. Fail closed -- do NOT
+        # assume the config already authorized it. The operator
+        # must add a mapping here (deliberate, reviewable) or
+        # promote the tool to SAFE in trust.py.
+        return (
+            False,
+            f"tool {tool_id!r} is RESTRICTED but has no "
+            f"ActionKind mapping in permissions.py; "
+            f"fail-closed",
+        )
+
+    if permissions is None:
+        return (
+            False,
+            f"tool {tool_id!r} requires "
+            f"ActionKind {kind.value!r} but permissions "
+            f"are not loaded for this run",
+        )
+
+    if kind in permissions.allowed:
+        return (True, "")
+
+    return (
+        False,
+        f"tool {tool_id!r} requires "
+        f"ActionKind {kind.value!r}, which is not granted "
+        f"by this automation's policy (granted: "
+        f"{sorted(k.value for k in permissions.allowed)!r})",
+    )
+
+
 __all__ = [
     "ALL_ACTION_KINDS",
     "ActionKind",
     "EMPTY_PERMISSIONS",
     "PermissionSet",
     "allows",
+    "check_agent_tool",
     "parse_permissions",
     "require",
+    "tool_id_to_action_kind",
 ]

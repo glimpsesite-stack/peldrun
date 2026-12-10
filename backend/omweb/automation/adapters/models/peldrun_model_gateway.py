@@ -113,6 +113,9 @@ from omweb.automation.shared.errors import (
     DependencyUnavailableError,
     ExecutionError,
 )
+from omweb.automation.shared.security.untrusted import (
+    with_security_preamble,
+)
 
 logger = logging.getLogger("omweb.automation.model_gateway")
 
@@ -366,13 +369,30 @@ class PeldrunModelGateway:
 
     @staticmethod
     def _augment_system_prompt(base: str, schema: dict) -> str:
-        """Append a JSON-schema instruction to the system prompt.
+        """Append the security preamble + JSON-schema instruction.
 
-        Applies to every provider -- see design note 3. Providers
-        that honour ``response_format`` will ignore the redundant
-        instruction; providers that drop it will still comply.
+        Two augmentations, applied in this order:
+
+          1. Security preamble (``UNTRUSTED_CONTENT_INSTRUCTION``)
+             from ``shared.security.untrusted``. Applied to every
+             call so the model knows that anything inside
+             ``<untrusted_content>`` tags must be treated as
+             data, not instructions. This is the same preamble
+             the agent adapter applies -- consistency across the
+             two LLM entry points is deliberate.
+          2. JSON-schema instruction (existing behaviour) so
+             providers that drop ``response_format`` still
+             produce structured output.
+
+        Idempotency: the preamble helper skips when it is
+        already present; the schema instruction is appended
+        verbatim (callers rarely pre-augment, and doing so
+        would be a bug the operator should see in the prompt).
         """
-        base_text = base.rstrip() if base else ""
+        # Step 1: security preamble.
+        secured = with_security_preamble(base or "")
+
+        # Step 2: JSON schema instruction.
         schema_text = json.dumps(schema, indent=2, ensure_ascii=False)
         instruction = (
             "CRITICAL: You MUST respond with a single valid JSON object "
@@ -383,9 +403,7 @@ class PeldrunModelGateway:
             "- Do not wrap the JSON in ```json ... ``` code fences.\n"
             "- Do not add explanations before or after the JSON.\n"
         )
-        if not base_text:
-            return instruction
-        return f"{base_text}\n\n{instruction}"
+        return f"{secured}\n\n{instruction}"
 
     # ------------------------------------------------------------------
     # Response parsing

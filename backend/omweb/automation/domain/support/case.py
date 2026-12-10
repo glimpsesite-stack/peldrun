@@ -49,6 +49,18 @@ class Case:
         updated_at: ISO 8601 UTC.
         resolved_at: Set when status becomes resolved.
         closed_at: Set when status becomes closed.
+        handling_mode: Who is currently driving the conversation.
+            ``"bot"`` (default) -- the automation answers inbound
+            messages. ``"human"`` -- a human operator has taken
+            over; the automation MUST NOT create runs for new
+            inbound messages until the case is handed back
+            (explicitly or via SLA expiry).
+        handling_mode_updated_at: ISO 8601 UTC of the last
+            handling_mode change. ``None`` until the first switch.
+        sla_expires_at: When ``handling_mode="human"``, the ISO
+            8601 UTC instant at which the bot resumes automatically
+            unless the human extends it. ``None`` means "no SLA"
+            (human keeps the case indefinitely).
         metadata: Free-form extra fields (JSON-safe).
     """
 
@@ -66,6 +78,9 @@ class Case:
     assigned_to: str | None = None
     resolved_at: str | None = None
     closed_at: str | None = None
+    handling_mode: str = "bot"
+    handling_mode_updated_at: str | None = None
+    sla_expires_at: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -83,10 +98,45 @@ class Case:
             raise ValidationError(
                 f"Invalid Case.priority '{self.priority}'."
             )
+        if self.handling_mode not in ("bot", "human"):
+            raise ValidationError(
+                f"Invalid Case.handling_mode "
+                f"{self.handling_mode!r}; expected 'bot' or "
+                f"'human'."
+            )
 
     @property
     def is_terminal(self) -> bool:
         return is_case_terminal(self.status)
+
+    @property
+    def is_bot_handling(self) -> bool:
+        """True when the automation drives inbound replies."""
+        return self.handling_mode == "bot"
+
+    @property
+    def is_human_handling(self) -> bool:
+        """True when a human operator drives inbound replies."""
+        return self.handling_mode == "human"
+
+    def is_sla_expired(self, now_iso: str) -> bool:
+        """True when a human-handed case has outlived its SLA.
+
+        Returns ``False`` when ``handling_mode != "human"`` (the
+        concept does not apply) or when no ``sla_expires_at`` is
+        set (infinite human control -- the operator opted out of
+        automatic handback).
+
+        ``now_iso`` MUST be an ISO 8601 UTC string in the same
+        format used everywhere else in the platform (ending in
+        ``"Z"``); lexicographic comparison is valid only under
+        that invariant.
+        """
+        if not self.is_human_handling:
+            return False
+        if self.sla_expires_at is None:
+            return False
+        return now_iso >= self.sla_expires_at
 
     # ------------------------------------------------------------------
     # Transitions
@@ -113,6 +163,45 @@ class Case:
             updated_at=now_iso,
         )
 
+    def with_handling_mode(
+        self,
+        mode: str,
+        *,
+        now_iso: str,
+        sla_expires_at: str | None = None,
+    ) -> "Case":
+        """Switch who drives the conversation.
+
+        Args:
+            mode: ``"bot"`` or ``"human"``.
+            now_iso: ISO 8601 UTC timestamp of the switch.
+            sla_expires_at: When ``mode="human"``, the ISO 8601
+                UTC instant at which the bot resumes. When
+                ``mode="bot"`` the value is ignored and cleared
+                -- an SLA only makes sense for human handling.
+
+        Returns:
+            A new ``Case`` with the updated fields.
+
+        Raises:
+            ValidationError: when ``mode`` is not one of the two
+                allowed values.
+        """
+        if mode not in ("bot", "human"):
+            raise ValidationError(
+                f"Invalid handling_mode {mode!r}; expected "
+                f"'bot' or 'human'."
+            )
+        return replace(
+            self,
+            handling_mode=mode,
+            handling_mode_updated_at=now_iso,
+            sla_expires_at=(
+                sla_expires_at if mode == "human" else None
+            ),
+            updated_at=now_iso,
+        )
+
 
 def new_case(
     *,
@@ -123,6 +212,7 @@ def new_case(
     now_iso: str,
     subject: str | None = None,
     priority: str = "normal",
+    handling_mode: str = "bot",
 ) -> Case:
     return Case(
         id=new_id(),
@@ -135,4 +225,5 @@ def new_case(
         updated_at=now_iso,
         subject=subject,
         priority=priority,
+        handling_mode=handling_mode,
     )

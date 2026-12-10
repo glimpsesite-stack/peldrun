@@ -231,6 +231,11 @@ class SqlSupportRepository:
             assigned_to=case.assigned_to,
             resolved_at=case.resolved_at,
             closed_at=case.closed_at,
+            handling_mode=case.handling_mode,
+            handling_mode_updated_at=(
+                case.handling_mode_updated_at
+            ),
+            sla_expires_at=case.sla_expires_at,
             metadata_json=json.dumps(
                 case.metadata or {},
                 ensure_ascii=False,
@@ -352,6 +357,11 @@ class SqlSupportRepository:
                 assigned_to=case.assigned_to,
                 resolved_at=case.resolved_at,
                 closed_at=case.closed_at,
+                handling_mode=case.handling_mode,
+                handling_mode_updated_at=(
+                    case.handling_mode_updated_at
+                ),
+                sla_expires_at=case.sla_expires_at,
                 metadata_json=json.dumps(
                     case.metadata or {},
                     ensure_ascii=False,
@@ -688,6 +698,16 @@ class SqlSupportRepository:
             assigned_to=row.assigned_to,
             resolved_at=row.resolved_at,
             closed_at=row.closed_at,
+            # Defensive: pre-migration rows or a manual insert that
+            # bypassed the server_default could have NULL. The
+            # domain requires a non-empty value, so we coerce to
+            # "bot" (the historical behaviour before this column
+            # existed).
+            handling_mode=(row.handling_mode or "bot"),
+            handling_mode_updated_at=(
+                row.handling_mode_updated_at
+            ),
+            sla_expires_at=row.sla_expires_at,
             metadata=metadata,
             created_at=row.created_at,
             updated_at=row.updated_at,

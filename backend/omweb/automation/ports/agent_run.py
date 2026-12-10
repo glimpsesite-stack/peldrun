@@ -61,6 +61,9 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
 from omweb.automation.domain.automation.entity import ModelSelection
+from omweb.automation.shared.security.permissions import (
+    PermissionSet,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -203,6 +206,24 @@ class AgentRunRequest:
     timeout_seconds: float = 600.0
     total_timeout_seconds: float | None = 600.0
     project_rules: str | None = None
+    permissions: PermissionSet | None = None
+    """Automation-level authorization for RESTRICTED tools.
+
+    When set, the adapter checks every tool in
+    ``allowed_tools`` against ``permissions.allowed`` BEFORE
+    resolving it. RESTRICTED tools whose ``ActionKind`` is not
+    granted are dropped with a WARNING log line.
+
+    When ``None``, RESTRICTED tools are denied (fail-closed).
+    SAFE tools remain allowed regardless. This is the correct
+    default: no way to prove the automation is authorized
+    means no RESTRICTED tool runs.
+
+    Populated by ``agent/executor.py`` from
+    ``ExecutionServices.permission_set``. Empty
+    ``PermissionSet()`` behaves like ``None`` for RESTRICTED
+    tools -- the automation has no grants.
+    """
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:

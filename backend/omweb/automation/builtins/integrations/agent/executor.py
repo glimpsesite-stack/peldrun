@@ -7,7 +7,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from omweb.automation.application.workflows.template import substitute
+from omweb.automation.application.workflows.template import (
+    substitute,
+    substitute_with_trust,
+)
 from omweb.automation.builtins.integrations.agent.definition import (
     AGENT_RUN_DEFINITION,
 )
@@ -137,12 +140,48 @@ class AgentRunExecutor:
                     "node_id": node.id,
                 },
             )
-        prompt = substitute(raw_prompt, ctx)
+
+        # Substitute with trust awareness: any placeholder that
+        # resolves to an untrusted path (trigger.content,
+        # trigger.sender_display_name, trigger.raw_payload.*) is
+        # wrapped in <untrusted_content source="..."> so the
+        # model can distinguish instructions from data. Trusted
+        # paths (contact_id, case_id, channel_kind, ...) pass
+        # through unchanged.
+        prompt, _prompt_untrusted = substitute_with_trust(
+            raw_prompt, ctx
+        )
+        if _prompt_untrusted:
+            import logging as _logging
+            _logging.getLogger(__name__).info(
+                "agent.run prompt includes untrusted paths "
+                "(node=%s): %s",
+                node.id,
+                _prompt_untrusted,
+            )
 
         raw_system = params.get("system_prompt")
         system_prompt: str | None = None
         if isinstance(raw_system, str) and raw_system.strip():
-            system_prompt = substitute(raw_system, ctx)
+            # Untrusted content in a SYSTEM prompt is a design
+            # smell -- the system prompt should be instructions
+            # only, not data. We still wrap it (defense in
+            # depth) but log a WARNING so the operator can
+            # refactor the workflow.
+            system_prompt, _system_untrusted = (
+                substitute_with_trust(raw_system, ctx)
+            )
+            if _system_untrusted:
+                import logging as _logging
+                _logging.getLogger(__name__).warning(
+                    "agent.run system_prompt includes untrusted "
+                    "paths (node=%s): %s. Consider moving this "
+                    "content to the task prompt instead -- "
+                    "untrusted data in a system prompt is a "
+                    "higher-risk pattern.",
+                    node.id,
+                    _system_untrusted,
+                )
 
         # 3. Model resolution: node > services default.
         node_model = _coerce_model_selection(
@@ -180,51 +219,44 @@ class AgentRunExecutor:
 
         # 5. Tool / Skill / MCP resolution.
         #
-        # Priority for each input:
-        #   1. Upstream port value (``upstream_inputs[<port>]``).
-        #   2. Node parameter fallback.
+        # SECURITY INVARIANT (fail-closed):
+        #   * ``params.allowed_tools`` in the node config is the
+        #     CEILING of what the agent may use. The config is
+        #     written by the workflow author (a trusted party).
+        #   * The ``tools`` input port may NARROW this ceiling
+        #     but MUST NEVER widen it. Any id from the port that
+        #     is not in the ceiling is rejected with a WARNING.
+        #   * ``__all__`` is honoured ONLY in the config. When
+        #     it arrives via the port, it is rejected. This
+        #     forces the operator to explicitly opt in to full
+        #     exposure by editing the config, never by wiring.
         #
-        # This makes the node composable: a ``tools.provider`` node
-        # (or a trigger payload) can supply the tool list, and the
-        # executor uses it directly. Only when no port is connected
-        # does the executor fall back to ``parameters.allowed_tools``.
+        # See ``shared/security/trust.resolve_agent_tools`` for
+        # the full rules and rationale.
+        from omweb.automation.shared.security.trust import (
+            resolve_agent_tools,
+        )
+
         upstream = getattr(context, "upstream_inputs", {}) or {}
 
-        # 5a. Tools.
+        # 5a. Tools (ceiling + narrowing).
         tools_from_port = _extract_string_list(
             upstream.get("tools"), wrap_key="tools"
         )
-        if tools_from_port:
-            raw_tools_input: list[Any] = list(tools_from_port)
-        else:
-            raw_tools_input = list(params.get("allowed_tools") or [])
-
-        allowed_tools: tuple[str, ...] = ()
-        normalized: list[str] = []
-        for t in raw_tools_input:
-            if not isinstance(t, str):
-                continue
-            if t == "__all__":
-                try:
-                    from omweb.tools.registry import (
-                        tool_registry as _reg,
-                    )
-                    for entry in _reg.list_tools():
-                        tid = entry.get("id")
-                        if (
-                            tid
-                            and entry.get("is_enabled", True)
-                            and entry.get("enabled", True)
-                            is not False
-                            and tid not in normalized
-                        ):
-                            normalized.append(tid)
-                except Exception:
-                    pass
-                continue
-            if t not in normalized:
-                normalized.append(t)
-        allowed_tools = tuple(normalized)
+        config_tools_raw = params.get("allowed_tools")
+        allowed_tools, _tool_warnings = resolve_agent_tools(
+            config_raw=config_tools_raw,
+            port_raw=tools_from_port,
+        )
+        if _tool_warnings:
+            import logging as _logging
+            _log = _logging.getLogger(__name__)
+            for _w in _tool_warnings:
+                _log.warning(
+                    "agent.run tool resolution (node=%s): %s",
+                    node.id,
+                    _w,
+                )
 
         # 5b. Skills.
         skills_from_port = _extract_string_list(
@@ -298,6 +330,72 @@ class AgentRunExecutor:
             context.services, "project_context", None
         )
 
+        # Read the automation-level PermissionSet so the adapter
+        # can enforce it on RESTRICTED tools. The field lives on
+        # ExecutionServices; when the composition root has not
+        # populated it yet, ``getattr`` returns ``None`` and the
+        # adapter fails-closed on RESTRICTED tools. This is the
+        # correct security default; the fix (populate the field)
+        # is a one-line addition in ``_build_services_for_run``.
+        _permission_set = getattr(
+            context.services, "permission_set", None
+        )
+
+        # Auto-grant ActionKinds implied by ``allowed_tools``.
+        #
+        # RATIONALE: after the "config is ceiling" fix (Batch 1),
+        # ``allowed_tools`` is derived ONLY from the node config --
+        # a trusted source controlled by the workflow author. The
+        # ports can narrow but never widen it. Therefore, if a
+        # tool id appears in ``allowed_tools``, the operator has
+        # explicitly opted into that capability. Requiring a SECOND
+        # opt-in via ``automation.policies`` is redundant and was
+        # blocking ``tasks_create`` even though the workflow author
+        # had already added it to the node config.
+        #
+        # The merge below derives one ``ActionKind`` per mapped
+        # tool id and unions it into the explicit policy set. The
+        # resulting PermissionSet is what the agent adapter checks
+        # at runtime. Tools whose id has no mapping (SAFE tools,
+        # or genuinely unmapped RESTRICTED tools) are unaffected:
+        # SAFE tools pass without a check, and unmapped RESTRICTED
+        # tools still fail-closed (the operator must extend
+        # ``_TOOL_TO_ACTION_KIND`` in permissions.py).
+        from dataclasses import replace as _dc_replace
+        from omweb.automation.shared.security.permissions import (
+            EMPTY_PERMISSIONS as _EMPTY_PERMS,
+            tool_id_to_action_kind as _tool_kind,
+        )
+
+        _base_permissions = (
+            _permission_set
+            if _permission_set is not None
+            else _EMPTY_PERMS
+        )
+        _auto_granted: set = set()
+        for _tid in allowed_tools:
+            _kind = _tool_kind(_tid)
+            if _kind is not None:
+                _auto_granted.add(_kind)
+
+        if _auto_granted:
+            _effective_permissions = _dc_replace(
+                _base_permissions,
+                allowed=frozenset(
+                    set(_base_permissions.allowed) | _auto_granted
+                ),
+            )
+            import logging as _logging
+            _logging.getLogger(__name__).info(
+                "agent.run auto-granted %d ActionKind(s) from "
+                "allowed_tools (node=%s): %s",
+                len(_auto_granted),
+                node.id,
+                sorted(k.value for k in _auto_granted),
+            )
+        else:
+            _effective_permissions = _base_permissions
+
         request = AgentRunRequest(
             run_id=context.run_id,
             prompt=prompt,
@@ -316,6 +414,7 @@ class AgentRunExecutor:
             temperature=temperature,
             timeout_seconds=timeout_seconds,
             project_rules=project_rules,
+            permissions=_effective_permissions,
         )
 
         # 8. Execute.

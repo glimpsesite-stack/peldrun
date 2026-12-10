@@ -63,6 +63,9 @@ from typing import TYPE_CHECKING, Any
 from omweb.automation.ports.delivery import DeliveryPort
 from omweb.automation.ports.model_gateway import ModelGateway
 from omweb.automation.ports.policy import PolicyBrokerPort
+from omweb.automation.shared.security.permissions import (
+    PermissionSet,
+)
 
 if TYPE_CHECKING:
     # Imported for type-checkers and IDEs only. The runtime module
@@ -168,6 +171,32 @@ class ExecutionServices:
     ``knowledge_source``/``memory_source``, this is NOT scoped
     to a project. The adapter itself enforces the workspace
     boundary passed in ``AgentRunRequest.workspace_root``."""
+    permission_set: PermissionSet | None = None
+    """Automation-level authorization for RESTRICTED tools.
+
+    Populated by the composition root from
+    ``parse_permissions(automation.policies)``. The
+    ``agent.run`` executor forwards this to
+    ``AgentRunRequest.permissions``, where the adapter enforces
+    it against every tool id before resolving the callable.
+
+    Semantics:
+      * ``None``        -- no permission data available; the
+                          adapter denies every RESTRICTED tool
+                          (fail-closed). SAFE tools still run.
+      * ``EMPTY_PERMISSIONS`` -- permission system ran but the
+                          automation has no grants; RESTRICTED
+                          tools are denied with a "granted: []"
+                          reason (more useful than ``None``
+                          because the log line proves the check
+                          ran).
+      * Populated set  -- RESTRICTED tools whose ActionKind is
+                          in ``allowed`` run; others are denied
+                          and logged.
+
+    SAFE tools (per ``trust.classify_tool``) are never filtered
+    by this field -- they run regardless.
+    """
     default_model: Any | None = None
 
     # ------------------------------------------------------------------

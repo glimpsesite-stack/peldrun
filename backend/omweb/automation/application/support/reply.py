@@ -304,6 +304,47 @@ async def send_case_reply(
         updated_case = case.with_status(
             CaseStatus.WAITING_CUSTOMER, now_iso=now_iso
         )
+
+    # --- Handoff to human mode on operator reply ---
+    #
+    # A reply whose sender starts with ``operator:`` is a manual
+    # action by the human owner of the platform. From that
+    # instant, the automation MUST stop answering inbound
+    # messages on this case, otherwise the bot and the operator
+    # both reply to the same customer -- the exact race the
+    # event_intake gate (Batch 9D) blocks.
+    #
+    # The default human SLA is 24 hours: if the operator does
+    # not come back to the conversation within that window, the
+    # bot resumes automatically so the customer never sits
+    # without an answer indefinitely. Batch 9E will lift the
+    # literal to a settings field (``case_human_sla_hours``)
+    # so the operator can tune it without a deploy.
+    if sender.startswith("operator:"):
+        from datetime import datetime, timedelta
+
+        _now_dt = datetime.fromisoformat(
+            now_iso.replace("Z", "+00:00")
+        )
+        _sla_iso = (
+            _now_dt + timedelta(hours=24)
+        ).isoformat().replace("+00:00", "Z")
+        updated_case = updated_case.with_handling_mode(
+            "human",
+            now_iso=now_iso,
+            sla_expires_at=_sla_iso,
+        )
+        logger.info(
+            "support.handoff_to_human",
+            extra={
+                "case_id": case.id,
+                "trigger": "operator_reply",
+                "sender": sender,
+                "sla_expires_at": _sla_iso,
+            },
+        )
+
+    if updated_case is not case:
         await repo.update_case(updated_case)
 
     logger.info(
