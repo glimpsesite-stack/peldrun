@@ -82,27 +82,41 @@ class InboxWorker:
         lease_duration_seconds: int = 60,
         idle_sleep_seconds: float = 1.0,
         retry_after_seconds: int = 30,
+        batch_size: int = 5,
     ) -> None:
         if not worker_id:
             raise ValueError("worker_id must be non-empty.")
+        if batch_size < 1:
+            raise ValueError("batch_size must be >= 1.")
         self._db_config = db_config
         self._worker_id = worker_id
         self._lease_duration_seconds = lease_duration_seconds
         self._idle_sleep_seconds = idle_sleep_seconds
         self._retry_after_seconds = retry_after_seconds
+        self._batch_size = batch_size
         self._clock = SystemClock()
 
     async def run_once(
         self, *, now_iso: str | None = None
-    ) -> bool:
-        """Process at most one inbox event.
+    ) -> int:
+        """Process up to ``batch_size`` inbox events.
 
-        Returns ``True`` when work was done, ``False`` when the
-        inbox was empty.
+        Returns the number of events processed (0 = inbox empty).
+        The return type changed from ``bool`` to ``int`` in the
+        Phase 1 scalability pass: the supervisor's ``if not
+        did_work:`` check treats both ``False`` and ``0``
+        identically, so callers that only care about "was work
+        done" see no behavior change.
+
+        Each event is claimed, dispatched, and committed
+        individually inside the same session. Committing per
+        event means a failure on event N does NOT roll back
+        successful dispatches of events 1..N-1.
         """
         if now_iso is None:
             now_iso = to_iso(self._clock.now())
 
+        processed = 0
         async with self._db_config.session_factory() as sess:
             event_port = SqlEventRepository(sess)
             automation_repo = SqlAutomationRepository(sess)
@@ -113,48 +127,52 @@ class InboxWorker:
             await event_port.recover_expired_leases(
                 now_iso=now_iso
             )
-
-            event = await event_port.claim_next(
-                worker_id=self._worker_id,
-                now_iso=now_iso,
-                lease_duration_seconds=(
-                    self._lease_duration_seconds
-                ),
-            )
-            if event is None:
-                await sess.commit()
-                return False
-
-            try:
-                await dispatch_inbound_event(
-                    event=event,
-                    worker_id=self._worker_id,
-                    event_port=event_port,
-                    automation_repo=automation_repo,
-                    run_repo=run_repo,
-                    queue=queue,
-                    now_iso=now_iso,
-                    retry_after_seconds=(
-                        self._retry_after_seconds
-                    ),
-                    # P0-5: pass the worker's session so that
-                    # support-model ingestion
-                    # (contact/case creation) shares this
-                    # transaction with run creation. This is
-                    # the "same session and transaction" rule
-                    # from the plan — a failed run creation
-                    # rolls back the contact/case inserts too,
-                    # preventing orphaned support records.
-                    session=sess,
-                )
-            except Exception:
-                # Already logged and marked failed by the use
-                # case. Commit the fail state so the next pass
-                # respects the retry backoff.
-                pass
-
             await sess.commit()
-            return True
+
+            for _ in range(self._batch_size):
+                event = await event_port.claim_next(
+                    worker_id=self._worker_id,
+                    now_iso=now_iso,
+                    lease_duration_seconds=(
+                        self._lease_duration_seconds
+                    ),
+                )
+                if event is None:
+                    break
+
+                try:
+                    await dispatch_inbound_event(
+                        event=event,
+                        worker_id=self._worker_id,
+                        event_port=event_port,
+                        automation_repo=automation_repo,
+                        run_repo=run_repo,
+                        queue=queue,
+                        now_iso=now_iso,
+                        retry_after_seconds=(
+                            self._retry_after_seconds
+                        ),
+                        session=sess,
+                    )
+                except Exception:
+                    # Already logged and marked failed by the
+                    # use case. Commit the fail state so the
+                    # next pass respects the retry backoff.
+                    pass
+
+                await sess.commit()
+                processed += 1
+
+            if processed > 1:
+                logger.info(
+                    "inbox_worker.batch_completed",
+                    extra={
+                        "worker_id": self._worker_id,
+                        "processed": processed,
+                    },
+                )
+
+        return processed
 
     async def run(self, stop_event: asyncio.Event) -> None:
         """Loop until ``stop_event`` is set."""

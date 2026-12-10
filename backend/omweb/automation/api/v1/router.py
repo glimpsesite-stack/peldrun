@@ -52,6 +52,7 @@ _OPTIONAL_SUBROUTERS: tuple[tuple[str, str], ...] = (
     ("contacts", "/contacts"),
     ("connections", "/connections"),
     ("connectors", "/connectors"),
+    ("automation_settings", "/automation-settings"),
 )
 
 

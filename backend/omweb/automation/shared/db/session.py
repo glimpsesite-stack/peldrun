@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from omweb.automation.shared.db.engine import build_engine
+from omweb.automation.shared.db.pragmas import set_sqlite_pragmas
 
 
 @dataclass(slots=True)
@@ -48,6 +49,10 @@ def create_database(db_path: str | Path, *, echo: bool = False) -> DatabaseConfi
     Called exactly once from the application container during backend
     lifespan startup. Tests may call it multiple times against temp
     paths.
+
+    PRAGMAs (WAL, busy_timeout, synchronous=NORMAL, foreign_keys=ON)
+    are attached to the engine here so every connection opened from
+    this factory inherits them automatically.
     """
     path = Path(db_path)
     engine = build_engine(path, echo=echo)
@@ -56,6 +61,12 @@ def create_database(db_path: str | Path, *, echo: bool = False) -> DatabaseConfi
         expire_on_commit=False,
         autoflush=False,
     )
+
+    # Attach WAL + PRAGMA listeners. Must be called BEFORE the first
+    # connection is opened (which happens on the first session use),
+    # so doing it here — right after engine construction — is correct.
+    set_sqlite_pragmas(engine)
+
     return DatabaseConfig(db_path=path, engine=engine, session_factory=factory)
 
 

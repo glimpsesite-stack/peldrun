@@ -27,6 +27,7 @@ import {
   Plug,
   Package,
   Users,
+ Settings,
 } from "lucide-react";
 
 import { ServiceStatus } from "@/features/automation/components/ServiceStatus";
@@ -47,6 +48,7 @@ const NAV: NavItem[] = [
   { href: "/automations/connections", label: "Connections", icon: Plug },
   { href: "/automations/connectors", label: "Connectors", icon: Package },
   { href: "/automations/contacts", label: "Contacts", icon: Users },
+  { href: "/automations/settings", label: "Settings", icon: Settings },
 ];
 
 export default function AutomationsLayout({

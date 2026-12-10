@@ -100,6 +100,43 @@ async def execute_startup(app: FastAPI):
     try:
         _automation_paths = AutomationPaths.resolve(STORAGE_ROOT)
         _automation_paths.ensure_directories()
+
+        # --- Automation settings (Phase 1 scalability) ---
+        # Read BEFORE any worker is constructed so lease durations,
+        # batch sizes, and poll intervals come from the operator's
+        # saved settings. A missing or broken settings file falls
+        # back to defaults — a typo must never prevent startup.
+        _settings = None
+        _settings_store = None
+        try:
+            from omweb.automation.application.settings.automation_settings import (
+                AutomationSettings,
+                init_automation_settings,
+            )
+            _settings_store = init_automation_settings(
+                _automation_paths.db_path.parent
+                / "automation_settings.json"
+            )
+            _settings = _settings_store.load()
+            logger.info(
+                "Automation settings loaded: inbox_batch_size=%d, "
+                "run_lease_duration_seconds=%d, "
+                "connector_poll_interval_seconds=%.1f",
+                _settings.inbox_batch_size,
+                _settings.run_lease_duration_seconds,
+                _settings.connector_poll_interval_seconds,
+            )
+        except Exception as _settings_err:
+            logger.warning(
+                "Automation settings init failed "
+                "(using conservative defaults): %s",
+                _settings_err,
+            )
+            from omweb.automation.application.settings.automation_settings import (
+                AutomationSettings,
+            )
+            _settings = AutomationSettings()
+
         _automation_db = create_database(_automation_paths.db_path)
 
         import alembic.command as _alembic_command
@@ -184,7 +221,17 @@ async def execute_startup(app: FastAPI):
         _outbox_worker = OutboxWorker(db_config=_automation_db, worker_id="outbox-worker-main", channel_resolver=_resolve_channel)
 
         from omweb.automation.workers.inbox_worker import InboxWorker
-        _inbox_worker = InboxWorker(db_config=_automation_db, worker_id="inbox-worker-main")
+        _inbox_worker = InboxWorker(
+            db_config=_automation_db,
+            worker_id="inbox-worker-main",
+            batch_size=_settings.inbox_batch_size,
+            idle_sleep_seconds=(
+                _settings.inbox_worker_idle_sleep_seconds
+            ),
+            retry_after_seconds=(
+                _settings.inbox_retry_after_seconds
+            ),
+        )
 
         from omweb.automation.workers.scheduler_worker import SchedulerWorker
         _scheduler_worker = SchedulerWorker(db_config=_automation_db, worker_id="scheduler-worker-main")
@@ -376,6 +423,9 @@ async def execute_startup(app: FastAPI):
         _run_worker = RunWorker(
             db_config=_automation_db, worker_id="run-worker-main", catalog=_node_catalog,
             service_factory=_build_services_for_run, credential_resolver=_resolve_credentials_for_run,
+            lease_duration_seconds=_settings.run_lease_duration_seconds,
+            idle_sleep_seconds=_settings.run_idle_sleep_seconds,
+            recover_interval_seconds=_settings.run_recover_interval_seconds,
         )
 
         from omweb.automation.workers.recovery_worker import RecoveryWorker
@@ -384,7 +434,7 @@ async def execute_startup(app: FastAPI):
         from omweb.automation.workers.connector_poller import ConnectorPoller
         _connector_poller = ConnectorPoller(
             db_config=_automation_db, runtime=_connector_runtime, worker_id="connector-poller-main",
-            poll_interval_seconds=5.0, max_messages_per_poll=100, supervisor=_connector_supervisor,
+            poll_interval_seconds=_settings.connector_poll_interval_seconds, max_messages_per_poll=100, supervisor=_connector_supervisor,
             automation_data_dir=(getattr(_automation_paths, "root", None) or _automation_paths.db_path.parent),
         )
 
@@ -420,6 +470,7 @@ async def execute_startup(app: FastAPI):
         app.state.scheduler_worker = _scheduler_worker
         app.state.knowledge_worker = _knowledge_worker
         app.state.recovery_worker = _recovery_worker
+        app.state.automation_settings_store = _settings_store
         logger.info("Automation platform initialized: db=%s (outbox worker running)", _automation_paths.db_path)
     except Exception as exc:
         app.state.automation_db = None
