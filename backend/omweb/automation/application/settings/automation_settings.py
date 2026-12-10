@@ -47,7 +47,10 @@ _MIN_POLL_INTERVAL = 1.0
 _MAX_POLL_INTERVAL = 60.0
 _MIN_BATCH_SIZE = 1
 _MAX_BATCH_SIZE = 100
-
+_MIN_SLA_HOURS = 1
+_MAX_SLA_HOURS = 168
+_MIN_ARCHIVE_HOURS = 1
+_MAX_ARCHIVE_HOURS = 720
 
 @dataclass
 class AutomationSettings:
@@ -89,6 +92,32 @@ class AutomationSettings:
     # --- Connector poller ---
     connector_poll_interval_seconds: float = 5.0
     """How often the poller walks active connections."""
+
+    # --- Support cases ---
+    case_human_sla_hours: int = 24
+    """Hours a human operator keeps sole control before the bot
+    resumes automatically. Applies whenever ``handling_mode``
+    becomes ``"human"`` via a manual reply or ``escalate_case``.
+    Lower values mean the bot comes back faster; higher values
+    give the operator more breathing room."""
+
+    case_default_status: str = "open"
+    """Status a NEW case starts in. Allowed values:
+    ``"open"`` (operator must review before the bot replies) or
+    ``"waiting_customer"`` (the bot already replied). Applied
+    only when ``dispatch_inbound_event`` creates a case; reused
+    cases keep their existing status."""
+
+    case_auto_archive_enabled: bool = False
+    """When True, the archive worker moves stale cases to
+    ``archived_at`` after ``case_auto_archive_after_hours``.
+    Defaults to False so operators can enable it explicitly
+    once they trust the criteria."""
+
+    case_auto_archive_after_hours: int = 24
+    """Age in hours after which an idle case becomes eligible
+    for archiving. Only consulted when
+    ``case_auto_archive_enabled`` is True."""
 
     def validate(self) -> "AutomationSettings":
         """Clamp every field to a safe range (never raises).
@@ -168,6 +197,36 @@ class AutomationSettings:
             "connector_poll_interval_seconds",
             self.connector_poll_interval_seconds,
             _MIN_POLL_INTERVAL, _MAX_POLL_INTERVAL, 5.0,
+        )
+        self.case_human_sla_hours = _clamp_int(
+            "case_human_sla_hours", self.case_human_sla_hours,
+            _MIN_SLA_HOURS, _MAX_SLA_HOURS, 24,
+        )
+        # case_default_status is an enum-like string; clamp only
+        # the two allowed values, fallback to "open".
+        if self.case_default_status not in ("open", "waiting_customer"):
+            logger.warning(
+                "settings.invalid_case_default_status",
+                extra={
+                    "value": self.case_default_status,
+                    "using": "open",
+                },
+            )
+            self.case_default_status = "open"
+        # case_auto_archive_enabled is a boolean; coerce robustly.
+        if not isinstance(self.case_auto_archive_enabled, bool):
+            logger.warning(
+                "settings.invalid_case_auto_archive_enabled",
+                extra={
+                    "value": self.case_auto_archive_enabled,
+                    "using": False,
+                },
+            )
+            self.case_auto_archive_enabled = False
+        self.case_auto_archive_after_hours = _clamp_int(
+            "case_auto_archive_after_hours",
+            self.case_auto_archive_after_hours,
+            _MIN_ARCHIVE_HOURS, _MAX_ARCHIVE_HOURS, 24,
         )
         return self
 

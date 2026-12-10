@@ -602,6 +602,28 @@ export function useCreateCaseTask() {
   });
 }
 
+export function useHandbackCase() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      id,
+      body,
+    }: {
+      id: string;
+      body: { actor: string; reason?: string | null };
+    }) => automationApi.cases.handback(id, body),
+    onSuccess: (_data, variables) => {
+      qc.invalidateQueries({
+        queryKey: automationKeys.cases.detail(variables.id),
+      });
+      qc.invalidateQueries({
+        queryKey: automationKeys.cases.timeline(variables.id),
+      });
+      qc.invalidateQueries({ queryKey: automationKeys.cases.lists() });
+    },
+  });
+}
+
 // ── Contacts ────────────────────────────────────────────────────────
 
 export function useContacts(params: ContactListQuery = {}) {

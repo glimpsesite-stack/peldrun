@@ -380,6 +380,11 @@ export const automationApi = {
         method: "POST",
         body: JSON.stringify(body),
       }),
+    handback: (id: string, body: { actor: string; reason?: string | null }) =>
+      request<Schemas["CaseResponse"]>(`cases/${id}/handback`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      }),
     createTask: (id: string, body: Schemas["CaseTaskRequest"]) =>
       request<Schemas["CaseTaskResponse"]>(`cases/${id}/tasks`, {
         method: "POST",

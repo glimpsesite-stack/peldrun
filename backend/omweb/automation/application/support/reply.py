@@ -262,6 +262,7 @@ async def send_case_reply(
         recipient=recipient,
         body=body,
         subject=subject or _default_subject(case),
+        external_thread_key=case.external_thread_key,
     )
 
     # Enqueue first: if the outbox insert fails, nothing has been
@@ -320,14 +321,36 @@ async def send_case_reply(
     # without an answer indefinitely. Batch 9E will lift the
     # literal to a settings field (``case_human_sla_hours``)
     # so the operator can tune it without a deploy.
-    if sender.startswith("operator:"):
+    # Accept both "operator" (UI default) and "operator:<id>"
+    # (explicit caller). The earlier check `startswith("operator:")`
+    # only matched the latter, so the UI's default sender never
+    # triggered the handoff -- the exact reason the bot kept
+    # answering after a human replied.
+    _clean_sender = (sender or "").strip().lower()
+    _is_operator = (
+        _clean_sender == "operator"
+        or _clean_sender.startswith("operator:")
+    )
+    if _is_operator:
         from datetime import datetime, timedelta
+        # Read the operator-configured SLA. A missing settings
+        # store (unit tests) falls back to 24h, matching the
+        # pre-settings default.
+        _sla_hours = 24
+        try:
+            from omweb.automation.application.settings.automation_settings import (
+                get_automation_settings_store as _get_store,
+            )
+            _settings = _get_store().load()
+            _sla_hours = int(_settings.case_human_sla_hours)
+        except Exception:
+            pass
 
         _now_dt = datetime.fromisoformat(
             now_iso.replace("Z", "+00:00")
         )
         _sla_iso = (
-            _now_dt + timedelta(hours=24)
+            _now_dt + timedelta(hours=_sla_hours)
         ).isoformat().replace("+00:00", "Z")
         updated_case = updated_case.with_handling_mode(
             "human",
@@ -447,14 +470,25 @@ def _build_payload(
     recipient: str,
     body: str,
     subject: str | None,
+    external_thread_key: str | None = None,
 ) -> dict[str, Any]:
     """Build the channel-specific send payload.
 
     Shapes mirror the bundled channel adapters' validators
-    (``adapters/channels/telegram.py`` and ``email.py``). An
-    unknown channel gets a generic ``text`` payload -- a bundled
-    connector added later can read what it needs from ``payload``
-    without this module changing.
+    (``adapters/channels/telegram.py``, ``email.py``, and
+    ``max.py``). An unknown channel gets a generic ``text``
+    payload -- a bundled connector added later can read what it
+    needs from ``payload`` without this module changing.
+
+    MAX-specific note: the ``MaxChannel`` connector requires a
+    ``chat_id`` field (not ``to``). Moreover, MAX distinguishes
+    between the *user_id* (the contact's identity value) and the
+    *chat_id* (the conversation/thread id). For direct (1:1)
+    chats they are the same; for group chats or federated MAX
+    identities they differ. The thread_key stored on the case
+    is the conversation id MAX uses for replies, so we prefer
+    it here and fall back to the recipient only when the case
+    lacks one.
     """
     if channel == "telegram":
         return {"chat_id": recipient, "text": body}
@@ -463,6 +497,15 @@ def _build_payload(
             "to": [recipient],
             "subject": subject or "Reply from support",
             "body": body,
+        }
+    if channel == "max":
+        # ``MaxChannel.send`` validates for non-empty
+        # ``chat_id`` + ``text`` before touching the wire. Using
+        # the case's external_thread_key (the MAX conversation
+        # id) matches what the connector's MAX API expects.
+        return {
+            "chat_id": external_thread_key or recipient,
+            "text": body,
         }
     return {"to": recipient, "text": body, "subject": subject}
 

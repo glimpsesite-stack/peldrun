@@ -127,6 +127,12 @@ SAFE_TOOL_IDS: Final[frozenset[str]] = frozenset(
         # 6), so its content cannot act as instructions. No
         # side effects, no ActionKind mapping needed.
         "memory_read",
+        # case_create returns a JSON snippet naming the created
+        # or reused case. The identifier itself is safe, but
+        # wrapping keeps agent tool outputs uniform and prevents
+        # an attacker from abusing case metadata (subject, etc.)
+        # that the tool echoes back. Cheap defense in depth.
+
     }
 )
 

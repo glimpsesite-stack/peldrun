@@ -38,6 +38,10 @@ class AutomationSettingsResponse(BaseModel):
     run_idle_sleep_seconds: float
     outbox_lease_duration_seconds: int
     connector_poll_interval_seconds: float
+    case_human_sla_hours: int
+    case_default_status: str
+    case_auto_archive_enabled: bool
+    case_auto_archive_after_hours: int
 
 
 class AutomationSettingsPatch(BaseModel):
@@ -63,6 +67,16 @@ class AutomationSettingsPatch(BaseModel):
     connector_poll_interval_seconds: float | None = Field(
         None, ge=1.0, le=60.0
     )
+    case_human_sla_hours: int | None = Field(
+        None, ge=1, le=168
+    )
+    case_default_status: str | None = Field(
+        None, pattern="^(open|waiting_customer)$"
+    )
+    case_auto_archive_enabled: bool | None = None
+    case_auto_archive_after_hours: int | None = Field(
+        None, ge=1, le=720
+    )
 
 
 def _to_response(s: AutomationSettings) -> AutomationSettingsResponse:
@@ -82,6 +96,12 @@ def _to_response(s: AutomationSettings) -> AutomationSettingsResponse:
         ),
         connector_poll_interval_seconds=(
             s.connector_poll_interval_seconds
+        ),
+        case_human_sla_hours=s.case_human_sla_hours,
+        case_default_status=s.case_default_status,
+        case_auto_archive_enabled=s.case_auto_archive_enabled,
+        case_auto_archive_after_hours=(
+            s.case_auto_archive_after_hours
         ),
     )
 

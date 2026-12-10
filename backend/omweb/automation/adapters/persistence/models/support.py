@@ -226,6 +226,14 @@ class CaseModel(Base, IdMixin, TimestampMixin):
     sla_expires_at: Mapped[str | None] = mapped_column(
         ISO_TS, nullable=True
     )
+    # Set by CaseArchiveWorker when a case has been idle longer
+    # than ``case_auto_archive_after_hours`` AND auto-archive is
+    # enabled. NULL means "live case, shown in the active view".
+    # A dedicated partial index lives on the migration so the
+    # worker's "stale candidates" query is O(log n).
+    archived_at: Mapped[str | None] = mapped_column(
+        ISO_TS, nullable=True
+    )
     metadata_json: Mapped[str] = mapped_column(
         JSON_TEXT, nullable=False, default="{}"
     )

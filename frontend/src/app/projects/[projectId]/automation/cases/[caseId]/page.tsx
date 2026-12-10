@@ -22,6 +22,7 @@ import {
   ShieldAlert,
   CheckCircle2,
   Plus,
+  Bot,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -32,6 +33,7 @@ import {
   useEscalateCase,
   useSetCaseStatus,
   useCreateCaseTask,
+  useHandbackCase,
 } from "@/features/automation/api/hooks";
 import { CaseTimeline } from "@/features/automation/components/CaseTimeline";
 import { ReplyComposer } from "@/features/automation/components/ReplyComposer";
@@ -65,6 +67,7 @@ export default function CaseDetailPage() {
   const escalate = useEscalateCase();
   const setStatus = useSetCaseStatus();
   const createTask = useCreateCaseTask();
+  const handback = useHandbackCase();
 
   const [taskOpen, setTaskOpen] = useState(false);
   const [taskTitle, setTaskTitle] = useState("");
@@ -169,6 +172,24 @@ export default function CaseDetailPage() {
     }
   };
 
+  const handleHandback = async () => {
+    try {
+      await handback.mutateAsync({
+        id: caseId,
+        body: { actor: "operator" },
+      });
+      showToast.success(
+        "Case returned to AI",
+        "The bot will answer the next inbound message.",
+      );
+    } catch (err) {
+      showToast.error(
+        "Failed to hand back",
+        err instanceof Error ? err.message : "Unknown error",
+      );
+    }
+  };
+
   return (
     <div className="container mx-auto px-4 py-8 max-w-3xl">
       <Link
@@ -185,13 +206,44 @@ export default function CaseDetailPage() {
             <div className="flex items-center gap-2 mb-1 flex-wrap">
               <LifeBuoy size={18} className="text-primary shrink-0" />
               <h1 className="text-xl font-bold truncate">
-                {c.subject ?? "(no subject)"}
+                {(c as any).display_subject ?? c.subject ?? "(no subject)"}
               </h1>
               <Badge variant={STATUS_VARIANTS[c.status] ?? "neutral"}>
                 {c.status}
               </Badge>
               <Badge variant="neutral">{c.priority}</Badge>
+              {(c as any).connection_channel_kind && (
+                <Badge variant="neutral">
+                  via {(c as any).connection_channel_kind}
+                  {(c as any).connection_name
+                    ? ` · ${(c as any).connection_name}`
+                    : ""}
+                </Badge>
+              )}
+              {(c as any).handling_mode === "human" ? (
+                <Badge variant="warning">Human handling</Badge>
+              ) : (
+                <Badge variant="neutral">Bot handling</Badge>
+              )}
             </div>
+            {((c as any).contact_display_name ||
+              (c as any).contact_identities?.length > 0) && (
+              <div className="text-xs text-muted-foreground mt-1 mb-1">
+                {(c as any).contact_display_name && (
+                  <span className="font-medium text-foreground mr-2">
+                    {(c as any).contact_display_name}
+                  </span>
+                )}
+                {((c as any).contact_identities ?? []).map((id: any, idx: number) => (
+                  <span
+                    key={`${id.kind}-${id.value}-${idx}`}
+                    className="font-mono mr-2"
+                  >
+                    {id.kind}:{id.value}
+                  </span>
+                ))}
+              </div>
+            )}
             <div className="text-xs text-muted-foreground flex items-center gap-3 flex-wrap">
               <span className="font-mono">{truncateId(c.case_id, 10)}</span>
               <span className="flex items-center gap-1">
@@ -206,12 +258,32 @@ export default function CaseDetailPage() {
                   {c.assigned_to}
                 </span>
               )}
+              {(c as any).handling_mode === "human" &&
+                (c as any).sla_expires_at && (
+                  <span className="flex items-center gap-1 text-amber-600">
+                    <Bot size={10} />
+                    AI resumes{" "}
+                    {formatDateTime((c as any).sla_expires_at)}
+                  </span>
+                )}
             </div>
           </div>
         </div>
 
         {/* Action strip */}
         <div className="flex items-center gap-1 flex-wrap mt-3 pt-3 border-t border-border">
+          {(c as any).handling_mode === "human" && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={handleHandback}
+              disabled={handback.isPending}
+              className="gap-1.5 text-blue-600 hover:text-blue-600"
+            >
+              <Bot size={12} />
+              Return to AI
+            </Button>
+          )}
           {c.status !== "waiting_human" && (
             <Button
               size="sm"

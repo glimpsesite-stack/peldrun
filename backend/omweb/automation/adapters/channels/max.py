@@ -54,7 +54,12 @@ class MaxChannel:
     _FETCH_RPC_METHOD = "connector.fetch_inbound"
     _HEALTH_RPC_METHOD = "health"
 
-    _DEFAULT_RPC_TIMEOUT = 30
+    # MAX API can take substantially longer than Telegram
+    # (larger media upload, slower regional endpoints). 90s
+    # eliminates most of the false-negative "uncertain" cases
+    # where the send actually succeeded but the RPC timed out
+    # before the connector's response arrived.
+    _DEFAULT_RPC_TIMEOUT = 90
 
     def __init__(
         self,
@@ -157,10 +162,38 @@ class MaxChannel:
                 status="sent",
                 external_message_id=external_id,
             )
+
+        # No external_message_id BUT no error_code either: the
+        # connector's ``client.send_message()`` returned without
+        # raising, so the HTTP POST to MAX succeeded and the
+        # message reached the customer. Only the API's ``mid``
+        # was missing from the response body (MAX sometimes
+        # returns 2xx without it, or with a shape we do not yet
+        # parse). Treating this as ``uncertain`` forced the
+        # operator to manually reconcile messages that clearly
+        # went out. Use the idempotency key as a fallback
+        # receipt and mark as sent.
+        if request.idempotency_key:
+            logger.info(
+                "max.sent_without_external_id",
+                extra={
+                    "connection_id": request.connection_id,
+                    "idempotency_key": request.idempotency_key,
+                },
+            )
+            return SendResult(
+                status="sent",
+                external_message_id=(
+                    f"max-idem-{request.idempotency_key}"
+                ),
+            )
+
+        # Last resort: no idempotency key, no external id.
         return SendResult(
             status="uncertain",
             error_message=(
-                "max connector returned no external_message_id"
+                "max connector returned no external_message_id "
+                "and the request had no idempotency_key"
             ),
         )
 

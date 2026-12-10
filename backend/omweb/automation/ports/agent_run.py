@@ -225,6 +225,23 @@ class AgentRunRequest:
     tools -- the automation has no grants.
     """
     metadata: dict[str, Any] = field(default_factory=dict)
+    """Opaque passthrough. Reserved keys:
+        * ``event_listener`` -- callable for streaming.
+        * ``memory_context`` -- retrieved memory block.
+    """
+    case_context: "CaseContext | None" = None
+    """Support-case context available to the ``case_create`` tool.
+
+    Populated by ``agent/executor.py`` when the run's input
+    payload contains support records (``contact_id`` and
+    ``case_id`` written by ``dispatch_inbound_event``). When
+    ``None``, the ``case_create`` tool is not attached -- a
+    global or manually-triggered run cannot create a case.
+
+    The adapter NEVER passes this field to the underlying
+    ``peldrun`` runtime; it is consumed only by the tool factory
+    inside ``peldrun_agent_adapter.run``.
+    """
 
     def __post_init__(self) -> None:
         """Fail-fast validation of invariants.
@@ -279,6 +296,51 @@ class AgentDeliverable:
     path: str
     size_bytes: int
     mime_type: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CaseContext:
+    """Support-case context handed to the agent for tool use.
+
+    Populated by the ``agent.run`` executor from the run's
+    ``input_payload`` (which carries the support records created
+    by ``dispatch_inbound_event``). Never serialized across the
+    process boundary -- it is a transient runtime object.
+
+    Why this is not part of ``AgentRunRequest.metadata``: the
+    fields are typed and required, not opaque strings, and the
+    adapter uses them to build the ``case_create`` tool. Keeping
+    them in a dedicated dataclass lets the type-checker verify
+    every access and makes the tool factory's contract explicit.
+
+    Attributes:
+        session_factory: The automation DB ``async_sessionmaker``.
+            The ``case_create`` tool opens its own short-lived
+            session when the agent asks to create a case, so the
+            new case survives even if the workflow errors
+            afterwards. Typed as ``Any`` to avoid importing
+            SQLAlchemy here; the tool knows how to use it.
+        project_id: Project scope (None for global automations).
+            ``case_create`` refuses to run in a global scope --
+            the support model requires a project.
+        contact_id: The support contact for this conversation.
+            Already resolved by ``process_inbound_message`` and
+            embedded in the run's ``input_payload``.
+        connection_id: The channel connection that produced the
+            inbound message. Required when creating a case (the
+            ``cases.connection_id`` column is NOT NULL).
+        external_thread_key: The channel-specific thread
+            identifier (Telegram chat_id, email References root).
+            ``case_create`` uses it to reuse an existing open
+            case for the same contact instead of creating a
+            duplicate.
+    """
+
+    session_factory: Any
+    project_id: str | None
+    contact_id: str | None
+    connection_id: str | None
+    external_thread_key: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -344,4 +406,5 @@ __all__ = [
     "AgentRunPort",
     "AgentRunRequest",
     "AgentRunResult",
+    "CaseContext",
 ]

@@ -81,6 +81,7 @@ class Case:
     handling_mode: str = "bot"
     handling_mode_updated_at: str | None = None
     sla_expires_at: str | None = None
+    archived_at: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -160,6 +161,23 @@ class Case:
             status=target,
             resolved_at=resolved_at,
             closed_at=closed_at,
+            updated_at=now_iso,
+        )
+
+    def with_archived_at(self, *, now_iso: str) -> "Case":
+        """Mark this case as archived (hidden from active view).
+
+        Idempotent: calling twice returns a Case with the same
+        ``archived_at`` (the earlier timestamp is preserved).
+        The archive worker applies this via raw UPDATE (batch
+        path), so this helper is for single-case callers and
+        for tests.
+        """
+        if self.archived_at is not None:
+            return self
+        return replace(
+            self,
+            archived_at=now_iso,
             updated_at=now_iso,
         )
 

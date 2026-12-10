@@ -2,19 +2,6 @@
 
 "use client";
 
-/**
- * Automation settings page.
- *
- * Fetches the current worker tuning values from
- * `/api/automation/v1/automation-settings` and lets the operator
- * edit them. Every save issues a PATCH and re-renders from the
- * returned values (which have been clamped server-side).
- *
- * The badge at the top reminds operators that settings changes
- * take effect on the NEXT backend restart — running workers keep
- * their construction-time values.
- */
-
 import { useEffect, useState } from "react";
 import { Save, RefreshCw, Settings2, AlertTriangle } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -31,6 +18,10 @@ interface Settings {
   run_idle_sleep_seconds: number;
   outbox_lease_duration_seconds: number;
   connector_poll_interval_seconds: number;
+  case_human_sla_hours: number;
+  case_default_status: string;
+  case_auto_archive_enabled: boolean;
+  case_auto_archive_after_hours: number;
 }
 
 interface FieldSpec {
@@ -38,29 +29,27 @@ interface FieldSpec {
   label: string;
   description: string;
   group: string;
-  type: "int" | "float";
-  min: number;
-  max: number;
+  type: "int" | "float" | "select" | "bool";
+  min?: number;
+  max?: number;
   step?: number;
+  options?: string[];
 }
 
 const FIELDS: FieldSpec[] = [
   {
     key: "inbox_batch_size",
     label: "Inbox batch size",
-    description:
-      "Events processed per pass. Higher = faster drain under load; keep <= 20 unless you have WAL enabled and sufficient RAM.",
+    description: "Events processed per pass.",
     group: "Inbox worker",
     type: "int",
     min: 1,
     max: 100,
-    step: 1,
   },
   {
     key: "inbox_worker_idle_sleep_seconds",
     label: "Inbox idle sleep (s)",
-    description:
-      "Sleep between empty inbox passes. Lower = more responsive but uses more CPU.",
+    description: "Sleep between empty inbox passes.",
     group: "Inbox worker",
     type: "float",
     min: 0.1,
@@ -75,13 +64,11 @@ const FIELDS: FieldSpec[] = [
     type: "int",
     min: 1,
     max: 600,
-    step: 1,
   },
   {
     key: "run_lease_duration_seconds",
     label: "Run lease duration (s)",
-    description:
-      "How long a worker holds a run before it can be reclaimed. Must be longer than the slowest LLM call. Default 300s.",
+    description: "How long a worker holds a run before reclaim.",
     group: "Run worker",
     type: "int",
     min: 30,
@@ -91,7 +78,7 @@ const FIELDS: FieldSpec[] = [
   {
     key: "run_recover_interval_seconds",
     label: "Run recover interval (s)",
-    description: "How often the worker scans for expired leases.",
+    description: "How often to scan for expired leases.",
     group: "Run worker",
     type: "int",
     min: 5,
@@ -111,8 +98,7 @@ const FIELDS: FieldSpec[] = [
   {
     key: "outbox_lease_duration_seconds",
     label: "Outbox lease duration (s)",
-    description:
-      "How long an outbox delivery holds the row. Should exceed the slowest HTTP call to any channel.",
+    description: "How long a delivery holds the row.",
     group: "Outbox worker",
     type: "int",
     min: 30,
@@ -122,13 +108,49 @@ const FIELDS: FieldSpec[] = [
   {
     key: "connector_poll_interval_seconds",
     label: "Connector poll interval (s)",
-    description:
-      "How often active connections are polled for new messages.",
+    description: "How often active connections are polled.",
     group: "Connector poller",
     type: "float",
     min: 1.0,
     max: 60.0,
     step: 1.0,
+  },
+  {
+    key: "case_human_sla_hours",
+    label: "Human SLA (hours)",
+    description:
+      "How long a human operator keeps sole control of a case before the bot resumes automatically. Lower = faster handback.",
+    group: "Support cases",
+    type: "int",
+    min: 1,
+    max: 168,
+  },
+  {
+    key: "case_default_status",
+    label: "New case default status",
+    description:
+      "Status a NEW case starts in. 'open' needs operator review; 'waiting_customer' assumes the bot already replied.",
+    group: "Support cases",
+    type: "select",
+    options: ["open", "waiting_customer"],
+  },
+  {
+    key: "case_auto_archive_enabled",
+    label: "Auto-archive idle cases",
+    description:
+      "When enabled, stale cases are moved out of the active view after the hours below.",
+    group: "Support cases",
+    type: "bool",
+  },
+  {
+    key: "case_auto_archive_after_hours",
+    label: "Archive after (hours)",
+    description:
+      "Age after which an idle case becomes eligible for archiving. Only used when auto-archive is enabled.",
+    group: "Support cases",
+    type: "int",
+    min: 1,
+    max: 720,
   },
 ];
 
@@ -155,9 +177,7 @@ export default function AutomationSettingsPage() {
       const res = await fetch(
         "/api/automation/v1/automation-settings"
       );
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
-      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = (await res.json()) as Settings;
       setData(json);
       setDraft(json);
@@ -225,7 +245,6 @@ export default function AutomationSettingsPage() {
       <div className="container mx-auto px-4 py-8 max-w-3xl space-y-3">
         <Skeleton className="h-6 w-48" />
         <Skeleton className="h-32 w-full" />
-        <Skeleton className="h-48 w-full" />
       </div>
     );
   }
@@ -244,8 +263,7 @@ export default function AutomationSettingsPage() {
             onClick={load}
             className="mt-2"
           >
-            <RefreshCw size={12} className="mr-1.5" />
-            Retry
+            <RefreshCw size={12} className="mr-1.5" /> Retry
           </Button>
         </div>
       </div>
@@ -264,9 +282,7 @@ export default function AutomationSettingsPage() {
           Automation Settings
         </h1>
         <p className="text-muted-foreground text-sm mt-1">
-          Tune the background workers for your deployment. Larger
-          installs should increase batch sizes and lease
-          durations; single-user installs can keep the defaults.
+          Tune the background workers for your deployment.
         </p>
       </div>
 
@@ -280,9 +296,9 @@ export default function AutomationSettingsPage() {
             Restart required
           </p>
           <p className="text-amber-700/80 dark:text-amber-400/80 mt-0.5">
-            Changing these values saves them to disk, but running
-            workers keep their construction-time values. Restart
-            the backend to apply.
+            Settings are saved to disk, but running workers keep
+            their construction-time values. Restart the backend
+            to apply.
           </p>
         </div>
       </div>
@@ -298,26 +314,63 @@ export default function AutomationSettingsPage() {
               <div key={f.key}>
                 <label className="block text-sm font-medium mb-1">
                   {f.label}
-                  <span className="text-xs text-muted-foreground ml-2">
-                    {f.min}–{f.max}
-                  </span>
+                  {f.min !== undefined && f.max !== undefined && (
+                    <span className="text-xs text-muted-foreground ml-2">
+                      {f.min}–{f.max}
+                    </span>
+                  )}
                 </label>
-                <input
-                  type="number"
-                  min={f.min}
-                  max={f.max}
-                  step={f.step ?? (f.type === "int" ? 1 : 0.1)}
-                  value={draft[f.key]}
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    const num =
-                      f.type === "int"
-                        ? parseInt(v || "0", 10)
-                        : parseFloat(v || "0");
-                    setDraft({ ...draft, [f.key]: num });
-                  }}
-                  className="w-full px-3 py-1.5 text-sm border border-border rounded-md bg-background"
-                />
+                {f.type === "select" && f.options ? (
+                  <select
+                    value={draft[f.key] as string}
+                    onChange={(e) =>
+                      setDraft({ ...draft, [f.key]: e.target.value })
+                    }
+                    className="w-full px-3 py-1.5 text-sm border border-border rounded-md bg-background"
+                  >
+                    {f.options.map((opt) => (
+                      <option key={opt} value={opt}>
+                        {opt}
+                      </option>
+                    ))}
+                  </select>
+                ) : f.type === "bool" ? (
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={draft[f.key] as boolean}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          [f.key]: e.target.checked,
+                        })
+                      }
+                      className="h-4 w-4"
+                    />
+                    <span className="text-sm">
+                      {draft[f.key] ? "Enabled" : "Disabled"}
+                    </span>
+                  </label>
+                ) : (
+                  <input
+                    type="number"
+                    min={f.min}
+                    max={f.max}
+                    step={
+                      f.step ?? (f.type === "int" ? 1 : 0.1)
+                    }
+                    value={draft[f.key] as number}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      const num =
+                        f.type === "int"
+                          ? parseInt(v || "0", 10)
+                          : parseFloat(v || "0");
+                      setDraft({ ...draft, [f.key]: num });
+                    }}
+                    className="w-full px-3 py-1.5 text-sm border border-border rounded-md bg-background"
+                  />
+                )}
                 <p className="text-xs text-muted-foreground mt-1">
                   {f.description}
                 </p>
@@ -340,8 +393,7 @@ export default function AutomationSettingsPage() {
           Reset
         </Button>
         <Button variant="ghost" onClick={load} disabled={saving}>
-          <RefreshCw size={14} className="mr-1.5" />
-          Reload
+          <RefreshCw size={14} className="mr-1.5" /> Reload
         </Button>
         {dirty && (
           <Badge variant="neutral" className="border-amber-500 text-amber-700">

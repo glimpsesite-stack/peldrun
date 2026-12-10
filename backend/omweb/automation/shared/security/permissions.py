@@ -86,6 +86,16 @@ class ActionKind(StrEnum):
     LINK_CASE_TO_TASK = "task.link_case"
 
     # Case operations
+    CREATE_CASE = "case.create"
+    """Autorizes the ``case.create`` workflow node.
+
+    Case creation inserts a visible support record, so it is
+    subject to per-automation authorization (Phase 4 follow-up:
+    the ``case.create`` executor will consult PolicyBroker once
+    the pattern is wired; today the workflow author's explicit
+    node wiring is the authorization).
+    """
+
     REPLY_TO_CASE = "case.reply"
     ESCALATE_CASE = "case.escalate"
     CHANGE_CASE_STATUS = "case.change_status"
@@ -269,6 +279,8 @@ _TOOL_TO_ACTION_KIND: dict[str, "ActionKind"] = {
     "email_send": ActionKind.SEND_EMAIL,
     "http_request": ActionKind.SEND_WEBHOOK,
     "tasks_create": ActionKind.CREATE_TASK,
+    "case_create": ActionKind.CREATE_CASE,
+    "case_create": ActionKind.CREATE_CASE,
 }
 
 
@@ -282,6 +294,16 @@ def tool_id_to_action_kind(tool_id: str) -> "ActionKind | None":
     if not isinstance(tool_id, str):
         return None
     return _TOOL_TO_ACTION_KIND.get(tool_id.strip())
+
+
+def tool_requires_action_kind(tool_id: str) -> bool:
+    """True iff ``tool_id`` has a mapping in this module.
+
+    Used by the ``agent.run`` executor when auto-granting
+    ActionKinds from ``allowed_tools``: only mapped tools imply
+    a grant. SAFE tools (no mapping) never do.
+    """
+    return tool_id_to_action_kind(tool_id) is not None
 
 
 def check_agent_tool(
@@ -374,4 +396,5 @@ __all__ = [
     "parse_permissions",
     "require",
     "tool_id_to_action_kind",
+    "tool_requires_action_kind",
 ]

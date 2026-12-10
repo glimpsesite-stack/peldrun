@@ -44,11 +44,15 @@ export default function ProjectCasesPage() {
   const projectId = params.projectId as string;
 
   const [status, setStatus] = useState<StatusFilter>("all");
+  const [channel, setChannel] = useState<string>("");
+  const [search, setSearch] = useState<string>("");
 
-  const query: CaseListQuery = {
+  const query: any = {
     project_id: projectId,
     status,
     limit: 100,
+    ...(channel ? { channel } : {}),
+    ...(search.trim() ? { q: search.trim() } : {}),
   };
 
   const { data, isLoading, error, refetch } = useCases(query);
@@ -67,7 +71,7 @@ export default function ProjectCasesPage() {
         </p>
       </div>
 
-      <div className="flex items-center gap-2 mb-4">
+      <div className="flex items-center gap-2 mb-4 flex-wrap">
         <Filter size={12} className="text-muted-foreground" />
         <select
           value={status}
@@ -82,6 +86,23 @@ export default function ProjectCasesPage() {
           <option value="resolved">Resolved</option>
           <option value="closed">Closed</option>
         </select>
+        <select
+          value={channel}
+          onChange={(e) => setChannel(e.target.value)}
+          className="h-8 px-2 bg-background border border-border rounded-md text-sm"
+        >
+          <option value="">All channels</option>
+          <option value="telegram">Telegram</option>
+          <option value="email">Email</option>
+          <option value="max">MAX</option>
+        </select>
+        <input
+          type="text"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="Search contact name or ID…"
+          className="h-8 px-2 bg-background border border-border rounded-md text-sm flex-1 min-w-[180px]"
+        />
         <div className="ml-auto text-xs text-muted-foreground">
           {items.length} case{items.length === 1 ? "" : "s"}
         </div>
@@ -136,17 +157,32 @@ export default function ProjectCasesPage() {
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-2 mb-0.5 flex-wrap">
                   <span className="font-medium text-sm truncate">
-                    {c.subject ?? "(no subject)"}
+                    {(c as any).display_subject ?? c.subject ?? "(no subject)"}
                   </span>
                   <Badge variant={VARIANT[c.status] ?? "neutral"}>
                     {c.status}
                   </Badge>
                   <Badge variant="neutral">{c.priority}</Badge>
+                  {(c as any).connection_channel_kind && (
+                    <Badge variant="neutral">
+                      {(c as any).connection_channel_kind}
+                    </Badge>
+                  )}
                 </div>
                 <div className="text-xs text-muted-foreground space-x-3">
                   <span className="font-mono">
                     {truncateId(c.case_id, 8)}
                   </span>
+                  {(c as any).contact_display_name && (
+                    <span className="font-medium text-foreground">
+                      {(c as any).contact_display_name}
+                    </span>
+                  )}
+                  {(c as any).contact_identities?.length > 0 && (
+                    <span className="font-mono">
+                      {(c as any).contact_identities[0].value}
+                    </span>
+                  )}
                   <span>
                     updated {formatRelativeTime(c.updated_at)}
                   </span>

@@ -168,12 +168,24 @@ async def escalate_case(
     # cases). Batch 9E will lift the literal to a settings
     # field.
     from datetime import datetime, timedelta
+    # Read the operator-configured SLA. A missing settings
+    # store (unit tests) falls back to 24h, matching the
+    # pre-settings default.
+    _sla_hours = 24
+    try:
+        from omweb.automation.application.settings.automation_settings import (
+            get_automation_settings_store as _get_store,
+        )
+        _settings = _get_store().load()
+        _sla_hours = int(_settings.case_human_sla_hours)
+    except Exception:
+        pass
 
     _now_dt = datetime.fromisoformat(
         now_iso.replace("Z", "+00:00")
     )
     _sla_iso = (
-        _now_dt + timedelta(hours=24)
+        _now_dt + timedelta(hours=_sla_hours)
     ).isoformat().replace("+00:00", "Z")
     transitioned = transitioned.with_handling_mode(
         "human",

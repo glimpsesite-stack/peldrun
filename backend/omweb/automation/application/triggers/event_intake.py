@@ -449,6 +449,53 @@ async def dispatch_inbound_event(
                             inbound=_proxy,
                             now_iso=now_iso,
                         )
+                        # Apply the operator-configured default
+                        # status to brand-NEW cases only. Reused
+                        # cases keep their current status -- a
+                        # case that was already "waiting_customer"
+                        # must not be flipped to "open" just
+                        # because a second message arrived.
+                        if support_result.is_new_case:
+                            try:
+                                from omweb.automation.application.settings.automation_settings import (
+                                    get_automation_settings_store as _get_store,
+                                )
+                                from omweb.automation.domain.automation.status import (
+                                    CaseStatus as _CS,
+                                )
+
+                                _settings = _get_store().load()
+                                _desired = _settings.case_default_status
+                                if _desired == "waiting_customer":
+                                    from omweb.automation.domain.support.lifecycle import (
+                                        can_transition as _can_trans,
+                                    )
+                                    if _can_trans(
+                                        support_result.case.status,
+                                        _CS.WAITING_CUSTOMER,
+                                    ):
+                                        _updated = (
+                                            support_result.case.with_status(
+                                                _CS.WAITING_CUSTOMER,
+                                                now_iso=now_iso,
+                                            )
+                                        )
+                                        from omweb.automation.adapters.persistence.repositories.support_repo import (
+                                            SqlSupportRepository as _SR,
+                                        )
+                                        await _SR(session).update_case(
+                                            _updated
+                                        )
+                            except Exception as _status_err:
+                                logger.warning(
+                                    "event_intake.default_status_apply_failed",
+                                    extra={
+                                        "event_id": event.id,
+                                        "scope_id": scope_id,
+                                        "error": str(_status_err),
+                                    },
+                                )
+
                         support_by_project[scope_id] = (
                             support_result.contact.id,
                             support_result.case.id,
@@ -496,6 +543,13 @@ async def dispatch_inbound_event(
                 contact_id, case_id = support_by_project[_sub_scope]
                 run_payload["contact_id"] = contact_id
                 run_payload["case_id"] = case_id
+                # The ``case.create`` node needs the connection id
+                # to build a valid ``cases.connection_id`` FK. It
+                # lives on the inbox event, not on the payload, so
+                # we surface it here. Harmless for every other
+                # node -- the substitution context simply has one
+                # more key available as ``{{trigger.connection_id}}``.
+                run_payload["connection_id"] = event.connection_id
                 _case_id_for_gate = case_id
 
             # --- Human-handling gate (Batch 9D) ---

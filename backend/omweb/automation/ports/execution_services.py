@@ -159,6 +159,19 @@ class ExecutionServices:
     ``require_tool_registry()`` with a clear message. The field is
     scope-independent: both global and project automations see it.
     """
+    session_factory: Any | None = None
+    """Automation DB ``async_sessionmaker`` (Phase 4d).
+
+    Needed by nodes that must persist rows outside the current
+    step's transaction (e.g. ``case.create`` opens its own
+    short-lived session so a later step failure does not roll
+    back the case -- the case must survive even if the workflow
+    errors after creation).
+
+    Typed as ``Any`` to avoid importing SQLAlchemy into this
+    pure ports module. When ``None``, nodes that need it fail
+    at their own point of use with a clear message.
+    """
     agent_runner: AgentRunPort | None = None
     """Headless PELDRUN agent runtime (Phase 3).
 
@@ -361,6 +374,27 @@ class ExecutionServices:
                 },
             )
         return self.agent_runner
+
+    def require_session_factory(self) -> Any:
+        """Return the session factory, or raise a clear error.
+
+        Used by tools that need to persist rows outside the
+        current step transaction (e.g. ``case_create``).
+        """
+        if self.session_factory is None:
+            from omweb.automation.shared.errors import ExecutionError
+
+            raise ExecutionError(
+                "This node requires a session_factory, but none "
+                "is available in the execution context. Ensure "
+                "the composition root wired "
+                "ExecutionServices.session_factory.",
+                extra={
+                    "reason": "missing_service",
+                    "service": "session_factory",
+                },
+            )
+        return self.session_factory
 
     def require_tool_registry(self) -> Any:
         """Return the tool registry, or raise a clear error.

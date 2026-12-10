@@ -44,6 +44,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field
 
 from omweb.automation.adapters.persistence.repositories.support_repo import (
+    CaseWithContact,
     SqlSupportRepository,
 )
 from omweb.automation.api.v1.deps import get_db_config
@@ -124,6 +125,24 @@ class CaseResponse(BaseModel):
     #: machine). Lets the UI render only legal buttons instead of
     #: discovering the 400 by trying.
     allowed_transitions: list[str] = Field(default_factory=list)
+    #: Enriched metadata for the operator UI.
+    contact_display_name: str | None = None
+    contact_identities: list[dict[str, Any]] = Field(
+        default_factory=list
+    )
+    connection_channel_kind: str | None = None
+    connection_name: str | None = None
+    #: Pre-computed human-readable label. Priority:
+    #:   subject > contact display name > first identity value
+    #:   > "(no subject)".
+    display_subject: str = "(no subject)"
+    #: Who is currently handling the conversation.
+    #: ``"bot"`` (default) or ``"human"``.
+    handling_mode: str = "bot"
+    #: When ``handling_mode="human"``, the ISO 8601 UTC
+    #: instant at which the bot resumes automatically. NULL
+    #: means no SLA (human keeps the case indefinitely).
+    sla_expires_at: str | None = None
 
 
 class CaseListResponse(BaseModel):
@@ -281,10 +300,42 @@ def _http_from_error(exc: Exception) -> HTTPException:
     )
 
 
-def _to_case_response(case: Case) -> CaseResponse:
+def _to_case_response(
+    case: Case,
+    enriched: CaseWithContact | None = None,
+) -> CaseResponse:
     allowed = ALLOWED_CASE_TRANSITIONS.get(
         case.status, frozenset()
     )
+    contact_display_name = (
+        enriched.contact_display_name if enriched else None
+    )
+    contact_identities = (
+        list(enriched.contact_identities) if enriched else []
+    )
+    connection_channel_kind = (
+        enriched.connection_channel_kind if enriched else None
+    )
+    connection_name = (
+        enriched.connection_name if enriched else None
+    )
+
+    # Fallback chain for the subject line. The UI never shows
+    # "(no subject)" as long as we can identify the sender.
+    display_subject = (
+        (case.subject or "").strip()
+        or (contact_display_name or "").strip()
+        or next(
+            (
+                str(i.get("value", "")).strip()
+                for i in contact_identities
+                if str(i.get("value", "")).strip()
+            ),
+            "",
+        )
+        or "(no subject)"
+    )
+
     return CaseResponse(
         case_id=case.id,
         project_id=case.project_id,
@@ -302,6 +353,13 @@ def _to_case_response(case: Case) -> CaseResponse:
         created_at=case.created_at,
         updated_at=case.updated_at,
         allowed_transitions=sorted(s.value for s in allowed),
+        contact_display_name=contact_display_name,
+        contact_identities=contact_identities,
+        connection_channel_kind=connection_channel_kind,
+        connection_name=connection_name,
+        display_subject=display_subject,
+        handling_mode=case.handling_mode,
+        sla_expires_at=case.sla_expires_at,
     )
 
 
@@ -370,28 +428,46 @@ async def list_cases_endpoint(
     ] = "all",
     contact_id: Annotated[str | None, Query()] = None,
     connection_id: Annotated[str | None, Query()] = None,
+    channel: Annotated[
+        Literal["telegram", "email", "max", "fake"] | None,
+        Query(),
+    ] = None,
+    q: Annotated[str | None, Query(max_length=200)] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> CaseListResponse:
-    """Return cases, most recently active first."""
+    """Return cases, most recently active first.
+
+    Filters:
+
+      * ``status``         -- lifecycle status (or ``all``)
+      * ``channel``        -- ``telegram`` / ``email`` / ``max``
+      * ``q``              -- free-text search by contact name
+                              OR identity value (phone, chat id)
+    """
     usecase_status = (
         None if status_filter == "all" else status_filter
     )
     async with db.session_factory() as sess:
         try:
             repo = SqlSupportRepository(sess)
-            items = await repo.list_cases(
+            enriched = await repo.list_cases_enriched(
                 project_id=project_id,
                 status=usecase_status,
                 contact_id=contact_id,
                 connection_id=connection_id,
+                channel=channel,
+                contact_query=q,
                 limit=limit,
             )
         except Exception as exc:
             raise _http_from_error(exc) from exc
 
     return CaseListResponse(
-        items=[_to_case_response(c) for c in items],
-        count=len(items),
+        items=[
+            _to_case_response(item.case, enriched=item)
+            for item in enriched
+        ],
+        count=len(enriched),
     )
 
 
@@ -427,10 +503,25 @@ async def get_case_endpoint(
     case_id: str,
     db: DatabaseConfig = Depends(get_db_config),
 ) -> CaseDetailResponse:
-    """Fetch one case and its full message list (oldest first)."""
-    case, messages = await _load_case_or_404(db, case_id)
+    """Fetch one case, its metadata, and its full message list."""
+    async with db.session_factory() as sess:
+        repo = SqlSupportRepository(sess)
+        enriched = await repo.get_case_enriched(case_id)
+        if enriched is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={
+                    "error": "not_found",
+                    "message": f"Case {case_id!r} not found.",
+                },
+            )
+        messages = await repo.list_messages_for_case(
+            enriched.case.id
+        )
     return CaseDetailResponse(
-        case=_to_case_response(case),
+        case=_to_case_response(
+            enriched.case, enriched=enriched
+        ),
         messages=[_to_message_response(m) for m in messages],
     )
 
@@ -854,6 +945,106 @@ async def create_case_task_endpoint(
         status=task.status,
         title=task.title,
     )
+
+
+# ---------------------------------------------------------------------------
+# Handback (return to AI)
+# ---------------------------------------------------------------------------
+
+
+class HandbackRequest(BaseModel):
+    """Body for ``POST /{case_id}/handback``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    actor: str = Field(..., min_length=1, max_length=200)
+    reason: str | None = Field(default=None, max_length=2000)
+
+
+@router.post(
+    "/{case_id}/handback",
+    response_model=CaseResponse,
+    summary="Hand the case back to the AI",
+)
+async def handback_endpoint(
+    case_id: str,
+    payload: HandbackRequest,
+    db: DatabaseConfig = Depends(get_db_config),
+) -> CaseResponse:
+    """Return the case to bot-controlled mode.
+
+    Switches ``handling_mode`` from ``"human"`` back to
+    ``"bot"`` and clears ``sla_expires_at``. The next inbound
+    message from the customer will be answered by the
+    automation instead of being held for the operator.
+
+    Idempotent: when the case is already ``"bot"``, this
+    returns 200 OK with the unchanged case (no extra timeline
+    entry), so the UI can call this without probing first.
+
+    Records a ``SYSTEM_EVENT`` entry on the timeline so the
+    audit trail shows who handed the case back and why.
+    """
+    now_iso = to_iso(SystemClock().now())
+
+    async with db.session_factory() as sess:
+        try:
+            repo = SqlSupportRepository(sess)
+            case = await repo.get_case(case_id)
+            if case is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail={
+                        "error": "not_found",
+                        "message": f"Case {case_id!r} not found.",
+                    },
+                )
+
+            if case.handling_mode != "bot":
+                updated = case.with_handling_mode(
+                    "bot", now_iso=now_iso
+                )
+                await repo.update_case(updated)
+                await repo.add_message(
+                    CaseMessage(
+                        id=new_id(),
+                        case_id=updated.id,
+                        direction=MessageDirection.SYSTEM_EVENT,
+                        channel="system",
+                        sender=payload.actor.strip(),
+                        content_text=(
+                            "Case handed back to AI"
+                            + (
+                                f": {payload.reason.strip()}"
+                                if payload.reason
+                                and payload.reason.strip()
+                                else ""
+                            )
+                        ),
+                        created_at=now_iso,
+                        updated_at=now_iso,
+                    )
+                )
+            await sess.commit()
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise _http_from_error(exc) from exc
+
+    # Enriched fetch so the response carries the
+    # contact/connection metadata the UI expects.
+    async with db.session_factory() as sess:
+        repo = SqlSupportRepository(sess)
+        enriched = await repo.get_case_enriched(case_id)
+    if enriched is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "error": "not_found",
+                "message": f"Case {case_id!r} not found.",
+            },
+        )
+    return _to_case_response(enriched.case, enriched=enriched)
 
 
 __all__ = ["router"]

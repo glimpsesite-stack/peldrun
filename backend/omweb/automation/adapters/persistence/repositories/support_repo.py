@@ -61,12 +61,37 @@ import logging
 
 from sqlalchemy import select, update
 
+from dataclasses import dataclass
+from typing import Any
+
+from omweb.automation.adapters.persistence.models.connector import (
+    ConnectionModel,
+)
 from omweb.automation.adapters.persistence.models.support import (
     CaseMessageModel,
     CaseModel,
     ContactIdentityModel,
     ContactModel,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class CaseWithContact:
+    """A Case row plus its contact and connection metadata.
+
+    The plain ``list_cases`` returns ``Case`` entities only; the
+    operator UI needs the contact display name, its identities,
+    and the channel kind of the originating connection so it can
+    show "Ahmed via telegram" instead of "(no subject)". This
+    dataclass carries those extras without changing ``Case``
+    itself (which stays a pure domain entity).
+    """
+
+    case: Case
+    contact_display_name: str | None
+    contact_identities: tuple[dict[str, Any], ...]
+    connection_channel_kind: str | None
+    connection_name: str | None
 from omweb.automation.domain.automation.status import (
     CaseStatus,
     MessageDirection,
@@ -236,6 +261,7 @@ class SqlSupportRepository:
                 case.handling_mode_updated_at
             ),
             sla_expires_at=case.sla_expires_at,
+            archived_at=case.archived_at,
             metadata_json=json.dumps(
                 case.metadata or {},
                 ensure_ascii=False,
@@ -362,6 +388,7 @@ class SqlSupportRepository:
                     case.handling_mode_updated_at
                 ),
                 sla_expires_at=case.sla_expires_at,
+                archived_at=case.archived_at,
                 metadata_json=json.dumps(
                     case.metadata or {},
                     ensure_ascii=False,
@@ -502,6 +529,296 @@ class SqlSupportRepository:
     # Listing (Phase 13 -- operator API)
     # ------------------------------------------------------------------
 
+    async def list_stale_case_ids(
+        self,
+        *,
+        cutoff_iso: str,
+        limit: int = 500,
+    ) -> list[str]:
+        """Return IDs of cases eligible for auto-archive.
+
+        Filters:
+          * ``archived_at IS NULL`` -- not already archived
+          * ``status IN ('open', 'waiting_customer')`` -- active
+          * ``handling_mode = 'bot'`` -- a human-controlled case
+            is NEVER archived out from under the operator
+          * ``updated_at < cutoff_iso`` -- genuinely idle
+          * NOT in a pending/sending outbox delivery -- archiving
+            a case with an in-flight send would hide the case
+            while the outbox still shows "sending"
+
+        Uses a raw UPDATE inside ``mark_cases_archived`` below to
+        avoid re-fetching each Case entity (the batch is small but
+        the round-trips add up at scale).
+        """
+        from omweb.automation.adapters.persistence.models.outbox import (
+            OutboxModel,
+        )
+        from sqlalchemy import select as _select
+
+        pending_subq = (
+            _select(OutboxModel.case_id)
+            .where(
+                OutboxModel.status.in_(("pending", "sending")),
+                OutboxModel.case_id.isnot(None),
+            )
+        )
+        stmt = (
+            _select(CaseModel.id)
+            .where(
+                CaseModel.archived_at.is_(None),
+                CaseModel.status.in_(
+                    ("open", "waiting_customer")
+                ),
+                CaseModel.handling_mode == "bot",
+                CaseModel.updated_at < cutoff_iso,
+                CaseModel.id.notin_(pending_subq),
+            )
+            .limit(limit)
+        )
+        return list(
+            (await self._session.execute(stmt)).scalars().all()
+        )
+
+    async def mark_cases_archived(
+        self,
+        *,
+        case_ids: list[str],
+        now_iso: str,
+    ) -> int:
+        """Set ``archived_at`` on the given case IDs (batch UPDATE).
+
+        Returns the number of rows actually updated. Callers
+        commit the surrounding transaction.
+        """
+        if not case_ids:
+            return 0
+        from sqlalchemy import update as _update
+
+        stmt = (
+            _update(CaseModel)
+            .where(CaseModel.id.in_(case_ids))
+            .values(archived_at=now_iso, updated_at=now_iso)
+        )
+        result = await self._session.execute(stmt)
+        await self._session.flush()
+        return int(result.rowcount or 0)
+
+    async def list_cases_enriched(
+        self,
+        *,
+        project_id: str | None = None,
+        status: str | None = None,
+        contact_id: str | None = None,
+        connection_id: str | None = None,
+        channel: str | None = None,
+        contact_query: str | None = None,
+        limit: int = 50,
+        include_archived: bool = False,
+    ) -> list[CaseWithContact]:
+        """Return cases with their contact + connection metadata.
+
+        Joins ``contacts`` and ``connections`` in ONE query so the
+        operator UI can render "sender via channel" without an
+        N+1 fetch. Identities are still loaded per contact (a
+        contact rarely has more than 2) — the join covers the
+        common single-identity case in a single query.
+        """
+        if limit < 1:
+            raise ValidationError(
+                "limit must be >= 1.", extra={"limit": limit}
+            )
+        if status is not None and status not in {
+            s.value for s in CaseStatus
+        }:
+            raise ValidationError(
+                f"Unknown case status {status!r}.",
+                extra={"status": status},
+            )
+
+        # Correlated scalar subquery: the channel of the FIRST
+        # inbound message in the case. This is the most reliable
+        # source for the channel kind -- ``connections`` does not
+        # carry it, and looking it up via ``connector_packages``
+        # assumes the package row exists (which is not true for
+        # fake/test connections).
+        first_channel_subq = (
+            select(CaseMessageModel.channel)
+            .where(CaseMessageModel.case_id == CaseModel.id)
+            .where(CaseMessageModel.direction == "inbound")
+            .order_by(CaseMessageModel.created_at.asc())
+            .limit(1)
+            .scalar_subquery()
+            .label("first_channel")
+        )
+
+        stmt = (
+            select(
+                CaseModel,
+                ContactModel,
+                ConnectionModel,
+                first_channel_subq,
+            )
+            .outerjoin(
+                ContactModel,
+                ContactModel.id == CaseModel.contact_id,
+            )
+            .outerjoin(
+                ConnectionModel,
+                ConnectionModel.id == CaseModel.connection_id,
+            )
+        )
+        if not include_archived:
+            stmt = stmt.where(CaseModel.archived_at.is_(None))
+        if project_id is not None:
+            stmt = stmt.where(CaseModel.project_id == project_id)
+        if status is not None:
+            stmt = stmt.where(CaseModel.status == status)
+        if contact_id is not None:
+            stmt = stmt.where(CaseModel.contact_id == contact_id)
+        if connection_id is not None:
+            stmt = stmt.where(CaseModel.connection_id == connection_id)
+        if channel:
+            stmt = stmt.where(first_channel_subq == channel)
+        if contact_query:
+            pattern = f"%{contact_query.strip()}%"
+            matching_ids = (
+                select(ContactModel.id)
+                .where(ContactModel.display_name.ilike(pattern))
+                .union(
+                    select(ContactIdentityModel.contact_id)
+                    .where(ContactIdentityModel.value.ilike(pattern))
+                )
+            )
+            stmt = stmt.where(CaseModel.contact_id.in_(matching_ids))
+
+        stmt = (
+            stmt.order_by(
+                CaseModel.updated_at.desc(),
+                CaseModel.id.desc(),
+            )
+            .limit(limit)
+            .execution_options(populate_existing=True)
+        )
+
+        rows = (await self._session.execute(stmt)).all()
+
+        results: list[CaseWithContact] = []
+        for case_row, contact_row, conn_row, first_channel in rows:
+            identities: tuple[dict[str, Any], ...] = ()
+            if contact_row is not None:
+                identity_rows = await self._load_identities(
+                    contact_row.id
+                )
+                identities = tuple(
+                    {
+                        "kind": i.kind,
+                        "value": i.value,
+                        "verified": i.verified,
+                        "disabled": i.disabled,
+                    }
+                    for i in identity_rows
+                )
+
+            derived_channel = (
+                str(first_channel).strip()
+                if first_channel
+                else None
+            )
+
+            results.append(
+                CaseWithContact(
+                    case=self._to_case(case_row),
+                    contact_display_name=(
+                        contact_row.display_name
+                        if contact_row is not None
+                        else None
+                    ),
+                    contact_identities=identities,
+                    connection_channel_kind=derived_channel,
+                    connection_name=(
+                        getattr(conn_row, "name", None)
+                        if conn_row is not None
+                        else None
+                    ),
+                )
+            )
+        return results
+
+    async def get_case_enriched(
+        self, case_id: str
+    ) -> CaseWithContact | None:
+        """Single-case variant of ``list_cases_enriched``."""
+        if not case_id:
+            raise ValueError("case_id must be non-empty.")
+
+        first_channel_subq = (
+            select(CaseMessageModel.channel)
+            .where(CaseMessageModel.case_id == CaseModel.id)
+            .where(CaseMessageModel.direction == "inbound")
+            .order_by(CaseMessageModel.created_at.asc())
+            .limit(1)
+            .scalar_subquery()
+            .label("first_channel")
+        )
+
+        stmt = (
+            select(
+                CaseModel,
+                ContactModel,
+                ConnectionModel,
+                first_channel_subq,
+            )
+            .outerjoin(
+                ContactModel,
+                ContactModel.id == CaseModel.contact_id,
+            )
+            .outerjoin(
+                ConnectionModel,
+                ConnectionModel.id == CaseModel.connection_id,
+            )
+            .where(CaseModel.id == case_id)
+            .execution_options(populate_existing=True)
+        )
+        row = (await self._session.execute(stmt)).first()
+        if row is None:
+            return None
+        case_row, contact_row, conn_row, first_channel = row
+        identities: tuple[dict[str, Any], ...] = ()
+        if contact_row is not None:
+            identity_rows = await self._load_identities(
+                contact_row.id
+            )
+            identities = tuple(
+                {
+                    "kind": i.kind,
+                    "value": i.value,
+                    "verified": i.verified,
+                    "disabled": i.disabled,
+                }
+                for i in identity_rows
+            )
+        derived_channel = (
+            str(first_channel).strip()
+            if first_channel
+            else None
+        )
+        return CaseWithContact(
+            case=self._to_case(case_row),
+            contact_display_name=(
+                contact_row.display_name
+                if contact_row is not None
+                else None
+            ),
+            contact_identities=identities,
+            connection_channel_kind=derived_channel,
+            connection_name=(
+                getattr(conn_row, "name", None)
+                if conn_row is not None
+                else None
+            ),
+        )
+
     async def list_cases(
         self,
         *,
@@ -510,6 +827,7 @@ class SqlSupportRepository:
         contact_id: str | None = None,
         connection_id: str | None = None,
         limit: int = 50,
+        include_archived: bool = False,
     ) -> list[Case]:
         """Return cases newest-first, optionally filtered.
 
@@ -534,6 +852,8 @@ class SqlSupportRepository:
             )
 
         stmt = select(CaseModel)
+        if not include_archived:
+            stmt = stmt.where(CaseModel.archived_at.is_(None))
         if project_id is not None:
             stmt = stmt.where(CaseModel.project_id == project_id)
         if status is not None:
@@ -708,6 +1028,7 @@ class SqlSupportRepository:
                 row.handling_mode_updated_at
             ),
             sla_expires_at=row.sla_expires_at,
+            archived_at=row.archived_at,
             metadata=metadata,
             created_at=row.created_at,
             updated_at=row.updated_at,

@@ -23,7 +23,9 @@ from omweb.automation.ports.node_executor import (
     NodeResult,
 )
 from omweb.automation.shared.errors import ExecutionError
-
+from omweb.automation.application.context.case_context_builder import (
+    build_case_context,
+)
 
 def _coerce_model_selection(
     raw: Any, *, data_context: dict[str, Any] | None = None
@@ -396,6 +398,17 @@ class AgentRunExecutor:
         else:
             _effective_permissions = _base_permissions
 
+        # Build the CaseContext for the ``case_create`` tool. The
+        # tool is attached only when every required field is
+        # available -- otherwise it is omitted entirely, and the
+        # agent has no way to attempt case creation. See
+        # ``case_context_builder.build_case_context`` for the
+        # extraction rules and fallbacks.
+        _case_context = build_case_context(
+            data_context=ctx,
+            services=context.services,
+        )
+
         request = AgentRunRequest(
             run_id=context.run_id,
             prompt=prompt,
@@ -415,6 +428,7 @@ class AgentRunExecutor:
             timeout_seconds=timeout_seconds,
             project_rules=project_rules,
             permissions=_effective_permissions,
+            case_context=_case_context,
         )
 
         # 8. Execute.

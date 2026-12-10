@@ -357,6 +357,8 @@ UNTRUSTED_OUTPUT_TOOL_IDS: Final[frozenset[str]] = frozenset(
         "http_put",
         "http_delete",
         "http_patch",
+        "case_create",
+
     }
 )
 

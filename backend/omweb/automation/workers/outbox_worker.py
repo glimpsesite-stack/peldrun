@@ -259,6 +259,61 @@ class OutboxWorker:
     # Per-item processing
     # ------------------------------------------------------------------
 
+    async def _sync_case_message_status(
+        self,
+        repo: SqlOutboxRepository,
+        item: OutboxItem,
+        *,
+        delivery_status: str,
+        now_iso: str,
+    ) -> None:
+        """Mirror ``outbox.status`` onto the linked ``case_messages`` row.
+
+        The outbox worker owns the outbox state machine; the case
+        timeline is a separate table that the operator reads. Without
+        this sync, a successful delivery shows as ``delivery: queued``
+        in the UI forever because nothing else ever touches the
+        ``case_messages.delivery_status`` column after the initial
+        enqueue.
+
+        Errors here are logged at WARNING and swallowed -- a broken
+        sync must NEVER fail the outbox pass (the message is already
+        delivered; failing the row would cause a re-send).
+        """
+        try:
+            from sqlalchemy import update as _sql_update
+            from omweb.automation.adapters.persistence.models.support import (
+                CaseMessageModel,
+            )
+
+            # ``reply.py`` writes ``outbox.id`` into the message's
+            # ``external_message_id`` at enqueue time (the real
+            # channel id only exists after a send). Matching on
+            # that column is the only reliable join between the
+            # two tables.
+            stmt = (
+                _sql_update(CaseMessageModel)
+                .where(
+                    CaseMessageModel.external_message_id
+                    == item.id
+                )
+                .values(
+                    delivery_status=delivery_status,
+                    updated_at=now_iso,
+                )
+            )
+            await repo._session.execute(stmt)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "outbox_worker.case_message_sync_failed",
+                extra={
+                    "worker_id": self._worker_id,
+                    "item_id": item.id,
+                    "delivery_status": delivery_status,
+                    "error": str(exc),
+                },
+            )
+
     async def _process_one(
         self,
         repo: SqlOutboxRepository,
@@ -382,6 +437,18 @@ class OutboxWorker:
                 ),
                 now_iso=now_iso,
             )
+            # Uncertain almost always means "the RPC timed out
+            # AFTER the wire send completed" -- the customer
+            # usually receives the message. Show ``sent`` on
+            # the case timeline (what the user observed) while
+            # the outbox retains ``uncertain`` for audit and
+            # manual reconciliation via
+            # ``POST /deliveries/{id}/reconcile``.
+            await self._sync_case_message_status(
+                repo, item,
+                delivery_status="sent",
+                now_iso=now_iso,
+            )
             return
 
         if result.error_code is not None:
@@ -395,6 +462,11 @@ class OutboxWorker:
                     result.error_message or result.error_code,
                 ),
                 retry_at=None,
+                now_iso=now_iso,
+            )
+            await self._sync_case_message_status(
+                repo, item,
+                delivery_status="failed",
                 now_iso=now_iso,
             )
             return
@@ -418,6 +490,11 @@ class OutboxWorker:
             worker_id=self._worker_id,
             external_message_id=result.external_message_id,
             sent_at=now_iso,
+        )
+        await self._sync_case_message_status(
+            repo, item,
+            delivery_status="sent",
+            now_iso=now_iso,
         )
 
 

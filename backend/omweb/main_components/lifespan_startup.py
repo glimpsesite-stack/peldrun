@@ -297,6 +297,9 @@ async def execute_startup(app: FastAPI):
         from omweb.automation.builtins.integrations.notebook import register_notebook_list_nodes, register_notebook_read_nodes
         from omweb.automation.builtins.integrations.memory_read import register_memory_read_nodes
         from omweb.automation.builtins.integrations.max import register_max_nodes
+        from omweb.automation.builtins.integrations.case_create import (
+            register_case_create_nodes,
+        )
 
         register_http_nodes(_node_catalog)
         register_telegram_nodes(_node_catalog)
@@ -314,6 +317,7 @@ async def execute_startup(app: FastAPI):
         register_notebook_read_nodes(_node_catalog)
         register_memory_read_nodes(_node_catalog)
         register_max_nodes(_node_catalog)
+        register_case_create_nodes(_node_catalog)
         set_runtime_catalog(_node_catalog)
         logger.info("Node catalog initialized: %d node definition(s) registered.", len(_node_catalog))
 
@@ -416,6 +420,7 @@ async def execute_startup(app: FastAPI):
                 project_context=project_context, memory_source=memory_source, knowledge_source=knowledge_source,
                 notebook_source=notebook_source, agent_runner=_agent_adapter, tool_registry=_tool_registry,
                 permission_set=_permission_set,
+                session_factory=_automation_db.session_factory,
             )
 
         from omweb.automation.adapters.secrets.credential_resolver_adapter import CredentialResolverAdapter
@@ -446,6 +451,12 @@ async def execute_startup(app: FastAPI):
         from omweb.automation.workers.recovery_worker import RecoveryWorker
         _recovery_worker = RecoveryWorker(db_config=_automation_db, worker_id="recovery-worker-main")
 
+        from omweb.automation.workers.case_archive_worker import CaseArchiveWorker
+        _case_archive_worker = CaseArchiveWorker(
+            db_config=_automation_db,
+            worker_id="case-archive-worker-main",
+        )
+
         from omweb.automation.workers.connector_poller import ConnectorPoller
         _connector_poller = ConnectorPoller(
             db_config=_automation_db, runtime=_connector_runtime, worker_id="connector-poller-main",
@@ -458,6 +469,7 @@ async def execute_startup(app: FastAPI):
             "connector_poller": _connector_poller.run, "inbox": _inbox_worker.run,
             "scheduler": _scheduler_worker.run, "knowledge": _knowledge_worker.run,
             "recovery": _recovery_worker.run, "run": _run_worker.run, "outbox": _outbox_worker.run,
+            "case_archive": _case_archive_worker.run,
         })
         await _worker_supervisor.start()
 
@@ -485,6 +497,7 @@ async def execute_startup(app: FastAPI):
         app.state.scheduler_worker = _scheduler_worker
         app.state.knowledge_worker = _knowledge_worker
         app.state.recovery_worker = _recovery_worker
+        app.state.case_archive_worker = _case_archive_worker
         app.state.automation_settings_store = _settings_store
         logger.info("Automation platform initialized: db=%s (outbox worker running)", _automation_paths.db_path)
     except Exception as exc:
