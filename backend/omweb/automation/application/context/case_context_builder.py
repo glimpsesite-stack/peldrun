@@ -110,6 +110,14 @@ def build_case_context(
         )
         return None
 
+    # ``case_id`` is written by ``dispatch_inbound_event`` onto
+    # the run's input_payload. When present, ``case_create``
+    # reuses it directly instead of re-querying -- this closes
+    # the race where the case row is not yet committed when the
+    # run_worker picks up the run, which previously caused the
+    # tool to create a duplicate case.
+    case_id = _string_or_none(trigger.get("case_id"))
+
     # --- connection_id (from trigger) -------------------------------
     #
     # ``dispatch_inbound_event`` embeds the event's connection id
@@ -160,6 +168,7 @@ def build_case_context(
         contact_id=contact_id,
         connection_id=connection_id,
         external_thread_key=external_thread_key,
+        case_id=case_id,
     )
 
 

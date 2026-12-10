@@ -64,7 +64,7 @@ export function Icon({
   name,
   size = 24,
   variant,
-  fallback = 'openai-chatgpt',
+  fallback = 'peldrun',
   className,
   alt,
   style,

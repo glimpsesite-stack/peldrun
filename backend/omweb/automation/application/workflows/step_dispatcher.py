@@ -417,14 +417,39 @@ class _ActionExecutor:
             return StepResult(output=output_base)
 
         idempotency_key = f"{step_run.run_id}:{step.id}"
+
+        # Resolve the support case this run belongs to (when any).
+        # ``dispatch_inbound_event`` writes ``case_id`` onto the
+        # trigger payload when the event matched a support
+        # subscription, so the action node can attach its
+        # outbound message to the same case timeline. Missing
+        # case_id is legitimate (an automation without support
+        # integration) -- enqueue_delivery accepts a run-only
+        # delivery in that case.
+        _case_id: str | None = None
+        if context:
+            _trigger = context.get("trigger")
+            if isinstance(_trigger, dict):
+                _raw_case_id = _trigger.get("case_id")
+                if (
+                    isinstance(_raw_case_id, str)
+                    and _raw_case_id.strip()
+                ):
+                    _case_id = _raw_case_id.strip()
+
         item = await enqueue_delivery(
             run_id=step_run.run_id,
+            case_id=_case_id,
             connection_id=connection_id,
             channel_kind=channel_kind,
             payload=payload,
             idempotency_key=idempotency_key,
             delivery_port=self._delivery_port,
             now_iso=now_iso,
+            # The mirror creates a CaseMessage(OUTBOUND) so the
+            # operator sees what the agent sent. When _case_id
+            # is None, no mirror is created (safe).
+            create_case_message=True,
         )
         return StepResult(
             output={

@@ -55,6 +55,7 @@ import {
 import { useProjectOptions } from "@/features/automation/lib/use-project-options";
 import { ConnectionForm } from "@/features/automation/components/ConnectionForm";
 import type { ConnectionListQuery } from "@/features/automation/api/client";
+import { getNodeIcon } from "@/features/automation/editor/registry/node-icons";
 
 type StatusFilter = ConnectionListQuery["status"];
 type Stage = "basics" | "config";
@@ -493,10 +494,16 @@ export default function ConnectionsPage() {
               (c as unknown as { is_running?: boolean })
                 .is_running === true;
             const isActive = c.status === "active";
+
+            // Find the package key to resolve the icon
+            const pkg = packages.find((p) => p.package_id === c.package_id);
+            const iconName = pkg ? pkg.package_key.split(".").pop() || "package" : "package";
+            const Icon = getNodeIcon(undefined, iconName);
+
             return (
               <div
                 key={c.connection_id}
-                className="border border-border rounded-lg bg-card hover:border-rb/40 transition-colors"
+                className="border border-card rounded-sm bg-card hover:border-rb/40 transition-colors shadow-sm"
               >
                 <Link
                   href={`/automations/connections/${c.connection_id}`}
@@ -505,6 +512,7 @@ export default function ConnectionsPage() {
                   <div className="flex items-center gap-3">
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center gap-2 mb-1 flex-wrap">
+                        <Icon size={16} className="text-muted-foreground shrink-0" />
                         <span className="font-semibold text-sm">
                           {c.name}
                         </span>

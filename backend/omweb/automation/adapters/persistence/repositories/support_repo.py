@@ -309,8 +309,13 @@ class SqlSupportRepository:
                 CaseModel.contact_id == contact_id,
                 CaseModel.project_id == project_id,
                 CaseModel.status.in_(_OPEN_CASE_STATUSES),
+                CaseModel.archived_at.is_(None),
             )
-            .order_by(CaseModel.created_at.desc())
+            .order_by(
+                CaseModel.updated_at.desc(),
+                CaseModel.created_at.desc(),
+                CaseModel.id.desc(),
+            )
             .limit(1)
             .execution_options(populate_existing=True)
         )
@@ -346,8 +351,13 @@ class SqlSupportRepository:
                 CaseModel.external_thread_key
                 == external_thread_key,
                 CaseModel.status.in_(_OPEN_CASE_STATUSES),
+                CaseModel.archived_at.is_(None),
             )
-            .order_by(CaseModel.created_at.desc())
+            .order_by(
+                CaseModel.updated_at.desc(),
+                CaseModel.created_at.desc(),
+                CaseModel.id.desc(),
+            )
             .limit(1)
             .execution_options(populate_existing=True)
         )

@@ -33,6 +33,7 @@ import {
   useConnectorPackages,
   useCreateConnection,
 } from "@/features/automation/api/hooks";
+import { getNodeIcon } from "@/features/automation/editor/registry/node-icons";
 
 export default function ProjectConnectionsPage() {
   const params = useParams();
@@ -215,15 +216,28 @@ export default function ProjectConnectionsPage() {
 
       {!isLoading && !error && connections.length > 0 && (
         <div className="space-y-2">
-          {connections.map((c) => (
-            <div
-              key={c.connection_id}
-              className="border border-border rounded-lg p-3 bg-card hover:border-rb/40 transition-colors"
-            >
-              <div className="flex items-center gap-3">
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-2 mb-1 flex-wrap">
-                    <span className="font-semibold text-sm">{c.name}</span>
+          {connections.map((c) => {
+            // Resolve the package icon dynamically
+            const pkg = packages.find((p) => p.package_id === c.package_id);
+            const iconName = pkg
+              ? pkg.package_key.split(".").pop() || "package"
+              : "package";
+            const Icon = getNodeIcon(undefined, iconName);
+
+            return (
+              <div
+                key={c.connection_id}
+                className="border border-border rounded-lg p-3 bg-card hover:border-rb/40 transition-colors"
+              >
+                <div className="flex items-center gap-3">
+                  {/* Dynamic Icon Container */}
+                  <div className="shrink-0 flex items-center justify-center w-9 h-9 rounded-lg bg-muted/50 border border-border">
+                    <Icon size={18} className="text-foreground" />
+                  </div>
+
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-2 mb-1 flex-wrap">
+                      <span className="font-semibold text-sm">{c.name}</span>
                     <Badge
                       variant={c.status === "active" ? "success" : "neutral"}
                     >
@@ -245,15 +259,16 @@ export default function ProjectConnectionsPage() {
                     id: {c.connection_id.slice(0, 12)}…
                   </div>
                 </div>
-                <Link
-                  href={`/automations/connections/${c.connection_id}`}
-                  className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
-                >
-                  Details <ChevronRight size={12} />
-                </Link>
+                  <Link
+                    href={`/automations/connections/${c.connection_id}`}
+                    className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+                  >
+                    Details <ChevronRight size={12} />
+                  </Link>
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>

@@ -170,7 +170,11 @@ export function ActionNode({ data, selected }: NodeProps) {
 
   const definition = typeId ? getNode(typeId) : null;
 
-  const Icon = getNodeIcon(typeId);
+  const Icon = getNodeIcon(
+    typeId,
+    definition?.icon_name,
+    definition?.brand_color,
+  );
   const label =
     definition?.name ?? LEGACY_LABELS[typeId] ?? (typeId || "Action");
   const subtitle = buildSubtitle(
@@ -240,6 +244,7 @@ export function ActionNode({ data, selected }: NodeProps) {
                     left: "-13px",
                     top: "50%",
                     transform: "translateY(-50%)",
+                    zIndex: 10,
                   }}
                   title={port.description || port.id}
                 />
@@ -275,6 +280,7 @@ export function ActionNode({ data, selected }: NodeProps) {
                     right: "-13px",
                     top: "50%",
                     transform: "translateY(-50%)",
+                    zIndex: 10,
                   }}
                   title={port.description || port.id}
                 />

@@ -294,3 +294,25 @@ span[aria-hidden="true"] > svg {
   font-size: 14px !important;
   line-height: 22px !important;
 }
+
+
+/* 1. Strip ALL default React Flow node wrapper styles (the white box and black border) */
+.react-flow__node {
+  background: transparent !important;
+  border: none !important;
+  padding: 0 !important;
+  box-shadow: none !important;
+  border-radius: 0 !important;
+}
+
+/* 2. Remove any selection outlines specifically */
+.react-flow__node.selected {
+  outline: none !important;
+  border: none !important;
+  box-shadow: none !important;
+}
+
+/* 3. Ensure handles are always clickable and positioned above the custom node */
+.react-flow__handle {
+  z-index: 10;
+}

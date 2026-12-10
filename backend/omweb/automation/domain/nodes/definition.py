@@ -197,6 +197,37 @@ class NodeDefinition:
     ``domain/workflow/graph_validation.py``) so that no run
     ever starts with an unresolvable dependency."""
 
+    icon_name: str | None = None
+    """Optional icon identifier consumed by the frontend NodeShell
+    and NodeLibrary renderers.
+
+    When ``None`` (default), the frontend falls back to its local
+    ``node-icons`` registry keyed by ``type_id`` (Lucide icons).
+    When set, the value is passed verbatim to the shared
+    ``<Icon name={icon_name} />`` component, which resolves it
+    against the icon manifest served from ``/icon/manifest.json``
+    (e.g. ``"telegram"``, ``"openai-chatgpt"``, ``"deepseek"``).
+
+    Domain layer stays UI-agnostic: this is a stable string token,
+    not a React reference. The frontend owns the actual rendering
+    and is free to ignore unknown names by falling back to the
+    default Lucide icon.
+    """
+    brand_color: str | None = None
+    """Optional brand color (hex, rgb, or any CSS color string)
+    applied to the node's icon in the frontend.
+
+    Only consulted when ``icon_name`` is set. The value is passed
+    through to the frontend ``<Icon>`` component's ``style.color``
+    so that monochrome SVG icons inherit the vendor's brand
+    identity. Example: ``"#229ED9"`` for Telegram,
+    ``"#10A37F"`` for OpenAI.
+
+    ``None`` means "let the icon render with its own default
+    colors" — multi-color brand assets (e.g. the ChatGPT logo)
+    should leave this unset so their native palette is preserved.
+    """
+
     # ------------------------------------------------------------------
     # Validation
     # ------------------------------------------------------------------

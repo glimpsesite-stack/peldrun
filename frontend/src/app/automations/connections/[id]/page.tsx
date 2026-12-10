@@ -54,6 +54,7 @@ import {
   formatDateTime,
   formatRelativeTime,
 } from "@/features/automation/lib/format";
+import { getNodeIcon } from "@/features/automation/editor/registry/node-icons";
 
 export default function ConnectionDetailPage() {
   const params = useParams();
@@ -65,6 +66,12 @@ export default function ConnectionDetailPage() {
     refetchInterval: 30_000,
   });
   const { data: pkg } = useConnectorPackage(conn?.package_id);
+
+  // Resolve icon from package_key (e.g. "telegram")
+  const iconName = pkg?.package_key
+    ? pkg.package_key.split(".").pop() || "package"
+    : undefined;
+  const Icon = getNodeIcon(undefined, iconName);
 
   const test = useTestConnection();
   const start = useStartConnection();
@@ -200,7 +207,7 @@ export default function ConnectionDetailPage() {
       <div className="flex items-start justify-between gap-3 mb-6 flex-wrap">
         <div>
           <h1 className="text-xl font-bold flex items-center gap-2">
-            <Plug className="text-primary" size={20} />
+            <Icon className="text-primary" size={20} />
             {conn.name}
             <Badge variant={conn.status === "active" ? "success" : "neutral"}>
               {conn.status}

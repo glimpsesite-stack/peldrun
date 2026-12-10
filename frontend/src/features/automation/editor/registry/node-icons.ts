@@ -1,17 +1,4 @@
-// frontend/src/features/automation/editor/registry/node-icons.ts
-
-/**
- * Mapping from `type_id` to a Lucide icon component.
- *
- * The map is consulted by `NodeShell` (rendering the node header) and
- * by `NodeLibrary` (rendering the sidebar entries). Unknown `type_id`s
- * fall back to `Cog` so that a newly published backend node still
- * renders — it just loses its custom icon until the map is updated.
- *
- * Icons are intentionally grouped by domain (Core / Communication /
- * Integration / AI / Advanced) so that adding a new integration is a
- * one-line edit in the relevant block, not a search through the file.
- */
+// frontend/src/features/automation/editor/registry/node-icons.tsx
 
 import {
   BookOpen,
@@ -34,6 +21,9 @@ import {
   Wrench,
   type LucideIcon,
 } from "lucide-react";
+import * as React from "react";
+
+import { Icon } from "@/components/Icon/Icon";
 
 const DEFAULT_ICON: LucideIcon = Cog;
 
@@ -60,21 +50,57 @@ export const nodeIcons: Record<string, LucideIcon> = {
   "agent.run": Bot,
 
   // ── Tools ─────────────────────────────────────────────────────────
-  // `web.search` is a tool *consumer* (calls the web_search tool),
-  // while the three `.provider` nodes emit id lists for `agent.run`.
-  // They share the "tools" category but distinct icons keep the
-  // sidebar scannable.
   "web.search": Search,
   "tools.provider": Wrench,
   "skills.provider": BookOpen,
   "mcp.provider": Server,
 };
 
+export interface NodeIconProps {
+  size?: number | string;
+  className?: string;
+  style?: React.CSSProperties;
+}
+
+export type NodeIconComponent = React.FC<NodeIconProps>;
+
 /**
- * Returns the icon for a `type_id`, or `Cog` when the type is not
- * registered yet. Never throws — unknown types must still render.
+ * Returns the icon for a `type_id`, or a custom brand icon when
+ * `iconName` is provided by the backend definition.
  */
-export function getNodeIcon(typeId: string | undefined): LucideIcon {
-  if (!typeId) return DEFAULT_ICON;
-  return nodeIcons[typeId] ?? DEFAULT_ICON;
+export function getNodeIcon(
+  typeId: string | undefined,
+  iconName?: string,
+  brandColor?: string,
+): NodeIconComponent {
+  // Create style object only if brandColor is provided
+  const colorStyle = brandColor ? { color: brandColor } : undefined;
+
+  // Custom brand icon path: delegate to the shared <Icon> component.
+  if (iconName) {
+    const CustomNodeIcon: NodeIconComponent = ({ size, className, style }) => {
+      // Use React.createElement to avoid JSX parsing issues in .ts files
+      return React.createElement(Icon, {
+        name: iconName,
+        size: size,
+        className: className,
+        style: { ...style, ...colorStyle },
+      });
+    };
+    return CustomNodeIcon;
+  }
+
+  // Fallback path: local Lucide icon registry.
+  const LucideIconComponent =
+    (typeId ? nodeIcons[typeId] : null) ?? DEFAULT_ICON;
+
+  const FallbackNodeIcon: NodeIconComponent = ({ size, className, style }) => {
+    return React.createElement(LucideIconComponent, {
+      size: size,
+      className: className,
+      style: { ...style, ...colorStyle },
+    });
+  };
+
+  return FallbackNodeIcon;
 }

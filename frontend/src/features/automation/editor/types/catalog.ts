@@ -135,6 +135,10 @@ export interface NodeDefinition {
   supports_retry: boolean;
   supports_timeout: boolean;
   requires_credentials: boolean;
+  /** Optional custom icon identifier (e.g., 'telegram'). */
+  icon_name?: string;
+  /** Optional brand color (hex, rgb) for the icon. */
+  brand_color?: string;
 }
 
 export interface NodeListResponse {

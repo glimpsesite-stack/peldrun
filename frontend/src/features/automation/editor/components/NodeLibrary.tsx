@@ -147,7 +147,11 @@ export function NodeLibrary() {
                 </div>
                 <div className="space-y-1">
                   {items.map((node) => {
-                    const NodeIcon = getNodeIcon(node.type_id);
+                    const NodeIcon = getNodeIcon(
+                      node.type_id,
+                      node.icon_name,
+                      node.brand_color,
+                    );
                     return (
                       <div
                         key={node.type_id}

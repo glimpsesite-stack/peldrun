@@ -20,6 +20,8 @@ EMAIL_SEND_DEFINITION = NodeDefinition(
     version=1,
     name="Send Email",
     category="communication",
+    icon_name="email",
+    brand_color="#EA4335",
     description=(
         "Send an email via a configured SMTP connection. The "
         "connection is selected by the 'email' credential slot — "

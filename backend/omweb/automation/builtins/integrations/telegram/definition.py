@@ -20,6 +20,8 @@ TELEGRAM_SEND_DEFINITION = NodeDefinition(
     version=1,
     name="Send Telegram Message",
     category="communication",
+    icon_name="telegram",
+    brand_color="#229ED9",
     description=(
         "Send a text message via a Telegram bot. The bot is "
         "selected by the 'telegram' credential slot — its value "

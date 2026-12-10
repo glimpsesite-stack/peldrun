@@ -152,13 +152,42 @@ def build_case_create_tool(
 
                 # Reuse-first (unless force_new).
                 if not force_new:
-                    existing = (
-                        await repo.find_open_case_for_contact(
-                            contact_id=case_context.contact_id,
-                            project_id=case_context.project_id,
+                    # Priority 1: the case dispatch_inbound_event
+                    # already created for THIS run. Using it
+                    # directly eliminates any race between the
+                    # dispatch commit and the agent's tool call.
+                    existing = None
+                    if case_context.case_id:
+                        existing = await repo.get_case(
+                            case_context.case_id
                         )
-                    )
+
+                    # Priority 2: any other open case for the same
+                    # contact in the same project (covers handback
+                    # flows where the operator's case is older
+                    # than the inbound dispatch case).
+                    if existing is None:
+                        existing = (
+                            await repo.find_open_case_for_contact(
+                                contact_id=case_context.contact_id,
+                                project_id=case_context.project_id,
+                            )
+                        )
+
                     if existing is not None:
+                        logger.info(
+                            "case_create_tool.reused",
+                            extra={
+                                "run_id": run_id,
+                                "case_id": existing.id,
+                                "source": (
+                                    "trigger_case_id"
+                                    if case_context.case_id
+                                    == existing.id
+                                    else "contact_lookup"
+                                ),
+                            },
+                        )
                         return ToolResult(
                             output=wrap_tool_output(
                                 f"Reused existing case "

@@ -20,6 +20,8 @@ MAX_SEND_DEFINITION = NodeDefinition(
     version=1,
     name="Send MAX Message",
     category="communication",
+    icon_name="max",
+    brand_color="#5B4BF0",
     description=(
         "Send a text message via a MAX (max.ru) bot. The bot is "
         "selected by the 'max' credential slot — its value must "

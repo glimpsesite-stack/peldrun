@@ -97,6 +97,48 @@ class SessionBoundOutboxAdapter:
         repo = SqlOutboxRepository(self._session)
         return await repo.find_by_id(item_id)
 
+    async def create_case_message(
+        self,
+        *,
+        case_id: str,
+        channel_kind: str,
+        sender: str,
+        content_text: str,
+        external_message_id: str,
+        now_iso: str,
+        delivery_status: str = "queued",
+    ) -> None:
+        """Mirror an outbox delivery onto the case timeline.
+
+        Called by ``enqueue_delivery`` when the caller passes a
+        ``case_id`` AND ``create_case_message=True``. Uses the SAME
+        session as the outbox insert, so both rows commit (or roll
+        back) atomically.
+
+        ``sender`` distinguishes the originator:
+          * ``"agent"``    -- automation-reply (workflow ACTION)
+          * ``"operator"`` -- human reply (not used here; the
+                              reply use case builds its own)
+        """
+        from omweb.automation.adapters.persistence.repositories.support_repo import (
+            SqlSupportRepository,
+        )
+        from omweb.automation.domain.support.message import (
+            new_outbound_message,
+        )
+
+        repo = SqlSupportRepository(self._session)
+        message = new_outbound_message(
+            case_id=case_id,
+            channel=channel_kind,
+            sender=sender,
+            content_text=content_text,
+            now_iso=now_iso,
+            external_message_id=external_message_id,
+            delivery_status=delivery_status,
+        )
+        await repo.add_message(message)
+
     # ------------------------------------------------------------------
     # Outbox-worker lifecycle -- not called by the dispatcher.
     # ------------------------------------------------------------------

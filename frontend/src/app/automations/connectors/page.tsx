@@ -31,6 +31,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Badge } from "@/components/ui/badge";
 import { showToast } from "@/components/ui/ToastNotification";
 import { useConnectorPackages } from "@/features/automation/api/hooks";
+import { getNodeIcon } from "@/features/automation/editor/registry/node-icons";
 
 type UploadState = "idle" | "uploading" | "unsupported";
 
@@ -107,7 +108,7 @@ export default function ConnectorsPage() {
         </p>
       </div>
 
-      <section className="border border-border rounded-lg p-4 mb-6 bg-card">
+      <section className="border border-dashed border-card rounded-sm p-4 mb-9 bg-custom">
         <h2 className="text-sm font-semibold mb-3 flex items-center gap-1.5">
           <Upload size={13} /> Install package
         </h2>
@@ -212,14 +213,22 @@ export default function ConnectorsPage() {
 
       {!isLoading && !error && packages.length > 0 && (
         <div className="space-y-2">
-          {packages.map((p) => (
-            <Link
-              key={p.package_id}
-              href={`/automations/connectors/${p.package_id}`}
-              className="block border border-border rounded-lg p-3 bg-card hover:border-rb/40 transition-colors"
-            >
-              <div className="flex items-center gap-3">
-                <div className="flex-1 min-w-0">
+          {packages.map((p) => {
+            // Derive icon name from package_key (e.g. "telegram" from "telegram" or "omweb.telegram")
+            const iconName = p.package_key.split(".").pop() || "package";
+            const Icon = getNodeIcon(undefined, iconName);
+
+            return (
+              <Link
+                key={p.package_id}
+                href={`/automations/connectors/${p.package_id}`}
+                className="block border border-card rounded-sm shadow-sm p-3 bg-card hover:border-rb/40 transition-colors"
+              >
+                <div className="flex items-center gap-3">
+                  <div className="shrink-0 flex items-center justify-center">
+                    <Icon size={40} className="text-foreground" />
+                  </div>
+                  <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-2 mb-1 flex-wrap">
                     <span className="font-semibold text-sm">{p.name}</span>
                     <Badge
@@ -247,7 +256,8 @@ export default function ConnectorsPage() {
                 />
               </div>
             </Link>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>

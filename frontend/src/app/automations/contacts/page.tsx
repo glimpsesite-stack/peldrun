@@ -14,7 +14,8 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { Users, ChevronRight, Mail, MessageCircle } from "lucide-react";
+import { Users, ChevronRight, Search, Filter } from "lucide-react";
+import { getNodeIcon } from "@/features/automation/editor/registry/node-icons";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Badge } from "@/components/ui/badge";
@@ -29,6 +30,8 @@ type ContactQuery = ContactListQuery;
 
 export default function ContactsPage() {
   const [includeMerged, setIncludeMerged] = useState(false);
+  const [search, setSearch] = useState("");
+  const [identityFilter, setIdentityFilter] = useState("all");
 
   const query: ContactQuery = {
     include_merged: includeMerged,
@@ -38,6 +41,30 @@ export default function ContactsPage() {
   const { data, isLoading, error, refetch } = useContacts(query);
 
   const items = data?.items ?? [];
+
+  const filteredItems = items.filter((c) => {
+    // 1. Search by name or ID
+    const q = search.toLowerCase();
+    const matchesSearch =
+      (c.display_name?.toLowerCase() || "").includes(q) ||
+      c.contact_id.toLowerCase().includes(q) ||
+      c.identities.some((id) => id.value.toLowerCase().includes(q));
+
+    if (!matchesSearch) return false;
+
+    // 2. Filter by identity kind (e.g., telegram, email)
+    if (identityFilter !== "all") {
+      if (!c.identities.some((id) => id.kind === identityFilter)) {
+        return false;
+      }
+    }
+
+    return true;
+  });
+
+  const uniqueKinds = Array.from(
+    new Set(items.flatMap((c) => c.identities.map((id) => id.kind)))
+  );
 
   return (
     <div className="container mx-auto px-4 py-8 max-w-5xl">
@@ -51,17 +78,43 @@ export default function ContactsPage() {
         </p>
       </div>
 
-      <div className="flex items-center gap-2 mb-4">
-        <label className="flex items-center gap-1.5 text-xs cursor-pointer select-none">
+      <div className="flex flex-wrap items-center gap-3 mb-4 bg-muted/30 p-2 rounded-lg border border-border">
+        <div className="relative flex-1 min-w-[200px]">
+          <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
+          <input
+            type="text"
+            placeholder="Search name, ID, or identity..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            className="w-full pl-8 pr-3 py-1.5 bg-background border border-border rounded-md text-sm focus:outline-none focus:ring-1 focus:ring-primary/40"
+          />
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <Filter size={12} className="text-muted-foreground" />
+          <select
+            value={identityFilter}
+            onChange={(e) => setIdentityFilter(e.target.value)}
+            className="h-8 px-2 bg-background border border-border rounded-md text-sm"
+          >
+            <option value="all">All Identities</option>
+            {uniqueKinds.map((k) => (
+              <option key={k} value={k}>{k}</option>
+            ))}
+          </select>
+        </div>
+
+        <label className="flex items-center gap-1.5 text-xs cursor-pointer select-none bg-background px-2 py-1.5 rounded-md border border-border">
           <input
             type="checkbox"
             checked={includeMerged}
             onChange={(e) => setIncludeMerged(e.target.checked)}
           />
-          Include merged forwarding stubs
+          Include merged
         </label>
+
         <div className="ml-auto text-xs text-muted-foreground">
-          {items.length} contact{items.length === 1 ? "" : "s"}
+          {filteredItems.length} contact{filteredItems.length === 1 ? "" : "s"}
         </div>
       </div>
 
@@ -104,9 +157,17 @@ export default function ContactsPage() {
         </div>
       )}
 
-      {!isLoading && !error && items.length > 0 && (
+      {!isLoading && !error && filteredItems.length === 0 && (
+        <div className="text-center py-16 bg-muted/30 border border-border rounded-lg">
+          <Search size={40} className="mx-auto text-muted-foreground mb-3 opacity-50" />
+          <h3 className="text-lg font-semibold mb-1">No contacts match</h3>
+          <p className="text-sm text-muted-foreground">Try adjusting your search or filters.</p>
+        </div>
+      )}
+
+      {!isLoading && !error && filteredItems.length > 0 && (
         <div className="border border-border rounded-lg divide-y divide-border">
-          {items.map((c) => (
+          {filteredItems.map((c) => (
             <Link
               key={c.contact_id}
               href={`/automations/contacts/${c.contact_id}`}
@@ -139,19 +200,18 @@ export default function ContactsPage() {
                 </div>
                 {c.identities.length > 0 && (
                   <div className="flex items-center gap-2 mt-1 text-xs text-muted-foreground">
-                    {c.identities.slice(0, 2).map((id, i) => (
-                      <span
-                        key={`${id.kind}-${i}`}
-                        className="inline-flex items-center gap-1"
-                      >
-                        {id.kind === "email" ? (
-                          <Mail size={10} />
-                        ) : (
-                          <MessageCircle size={10} />
-                        )}
-                        {id.kind}: {id.value.slice(0, 24)}
-                      </span>
-                    ))}
+                    {c.identities.slice(0, 2).map((id, i) => {
+                      const IdentityIcon = getNodeIcon(undefined, id.kind);
+                      return (
+                        <span
+                          key={`${id.kind}-${i}`}
+                          className="inline-flex items-center gap-1"
+                        >
+                          <IdentityIcon size={12} className="text-muted-foreground" />
+                          {id.kind}: {id.value.slice(0, 24)}
+                        </span>
+                      );
+                    })}
                     {c.identities.length > 2 && (
                       <span>+{c.identities.length - 2} more</span>
                     )}

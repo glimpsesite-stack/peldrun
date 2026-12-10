@@ -71,6 +71,12 @@ class NodeDefinitionResponse(BaseModel):
     supports_retry: bool
     supports_timeout: bool
     requires_credentials: bool
+    # Optional branding hints. When ``None``, the frontend falls
+    # back to its local Lucide registry keyed by ``type_id``.
+    # When set, the frontend renders the custom brand icon from
+    # ``<Icon name={icon_name} />`` tinted with ``brand_color``.
+    icon_name: str | None = None
+    brand_color: str | None = None
 
 
 class NodeListResponse(BaseModel):
@@ -117,6 +123,8 @@ def _definition_to_response(
         supports_retry=definition.supports_retry,
         supports_timeout=definition.supports_timeout,
         requires_credentials=definition.requires_credentials,
+        icon_name=definition.icon_name,
+        brand_color=definition.brand_color,
     )
 
 

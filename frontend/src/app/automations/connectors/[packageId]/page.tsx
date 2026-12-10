@@ -31,6 +31,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Badge } from "@/components/ui/badge";
 import { useConnectorPackage } from "@/features/automation/api/hooks";
 import { ConnectorManifestCard } from "@/features/automation/components/ConnectorManifestCard";
+import { getNodeIcon } from "@/features/automation/editor/registry/node-icons";
 
 export default function ConnectorPackageDetailPage() {
   const params = useParams();
@@ -89,7 +90,12 @@ export default function ConnectorPackageDetailPage() {
       <div className="flex items-start justify-between gap-3 mb-6 flex-wrap">
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 mb-1 flex-wrap">
-            <Package size={20} className="text-primary shrink-0" />
+            {/* Dynamically resolve icon from package_key (e.g. "telegram") */}
+            {(() => {
+              const iconName = pkg.package_key.split(".").pop() || "package";
+              const Icon = getNodeIcon(undefined, iconName);
+              return <Icon size={20} className="text-primary shrink-0" />;
+            })()}
             <h1 className="text-2xl font-bold truncate">{pkg.name}</h1>
             <Badge variant={pkg.status === "active" ? "success" : "neutral"}>
               {pkg.status}

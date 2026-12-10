@@ -24,6 +24,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useContact } from "@/features/automation/api/hooks";
+import { getNodeIcon } from "@/features/automation/editor/registry/node-icons";
 import {
   formatDateTime,
   formatRelativeTime,
@@ -32,17 +33,10 @@ import {
 import type { ContactIdentity } from "@/features/automation/types";
 
 function IdentityIcon({ kind }: { kind: string }) {
-  switch (kind.toLowerCase()) {
-    case "email":
-      return <Mail size={13} />;
-    case "telegram":
-    case "phone":
-    case "sms":
-    case "whatsapp":
-      return <MessageCircle size={13} />;
-    default:
-      return <User size={13} />;
-  }
+  // Attempt to load custom brand icon (e.g. telegram.svg).
+  // Falls back to the generic Cog icon if not found.
+  const DynamicIcon = getNodeIcon(undefined, kind);
+  return <DynamicIcon size={14} className="text-muted-foreground" />;
 }
 
 function IdentityRow({ identity }: { identity: ContactIdentity }) {

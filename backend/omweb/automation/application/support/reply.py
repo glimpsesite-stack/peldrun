@@ -275,6 +275,11 @@ async def send_case_reply(
         idempotency_key=f"case_reply:{case.id}:{reply_key.strip()}",
         delivery_port=outbox,
         now_iso=now_iso,
+        # ``reply.py`` already creates the CaseMessage itself
+        # (via ``new_outbound_message`` or ``promote_draft_to_outbound``
+        # below). Ask enqueue_delivery to skip its mirror so the
+        # timeline does not show a duplicate.
+        create_case_message=False,
     )
 
     if draft is not None:

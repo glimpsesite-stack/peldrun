@@ -175,14 +175,30 @@ class MaxSendExecutor:
         delivery_port = context.services.require_delivery_port()
         idempotency_key = f"{context.run_id}:{node.id}"
 
+        # Resolve the support case this run belongs to (when any).
+        # Mirrors telegram/executor.py -- see its comment for the
+        # full rationale.
+        _case_id: str | None = None
+        if isinstance(ctx, dict):
+            _trigger = ctx.get("trigger")
+            if isinstance(_trigger, dict):
+                _raw_case_id = _trigger.get("case_id")
+                if (
+                    isinstance(_raw_case_id, str)
+                    and _raw_case_id.strip()
+                ):
+                    _case_id = _raw_case_id.strip()
+
         item = await enqueue_delivery(
             run_id=context.run_id,
+            case_id=_case_id,
             connection_id=connection_id,
             channel_kind="max",
             payload=payload,
             idempotency_key=idempotency_key,
             delivery_port=delivery_port,
             now_iso=context.now_iso,
+            create_case_message=True,
         )
 
         return NodeResult(

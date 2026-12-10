@@ -56,9 +56,9 @@ export function NodeShell({
   return (
     <div
       className={[
-        "rounded-lg border bg-card shadow-sm",
+        "rounded-lg border bg-card shadow-md",
         "min-w-[180px] max-w-[260px]",
-        selected ? "ring-2 ring-primary border-primary/60" : "border-border",
+        selected ? "ring-1 ring-muted border-rb/30" : "border-card",
         disabled ? "opacity-50" : "",
         className ?? "",
       ]
@@ -67,7 +67,7 @@ export function NodeShell({
     >
       <div className="flex items-center gap-2 px-3 py-2">
         <Icon size={14} className="text-muted-foreground shrink-0" />
-        <span className="text-xs font-semibold truncate">{label}</span>
+        <span className="text-xs font-semibold truncate text-black">{label}</span>
       </div>
       {subtitle && (
         <div className="px-3 pb-2 text-[11px] text-muted-foreground leading-tight truncate">

@@ -61,6 +61,7 @@ async def enqueue_delivery(
     now_iso: str,
     max_attempts: int = 3,
     available_at: str | None = None,
+    create_case_message: bool = True,
 ) -> OutboxItem:
     """Enqueue one outbox item, returning the persisted item.
 
@@ -86,9 +87,17 @@ async def enqueue_delivery(
     # ---- Structural validation --------------------------------
     has_run = bool(run_id and run_id.strip())
     has_case = bool(case_id and case_id.strip())
-    if has_run == has_case:
+    # At least one owner is required. Supplying BOTH is valid
+    # and, in fact, the correct shape for an ACTION step that
+    # answers a support conversation: the outbox row has a
+    # ``run_id`` (workflow provenance) AND a ``case_id`` (the
+    # support thread the message belongs to). Both columns are
+    # independent in the schema; this validation previously
+    # rejected the combination, silently dropping the case
+    # timeline projection for every bot reply.
+    if not has_run and not has_case:
         raise ValidationError(
-            "Supply exactly one of run_id or case_id.",
+            "Supply at least one of run_id or case_id.",
             extra={
                 "run_id": run_id,
                 "case_id": case_id,
@@ -162,7 +171,68 @@ async def enqueue_delivery(
             raise
         return existing
 
+    # ---- Mirrored CaseMessage ----------------------------------
+    #
+    # When the delivery belongs to a support conversation AND
+    # ``create_case_message`` is True, write a CaseMessage(OUTBOUND)
+    # so the operator's case timeline shows the outgoing reply.
+    #
+    # This is what makes agent replies (via an ACTION node) visible
+    # in the case view. Without this, the customer sees them but the
+    # operator does not -- the exact bug this batch fixes.
+    #
+    # ``reply.py`` (manual operator reply) creates its own
+    # CaseMessage and passes ``create_case_message=False`` so this
+    # mirror does not create a duplicate.
+    if has_case and create_case_message:
+        try:
+            text_body = _extract_text(payload)
+            create_fn = getattr(
+                delivery_port, "create_case_message", None
+            )
+            if callable(create_fn) and text_body:
+                await create_fn(
+                    case_id=case_id.strip(),
+                    channel_kind=channel_kind.strip(),
+                    sender="agent",
+                    content_text=text_body,
+                    external_message_id=item.id,
+                    now_iso=now_iso,
+                    delivery_status="queued",
+                )
+        except Exception as _mirror_err:  # noqa: BLE001
+            # The outbox row is the source of truth; the timeline
+            # is a best-effort projection. A failed mirror MUST
+            # NOT fail the delivery.
+            import logging as _logging
+
+            _logging.getLogger(__name__).warning(
+                "delivery.enqueue.case_message_mirror_failed "
+                "case_id=%s error=%s",
+                case_id,
+                _mirror_err,
+            )
+
     return item
+
+
+def _extract_text(payload: dict[str, Any]) -> str | None:
+    """Best-effort text extraction from a channel payload.
+
+    Channel payloads have different shapes:
+      * telegram / max: ``{"text": "..."}``
+      * email:          ``{"body": "..."}``
+
+    Returns ``None`` when no text is found (attachment-only send,
+    or a malformed payload) -- the CaseMessage domain requires
+    non-empty content, so the mirror is skipped rather than
+    writing an empty row.
+    """
+    for key in ("text", "body", "message", "content"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
 
 
 __all__ = ["enqueue_delivery"]

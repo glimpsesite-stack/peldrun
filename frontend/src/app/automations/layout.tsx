@@ -59,7 +59,7 @@ export default function AutomationsLayout({
   const pathname = usePathname();
 
   return (
-    <div className="flex h-screen w-full">
+    <div className="flex h-screen w-full bg-muted">
       <aside className="w-56 border-r border-border bg-custom flex flex-col shrink-0">
         <div className="p-4 border-b border-border">
           <h2 className="text-sm font-semibold">Automation</h2>

@@ -341,6 +341,13 @@ class CaseContext:
     contact_id: str | None
     connection_id: str | None
     external_thread_key: str | None
+    case_id: str | None = None
+    """The case that ``dispatch_inbound_event`` created for this
+    run. The ``case_create`` tool reuses it directly instead of
+    re-querying -- closes the race where the tool's own
+    ``find_open_case_for_contact`` runs before the dispatch
+    commit is visible.
+    """
 
 
 @dataclass(frozen=True, slots=True)

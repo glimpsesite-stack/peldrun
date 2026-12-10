@@ -511,6 +511,25 @@ export function useCase(id: string | undefined) {
     queryKey: automationKeys.cases.detail(id ?? ""),
     queryFn: ({ signal }) => automationApi.cases.get(id!, signal),
     enabled: Boolean(id),
+    // Poll while the case is active so the header reflects
+    // changes from the agent or from other operators:
+    //   * handling_mode (bot → human → bot)
+    //   * sla_expires_at countdown refresh
+    //   * status badge (waiting_customer, etc.)
+    //
+    // Terminal cases (resolved / closed) never change, so polling
+    // stops to save requests and prevent a busy loop on a page
+    // left open overnight.
+    refetchInterval: (query) => {
+      const data = query.state.data as
+        | { case?: { status?: string } }
+        | undefined;
+      const status = data?.case?.status;
+      if (!status) return 5_000;
+      return ["resolved", "closed"].includes(status)
+        ? false
+        : 5_000;
+    },
   });
 }
 
@@ -519,7 +538,12 @@ export function useCaseTimeline(id: string | undefined) {
     queryKey: automationKeys.cases.timeline(id ?? ""),
     queryFn: ({ signal }) => automationApi.cases.timeline(id!, signal),
     enabled: Boolean(id),
-    refetchInterval: 10_000,
+    // 3 s (down from 10 s) so an agent reply lands on the screen
+    // within a couple of seconds of the outbox worker completing
+    // the delivery. The 10 s default left operators guessing
+    // whether the bot had answered; 3 s closes that gap without
+    // meaningful extra load (a single indexed SELECT per case).
+    refetchInterval: 3_000,
   });
 }
 
