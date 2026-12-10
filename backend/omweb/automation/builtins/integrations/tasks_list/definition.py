@@ -19,15 +19,12 @@ TASKS_LIST_DEFINITION = NodeDefinition(
     type_id="tasks.list",
     version=1,
     name="List Tasks",
-    category="tools",
+    category="project tools",
     description=(
-        "Return the project's tasks, optionally filtered by "
-        "status. Tasks are managed in the project workspace and "
-        "exposed via ``project_context.list_tasks``. Only "
-        "available for project-scoped automations."
+        "Provides the ``tasks_list`` capability. Wire its "
+        "``tools`` output to an agent's ``tools`` input to let "
+        "the agent query the project's tasks."
     ),
-    # Capability declaration: connect ``tools`` to an agent's
-    # ``tools`` port to expose ``tasks_list``.
     input_ports=(
         input_port(
             "input",
@@ -48,65 +45,22 @@ TASKS_LIST_DEFINITION = NodeDefinition(
     ),
     input_schema={
         "type": "object",
-        "properties": {
-            "status": {
-                "type": "string",
-                "enum": [
-                    "todo",
-                    "in_progress",
-                    "review",
-                    "done",
-                    "blocked",
-                ],
-                "description": (
-                    "Optional status filter. Omit or pass an "
-                    "empty string to return all tasks."
-                ),
-            },
-        },
+        "properties": {},
         "additionalProperties": False,
     },
     output_schema={
         "type": "object",
         "properties": {
-            "tasks": {
+            "tools": {
                 "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "id": {"type": "string"},
-                        "title": {"type": "string"},
-                        "description": {"type": ["string", "null"]},
-                        "status": {"type": "string"},
-                        "priority": {"type": "string"},
-                        "assignee": {"type": ["string", "null"]},
-                        "created_at": {"type": "string"},
-                        "updated_at": {"type": "string"},
-                    },
-                },
+                "items": {"type": "string"},
             },
-            "count": {"type": "integer"},
-            "filter_status": {"type": ["string", "null"]},
         },
     },
     ui_schema={
         "capability_provider": True,
-        "fields": [
-            {
-                "name": "status",
-                "type": "select",
-                "label": "Status filter",
-                "required": False,
-                "options": [
-                    {"value": "", "label": "All"},
-                    {"value": "todo", "label": "To Do"},
-                    {"value": "in_progress", "label": "In Progress"},
-                    {"value": "review", "label": "Review"},
-                    {"value": "done", "label": "Done"},
-                    {"value": "blocked", "label": "Blocked"},
-                ],
-            },
-        ],
+        "tool_id": "tasks_list",  # <-- تمت إضافة هذا السطر
+        "fields": [],             # <-- تم إفراغ الحقول
     },
     executor_key="tasks.list.executor",
     capabilities=(),

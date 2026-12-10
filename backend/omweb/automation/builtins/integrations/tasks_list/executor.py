@@ -77,43 +77,9 @@ class TasksListExecutor:
             if isinstance(resolved, str) and resolved.strip():
                 status = resolved.strip()
 
-        try:
-            tasks = await project_context.list_tasks(
-                project_id, status=status
-            )
-        except Exception as exc:
-            return NodeResult(
-                output={
-                    "code": "tasks_list_failed",
-                    "message": str(exc),
-                    "type": type(exc).__name__,
-                },
-                selected_outputs=("error",),
-                metadata={"reason": "list_exception"},
-            )
-
-        tasks_payload: list[dict[str, Any]] = []
-        for t in tasks:
-            tasks_payload.append(
-                {
-                    "id": t.id,
-                    "title": t.title,
-                    "description": t.description,
-                    "status": t.status,
-                    "priority": t.priority,
-                    "assignee": t.assignee,
-                    "created_at": t.created_at,
-                    "updated_at": t.updated_at,
-                }
-            )
-
         return NodeResult(
-            output={
-                "tasks": tasks_payload,
-                "count": len(tasks_payload),
-                "filter_status": status,
-            },
-            selected_outputs=("success",),
+            output={"tools": ["tasks_list"]},
+            selected_outputs=("tools",),
             metadata={"project_id": project_id},
         )
 
