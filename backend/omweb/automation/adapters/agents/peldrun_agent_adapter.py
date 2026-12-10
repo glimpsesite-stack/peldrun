@@ -602,6 +602,38 @@ class PeldrunAgentAdapter:
                         exc,
                     )
 
+        if _project_scope and "tasks_create" in request.allowed_tools:
+            if request.project_context is not None:
+                try:
+                    from omweb.automation.adapters.agents.tasks_tool import (
+                        build_tasks_create_tool,
+                    )
+                    custom_tools.append(
+                        build_tasks_create_tool(
+                            project_context=request.project_context,
+                            project_id=request.project_id.strip(),
+                            workspace_root=str(workspace_root),
+                            run_id=str(request.run_id),
+                        )
+                    )
+                    if "tasks_create" not in tools_list:
+                        tools_list.append("tasks_create")
+                    logger.info(
+                        "peldrun_agent_adapter.tasks_create_attached",
+                        extra={
+                            "run_id": request.run_id,
+                            "project_id": request.project_id,
+                        },
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "peldrun_agent_adapter.tasks_create_failed"
+                        " (run=%s project=%s): %s",
+                        request.run_id,
+                        request.project_id,
+                        exc,
+                    )
+
         if _project_scope and "memory_read" in request.allowed_tools:
             if request.memory_source is not None:
                 try:

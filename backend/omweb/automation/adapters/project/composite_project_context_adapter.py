@@ -149,6 +149,29 @@ class CompositeProjectContextAdapter:
             project_id, status=status
         )
 
+    async def create_task(
+        self,
+        project_id: str,
+        *,
+        request: Any,
+        actor: str,
+        idempotency_key: str,
+    ) -> ProjectTask:
+        """Create a new task in the project.
+
+        Extends the read-only ``ProjectContextPort`` surface
+        with a write method used by the ``tasks_create``
+        capability tool. Scope is enforced identically to the
+        read methods.
+        """
+        self._assert_scope(project_id)
+        return await self._tasks.create_task(
+            project_id=project_id,
+            request=request,
+            actor=actor,
+            idempotency_key=idempotency_key,
+        )
+
     # ------------------------------------------------------------------
     # Scope enforcement
     # ------------------------------------------------------------------
